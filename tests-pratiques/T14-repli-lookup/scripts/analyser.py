@@ -44,6 +44,8 @@ def main() -> None:
     ap.add_argument("--dossier", type=Path, required=True)
     ap.add_argument("--ref", default="A")
     ap.add_argument("--test", default="B")
+    ap.add_argument("--temoin-reps", type=int, nargs="*",
+                    help="répétitions de témoins retenues (T15 : 2, les témoins r1 ont tourné cache froid)")
     ap.add_argument("--corrections", type=Path, help="JSON {run_id: true|false} issu de la relecture à la main")
     a = ap.parse_args()
     Q = charger_questions(a.dossier)
@@ -72,7 +74,7 @@ def main() -> None:
             r["exact_grille"] = auto
             r["exact"] = corr.get(r["id"], auto)
 
-    temoins = [r for r in runs if r["bras"] == "T"]
+    temoins = [r for r in runs if r["bras"] == "T" and (not a.temoin_reps or r["rep"] in a.temoin_reps)]
     t_cout = st.median(r["cout"] for r in temoins)
     t_appels = st.median(r["appels_main"] for r in temoins)
     t_ctx = st.median(r["ctx_premier"] for r in temoins)
