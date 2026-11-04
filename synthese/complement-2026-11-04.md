@@ -33,4 +33,4 @@ Liste : `sources/2026-11-04-liste.txt`. Décisions selon l'échelle de `synthese
   - Peu de runs sur les modèles propriétaires ; écarts de +4 à +5 points possiblement dans le bruit. Opus 4.5, pas Opus 5.5.
   - Compaction avec pertes : les auteurs recommandent un journal consultable par outil.
 - **Lien avec la méthode.** `/clear` + reprise depuis `run-autonome.md` est une EoCC manuelle ; les sous-agents à contexte court approchent SAC ; la règle née de l'orchestration à 68 $ (866 k de contexte) va dans le même sens. L'article plaide pour un fichier d'état structuré plutôt que `/compact` (résumé libre, qui relit tout le contexte). Le journal du run joue le rôle du journal consultable.
-- **Test proposé : T16** (voir `tests-pratiques/PLAN.md`). Gain estimé, non mesuré : 20 à 40 % sur les longues orchestrations.
+- **T16 (2026-11-04, `tests-pratiques/T16-compaction-brief/resultats.md`)** : sur 4 stories, la reprise par brief à chaque story coûte +95 % à l’orchestrateur (0,72 $ → 1,40 $), car l’orchestration headless reste sous 43 k. Compacter seulement au-delà de ~100 k ; mon estimation de 20 à 40 % de gain ne tient pas pour des orchestrations courtes.
