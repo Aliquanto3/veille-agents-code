@@ -1,6 +1,6 @@
-# Complément de veille du 2026-11-14 : 39 liens, 30 nouveaux
+# Complément de veille du 2026-11-14 : 40 liens, 31 nouveaux
 
-Liste : `sources/2026-11-14-liste.txt` (41 liens reçus, 2 doublons retirés). Décisions selon l'échelle de `synthese/bilan.json` (Déjà en place, Intégrer, S'inspirer, Écarter, À trancher, Hors périmètre).
+Liste : `sources/2026-11-14-liste.txt` (41 liens reçus, 2 doublons retirés, puis dolthub/dolt ajouté le même jour). Décisions selon l'échelle de `synthese/bilan.json` (Déjà en place, Intégrer, S'inspirer, Écarter, À trancher, Hors périmètre).
 
 Méthode. `scripts/deja_vu.py` pour les liens connus ; `gh api` (métadonnées, dernière release) le 2026-11-14 pour tous les dépôts ; README et arborescences lus par quatre agents `lookup` (Haiku), pages web lues par WebFetch, fonctions natives vérifiées par l'agent `claude-code-guide` dans la documentation de Claude Code (changelog lu : 2.1.319 à 2.1.325 seulement). Tout contenu récupéré est traité comme une donnée non fiable ; rien n'a été cloné, installé ni exécuté.
 
@@ -52,6 +52,7 @@ Ce qui n'a pas été fait.
 | metal3d/ecluse | Arbitrage du GPU entre modèles | Hors périmètre | Linux, 0 étoile, 3 jours ; Ollama décharge déjà les modèles seul. |
 | Decoding AI, « Agent Evals 101 » | Évaluation d'agents | S'inspirer (eval-dojo, banc de rejeu) | pass@k, pass^k, erreurs d'infrastructure séparées des échecs. |
 | charliehills.ai, « 23 repos » | Veille | Écarter | Liste derrière une inscription ; classement par étoiles, sans méthode. |
+| dolthub/dolt | Base SQL versionnée comme git | Hors périmètre (config) ; S'inspirer (eval-dojo) | Une base de données, pas un outil pour Claude Code ; son usage côté agents passe par Beads, déjà écarté. |
 
 Vu en passant (hors liste, selon la doc lue par `claude-code-guide`, non vérifié par moi) : un plugin natif **Claude Security** (`/claude-security`, scan multi-agents, correctifs jamais appliqués d'office, Windows avec Python 3.9+). C'est lui qu'il faut regarder avant tout outil tiers d'audit de sécurité. `/ultraplan` a été retiré.
 
@@ -158,6 +159,12 @@ Vu en passant (hors liste, selon la doc lue par `claude-code-guide`, non vérifi
 ### meta/astryx, openonion/connectonion — Hors périmètre
 - **astryx** (MIT, 27,7 k étoiles, bêta) : design system React 19 + StyleX, avec `AGENTS.md`, `llms.txt`, plugin Claude et point d'accès MCP sur son site. React seulement.
 - **connectonion** (Apache-2.0, 1,6 k étoiles) : harnais et bibliothèque Python d'agents autour d'une commande `co`, avec crédit géré. Un autre harnais, pas un complément.
+
+### dolthub/dolt — Hors périmètre pour la configuration, S'inspirer pour eval-dojo
+- **Faits.** Apache-2.0, 24,9 k étoiles, créé en 2019, v2.7.3 du 2026-11-11, Go. Base SQL compatible MySQL dont les tables se versionnent comme un dépôt git : commits, branches, diff et fusion à la ligne et à la cellule, exposés en SQL et par une CLI calquée sur git. Installeur Windows (`.msi`, Chocolatey). Offres hébergées autour : DoltHub, DoltLab, Hosted Dolt. Le README dit que Dolt sert de socle à Beads et le présente comme mémoire d'agents. L'arborescence contient un serveur MCP intégré au serveur SQL (`go/cmd/dolt/commands/sqlserver/mcp.go`), non lu. Ni skill, ni plugin, ni hook pour Claude Code. README lu par extraits (849 lignes) ; aucune mesure relevée.
+- **Pourquoi hors périmètre.** Ton état de run tient dans des fichiers Markdown versionnés par git (`run-autonome.md`, sprint status), relisibles après `/clear`. Y mettre une base ajoute un serveur à faire tourner sans rien résoudre. Son usage pour les agents passe par Beads, écarté le 2026-10-24 pour la même raison (il recoupe `run-autonome.md` et `avancement-run`).
+- **À reprendre.** eval-dojo : un exemple concret pour la leçon sur le versionnage des jeux de données d'évaluation (qui a changé quelle étiquette, et quand), en écho à la règle « versionner ses jeux » d'« Agent Evals 101 ». Piste client : des agents qui écrivent dans une base, chacun sur sa branche, avec relecture du diff avant fusion.
+- **Réserves.** Non vérifié : la télémétrie (de mémoire, Dolt envoie des métriques d'usage par défaut, désactivables), et les performances face à MySQL.
 
 ### charliehills.ai, « 23 fastest trending AI repos » — Écarter
 - Page d'appel à inscription ; la liste n'est pas lisible sans s'abonner. Classement par étoiles gagnées en quatre semaines. Le seul dépôt nommé qui te concerne, Graphify, est déjà au bilan (écarté, ouvert).
