@@ -10,6 +10,8 @@ Veille outillée sur les agents de code (Claude Code en priorité) : plugins, sk
 |---|---|
 | `sources/` | Listes brutes des ressources à examiner, une par vague de veille |
 | `scripts/collecter_depots.py` | Relève les faits publics de chaque dépôt GitHub d'une liste (activité, licence, format : skill, plugin, MCP, hooks) via `gh api` |
+| `scripts/deja_vu.py` | Dit, pour chaque lien d'une liste, s'il a déjà été examiné par la veille et où (sans réseau) |
+| `.claude/skills/veille-liens/` | Skill `/veille-liens` : passe une nouvelle liste de liens au crible (déjà examiné, pertinence, décision, test proposé) |
 | `scripts/numeroter_citations.py` | Numérote les citations d'un rapport et construit l'annexe des sources depuis les digests |
 | `data/depots.json` | Métadonnées collectées (les README bruts restent hors du dépôt, dans `data/raw/`) |
 | `recherche/<run>/` | Un run de recherche : consignes des chercheurs, digests par dimension, vérifications, registre (`.memlog.md`) et rapport `research.md` |
