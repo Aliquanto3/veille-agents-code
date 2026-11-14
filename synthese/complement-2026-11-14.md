@@ -33,24 +33,24 @@ Ce qui n'a pas été fait.
 | qybaihe/bla | Anti-rétro-ingénierie | Écarter | Besoin que tu n'as pas ; serveur MCP de 31 outils ; 5,6 k étoiles en trois semaines. |
 | openai/codex-security | Audit de sécurité | Écarter | Exige un compte OpenAI et envoie le code à OpenAI. |
 | usestrix/strix | Test d'intrusion par agents | Écarter (config) ; piste client | Docker et clé d'API hors Max ; aucune mesure publiée lue. |
-| microsoft/PyRIT | Red teaming de modèles | S'inspirer (WaveEval) | Rien à installer dans Claude Code ; référence pour un module « red teaming » de WaveEval. |
-| semgrep/semgrep | Analyse statique | S'inspirer (wavedevsecops) | Complète bandit ; l'entrée `semgrep-llm` du bilan reste ouverte. |
-| aquasecurity/trivy | Dépendances, conteneurs, IaC | S'inspirer (wavedevsecops) | Cas d'école : action compromise en mars 2026, d'où l'épinglage par SHA. |
-| trufflesecurity/trufflehog | Secrets | Écarter | AGPL-3.0 ; gitleaks est déjà dans wavedevsecops. |
+| microsoft/PyRIT | Red teaming de modèles | S'inspirer (eval-dojo) | Rien à installer dans Claude Code ; référence pour un module « red teaming » de eval-dojo. |
+| semgrep/semgrep | Analyse statique | S'inspirer (devsecops-dojo) | Complète bandit ; l'entrée `semgrep-llm` du bilan reste ouverte. |
+| aquasecurity/trivy | Dépendances, conteneurs, IaC | S'inspirer (devsecops-dojo) | Cas d'école : action compromise en mars 2026, d'où l'épinglage par SHA. |
+| trufflesecurity/trufflehog | Secrets | Écarter | AGPL-3.0 ; gitleaks est déjà dans devsecops-dojo. |
 | projectdiscovery/nuclei | Scan de vulnérabilités web | Hors périmètre | Vise des services exposés ; tes projets tournent en local. |
 | Cisco-Talos/clamav | Antivirus | Hors périmètre | Aucun lien avec les agents de code. |
 | Keenable (docs) | Recherche web pour agents | Écarter | WebSearch et WebFetch natifs suffisent ; ni prix ni licence publiés. |
-| Plurai simulation | Évaluation d'agents par simulation | Écarter (config) ; S'inspirer (WaveEval) | Service hébergé, connexion par navigateur, « book a demo », aucune mesure. |
+| Plurai simulation | Évaluation d'agents par simulation | Écarter (config) ; S'inspirer (eval-dojo) | Service hébergé, connexion par navigateur, « book a demo », aucune mesure. |
 | HKUDS/AgentPilot | Pilotage d'agent par petit modèle | Écarter | Modèle de 9 B à servir en local : T8 a montré que ce poste est trop lent ; gains mesurés par les auteurs seulement. |
 | openonion/connectonion | Harnais d'agents | Hors périmètre | Autre harnais, pas un complément à Claude Code. |
 | TechTideOhio/binnacle | Orchestration d'outils d'évaluation | Écarter | 85 étoiles, v0.0.1 ; les 15 outils sont des dépôts séparés. |
 | meta/astryx | Design system | Hors périmètre | React 19 + StyleX ; tes fronts sont en FastAPI + Jinja2. |
-| VectifyAI/PageIndex | RAG sans vecteurs | S'inspirer (wavelibrarian) | Architecture candidate pour ton banc ; le 98,7 % sur FinanceBench est un chiffre de l'auteur. |
-| XERJ Query-1 (article) | Réponse sur faits stockés | S'inspirer (wavelibrarian) | Abstention explicite (UNKNOWN, CONFLICT) ; évaluation non rejouable. |
+| VectifyAI/PageIndex | RAG sans vecteurs | S'inspirer (librarian-bench) | Architecture candidate pour ton banc ; le 98,7 % sur FinanceBench est un chiffre de l'auteur. |
+| XERJ Query-1 (article) | Réponse sur faits stockés | S'inspirer (librarian-bench) | Abstention explicite (UNKNOWN, CONFLICT) ; évaluation non rejouable. |
 | NVIDIA/auto-ontology | Couche sémantique sur données | Hors périmètre | Outil de données, clé NVIDIA NIM ; même verdict qu'open-ontologies. |
 | ParusDB/parusdb | Plateforme données + agents | Hors périmètre | Plateforme complète (Trino, Supabase), 52 étoiles. |
 | metal3d/ecluse | Arbitrage du GPU entre modèles | Hors périmètre | Linux, 0 étoile, 3 jours ; Ollama décharge déjà les modèles seul. |
-| Decoding AI, « Agent Evals 101 » | Évaluation d'agents | S'inspirer (WaveEval, banc de rejeu) | pass@k, pass^k, erreurs d'infrastructure séparées des échecs. |
+| Decoding AI, « Agent Evals 101 » | Évaluation d'agents | S'inspirer (eval-dojo, banc de rejeu) | pass@k, pass^k, erreurs d'infrastructure séparées des échecs. |
 | charliehills.ai, « 23 repos » | Veille | Écarter | Liste derrière une inscription ; classement par étoiles, sans méthode. |
 
 Vu en passant (hors liste, selon la doc lue par `claude-code-guide`, non vérifié par moi) : un plugin natif **Claude Security** (`/claude-security`, scan multi-agents, correctifs jamais appliqués d'office, Windows avec Python 3.9+). C'est lui qu'il faut regarder avant tout outil tiers d'audit de sécurité. `/ultraplan` a été retiré.
@@ -85,7 +85,7 @@ Vu en passant (hors liste, selon la doc lue par `claude-code-guide`, non vérifi
 - **Faits.** Apache-2.0, 250 étoiles, v0.32.0. Cherche des secrets connus dans les sessions passées (Claude Code, Codex, Cursor), puis pose des hooks : `PreToolUse` sur Bash, PowerShell, Write, Edit, Read, Grep, WebFetch et tous les outils MCP, `PostToolUse` sur la plupart, tous via `stroq-hook.sh` (17 ko, **non lu**), délai 15 s. « N'envoie rien, pas de télémétrie » et « 36 attaques rejouées » : affirmations de l'auteur.
 - **Natif (doc).** Les transcriptions `~/.claude/projects/*.jsonl` sont en clair et un secret lu s'y retrouve. Aucun scan natif. Rétention : `cleanupPeriodDays`, 30 jours par défaut. Une règle `Read(./.env)` en `deny` bloque la lecture. Le bac à sable n'existe pas sous Windows natif.
 - **Pourquoi écarter les hooks.** Un script shell à chaque appel d'outil, sous Windows, sans mesure de latence ; T8 élargi a conclu qu'aucun juge de commandes n'est fiable.
-- **À reprendre.** Le constat : tes transcriptions peuvent contenir des secrets. Un passage de gitleaks (déjà dans wavedevsecops) sur `~/.claude/projects` répond sans nouvel outil. Proposition en fin de document.
+- **À reprendre.** Le constat : tes transcriptions peuvent contenir des secrets. Un passage de gitleaks (déjà dans devsecops-dojo) sur `~/.claude/projects` répond sans nouvel outil. Proposition en fin de document.
 
 ### awslabs/aidlc-workflows — Écarter
 - **Faits.** MIT-0, 6,1 k étoiles, v2.11.4. Méthode AI-DLC : 5 phases, 33 étapes, de l'idéation à l'exploitation. `AGENTS.md` de 27 ko (environ 7 k tokens, estimation) importé par `CLAUDE.md`, 14 agents, 18 hooks, 5 skills. Installeur PowerShell prévu.
@@ -116,14 +116,14 @@ Vu en passant (hors liste, selon la doc lue par `claude-code-guide`, non vérifi
 - Apache-2.0, 75,5 k étoiles, v1.7.1. Agents de test d'intrusion dans un conteneur Docker ; clé LLM (OpenAI, Anthropic, Ollama, OpenRouter). 8 skills dans le dépôt. Aucune mesure lue.
 - Hors facturation Max, et il attaque une application qui tourne : sans objet tant que tes applications restent locales. À garder pour une mission sur une application exposée, à côté de security-audit-skill.
 
-### microsoft/PyRIT — S'inspirer (WaveEval)
+### microsoft/PyRIT — S'inspirer (eval-dojo)
 - MIT, 4,8 k étoiles, v1.2.0. Boîte à outils de red teaming de systèmes génératifs : scans automatiques, attaques multi-tours, interface web. Cible OpenAI, Anthropic, Ollama.
-- **À reprendre.** Un module de WaveEval sur l'évaluation adversariale peut s'appuyer sur ses catégories d'attaque, avec un SLM servi par Ollama comme cible pour rester gratuit.
+- **À reprendre.** Un module de eval-dojo sur l'évaluation adversariale peut s'appuyer sur ses catégories d'attaque, avec un SLM servi par Ollama comme cible pour rester gratuit.
 
 ### semgrep, trivy, trufflehog, nuclei, clamav
-- **Faits.** Outils classiques et actifs : semgrep (LGPL-2.1, v1.185.0), trivy (Apache-2.0, v0.76.2), trufflehog (AGPL-3.0, v3.99.9), nuclei (MIT, v3.11.1), clamav (GPL-2.0, 1.5.4). Aucun ne s'installe dans Claude Code. wavedevsecops utilise déjà gitleaks, bandit et pip-audit (lu dans ses workflows).
-- **semgrep — S'inspirer (wavedevsecops).** Règles par motifs, plus fines que bandit. L'entrée `semgrep-llm` du bilan reste ouverte.
-- **trivy — S'inspirer (wavedevsecops).** Le 2026-03-19, des identifiants volés ont servi à réécrire presque toutes les étiquettes de `trivy-action` et de `setup-trivy` vers un code voleur de secrets, et à publier une version v0.69.4 piégée ([Aqua](https://www.aquasec.com/blog/trivy-supply-chain-attack/), [Snyk](https://snyk.io/articles/trivy-github-actions-supply-chain-compromise/), [Wiz](https://www.wiz.io/blog/trivy-compromised-teampcp-supply-chain-attack)). Leçon pour ton cours : épingler les actions par SHA de commit, y compris celles d'un scanner de sécurité.
+- **Faits.** Outils classiques et actifs : semgrep (LGPL-2.1, v1.185.0), trivy (Apache-2.0, v0.76.2), trufflehog (AGPL-3.0, v3.99.9), nuclei (MIT, v3.11.1), clamav (GPL-2.0, 1.5.4). Aucun ne s'installe dans Claude Code. devsecops-dojo utilise déjà gitleaks, bandit et pip-audit (lu dans ses workflows).
+- **semgrep — S'inspirer (devsecops-dojo).** Règles par motifs, plus fines que bandit. L'entrée `semgrep-llm` du bilan reste ouverte.
+- **trivy — S'inspirer (devsecops-dojo).** Le 2026-03-19, des identifiants volés ont servi à réécrire presque toutes les étiquettes de `trivy-action` et de `setup-trivy` vers un code voleur de secrets, et à publier une version v0.69.4 piégée ([Aqua](https://www.aquasec.com/blog/trivy-supply-chain-attack/), [Snyk](https://snyk.io/articles/trivy-github-actions-supply-chain-compromise/), [Wiz](https://www.wiz.io/blog/trivy-compromised-teampcp-supply-chain-attack)). Leçon pour ton cours : épingler les actions par SHA de commit, y compris celles d'un scanner de sécurité.
 - **trufflehog — Écarter.** AGPL, et gitleaks couvre déjà le besoin. Son atout (vérifier qu'un secret est encore valide) appelle les API des fournisseurs.
 - **nuclei, clamav — Hors périmètre.**
 
@@ -132,23 +132,23 @@ Vu en passant (hors liste, selon la doc lue par `claude-code-guide`, non vérifi
 ### Decoding AI, « Agent Evals 101 » (P. Iusztin, 2026-09-22) — S'inspirer
 - **Ce qu'il dit.** Trois questions : le banc (« ça marche ? », on note le résultat), la non-régression (« ça marche encore ? », on note la trajectoire), l'évaluation en ligne. Agent lancé en sous-processus par sa CLI, dépôt de départ épinglé, vérificateur caché jusqu'à la fin. Erreur d'infrastructure jamais comptée comme un échec. Notes binaires, juges LLM seulement pour ce que le code ne peut pas vérifier. k essais par tâche : pass@k, pass^k, instabilité = pass@k − pass^k. Cas de régression tirés d'échecs réels.
 - **Réserves.** Article de cours adossé à Opik (sponsor). Ses chiffres (19 tâches, Qwen3.6-35B à 95 %) illustrent, ils ne prouvent rien.
-- **À reprendre.** WaveEval : la distinction résultat contre trajectoire et les trois métriques sont un bon plan de leçon. Banc de rejeu : compter à part les erreurs d'infrastructure, et rapporter pass^k quand un test a plusieurs répétitions. Tes tests cachés de T16 suivent déjà le principe du vérificateur caché.
+- **À reprendre.** eval-dojo : la distinction résultat contre trajectoire et les trois métriques sont un bon plan de leçon. Banc de rejeu : compter à part les erreurs d'infrastructure, et rapporter pass^k quand un test a plusieurs répétitions. Tes tests cachés de T16 suivent déjà le principe du vérificateur caché.
 
-### Plurai simulation — Écarter pour la configuration, S'inspirer pour WaveEval
+### Plurai simulation — Écarter pour la configuration, S'inspirer pour eval-dojo
 - Plugin Claude Code (`/plurai-simulation:simulate`) qui se connecte par navigateur à un service hébergé : graphe des situations, utilisateurs simulés, plan de correction rejoué. Ni prix, ni licence, ni politique de données, ni mesure sur la page.
-- L'idée d'utilisateurs simulés qui parcourent un graphe de situations vaut une mention dans WaveEval. Rien à installer.
+- L'idée d'utilisateurs simulés qui parcourent un graphe de situations vaut une mention dans eval-dojo. Rien à installer.
 
 ### TechTideOhio/binnacle — Écarter
 - MIT, 85 étoiles, v0.0.1. Lanceur Rust qui cherche 15 binaires d'évaluation sur le PATH ; ces outils sont 15 autres dépôts du même auteur. Scripts PowerShell présents. Trop jeune, aucune mesure examinée.
 
-### VectifyAI/PageIndex — S'inspirer (wavelibrarian)
+### VectifyAI/PageIndex — S'inspirer (librarian-bench)
 - **Faits.** MIT, 40,4 k étoiles, v0.6.0. Construit un arbre de sommaire par document, qu'un LLM parcourt pour trouver les passages : pas d'embeddings ni de base vectorielle. Indexation annoncée à environ 0,001 $ par page ; 98,7 % sur FinanceBench (chiffres de l'auteur). Le dépôt traite les PDF textuels ; OCR et images sont dans l'offre hébergée.
 - **À reprendre.** Une architecture de plus pour ton banc : « arbre + raisonnement » contre BM25 et vecteurs, avec le coût en appels LLM par question comme mesure, puisque c'est là que cette approche paie son absence d'index.
 
-### XERJ Query-1 (article du 2026-11-05, corrigé le 06) — S'inspirer (wavelibrarian)
+### XERJ Query-1 (article du 2026-11-05, corrigé le 06) — S'inspirer (librarian-bench)
 - **Ce qu'il dit.** Un petit modèle (408 Mo, CPU) écrit un programme que le moteur exécute sur des faits stockés ; il répond UNKNOWN ou CONFLICT plutôt que d'inventer. Sur 160 questions : 1 erreur et 35 refus, contre 5 erreurs pour Opus 5.5 avec les bons enregistrements et 9 pour un RAG BM25.
 - **Réserves (dites par les auteurs).** Questions tirées du jeu de développement ; données et correcteur non publiés ; refuse trop (383 sur 1 600) ; 20 refus sur 20 sur un grand espace de faits ; modèle non ouvert. Installation par `curl | sh`.
-- **À reprendre.** Compter l'abstention à part des erreurs dans le banc de wavelibrarian.
+- **À reprendre.** Compter l'abstention à part des erreurs dans le banc de librarian-bench.
 
 ### NVIDIA/auto-ontology, ParusDB/parusdb, metal3d/ecluse — Hors périmètre
 - **auto-ontology** (Apache-2.0, 12,7 k étoiles) : ontologie construite depuis les métadonnées d'une base, exposée par MCP ; Next.js, FastAPI, Postgres ; clé NVIDIA NIM. Piste client sur des données d'entreprise, comme open-ontologies.
