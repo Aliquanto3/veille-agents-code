@@ -1,44 +1,57 @@
 # veille-agents-code
 
-Veille outillée sur les agents de code (Claude Code en priorité) : plugins, skills, serveurs MCP et pratiques, classés par problématique, comparés aux fonctions natives, et vérifiés contre la littérature et les retours de praticiens.
+Veille technologique outillée **double harnais** (Claude Code + Antigravity) sur les agents de code, l'architecture agentique, l'AI4SDLC, le RAG moderne, l'évaluation et les SLM locaux : évaluée sur **3 axes indépendants** (poste/projets GitHub, clients Grands Comptes contraints, montée en compétence collègues), vérifiée sur la **conformité sécurité/licences (5 niveaux)** et confrontée à des tests empiriques.
 
-*A tooled watch on coding agents (Claude Code first): plugins, skills, MCP servers and practices, grouped by the problem they solve, compared with native features, and checked against research papers and practitioner feedback. Reports are in French.*
+*A dual-harness (Claude Code + Antigravity) tooled tech watch on coding agents, agentic architecture, AI4SDLC, RAG, evals, and local SLMs — scored independently across 3 axes (personal dev/projects, constrained Enterprise clients, consultant team upskilling) with a 5-level security/licensing checklist and empirical benchmarks. Reports are in French.*
 
 ## Ce que contient le dépôt
 
-| Dossier | Contenu |
+| Dossier / Fichier | Contenu |
 |---|---|
-| `sources/` | Listes brutes des ressources à examiner, une par vague de veille |
-| `scripts/collecter_depots.py` | Relève les faits publics de chaque dépôt GitHub d'une liste (activité, licence, format : skill, plugin, MCP, hooks) via `gh api` |
-| `scripts/deja_vu.py` | Dit, pour chaque lien d'une liste, s'il a déjà été examiné par la veille et où (sans réseau) |
-| `.claude/skills/veille-liens/` | Skill `/veille-liens` : passe une nouvelle liste de liens au crible (déjà examiné, pertinence, décision, test proposé) |
-| `scripts/numeroter_citations.py` | Numérote les citations d'un rapport et construit l'annexe des sources depuis les digests |
-| `data/depots.json` | Métadonnées collectées (les README bruts restent hors du dépôt, dans `data/raw/`) |
-| `recherche/<run>/` | Un run de recherche : consignes des chercheurs, digests par dimension, vérifications, registre (`.memlog.md`) et rapport `research.md` |
+| `docs/methode-veille-sota.md` | **Méthode canonique SOTA v0.3** : grille 3 axes, checklist conformité 5 niveaux, règle modèle frontier + multi-sources, radar top-down (8 thèmes), contre-expertise en aveugle et schéma `bilan.json` v0.3 |
+| `AGENTS.md` | Consignes concises du dépôt pour tous les agents (Claude Code, Antigravity, agents compatibles) |
+| `.claude/skills/` & `.agents/skills/` | Skills double harnais : `veille-liens` (v2, 3 axes + conformité) et `contre-expertise` (audit croisé en aveugle + fraîcheur mensuelle) |
+| `sources/` | Listes brutes des ressources examinées, une par vague de veille |
+| `scripts/deja_vu.py` | Vérifie hors ligne si un lien a déjà été examiné, ses verdicts 3 axes, alertes actives et fraîcheur (`>45j`) |
+| `scripts/collecter_depots.py` | Collecte via `gh api` les faits publics d'une liste GitHub (mode `--fusionner` pour préserver les vagues précédentes + marqueurs conformité/agents) |
+| `scripts/audit_fraicheur.py` | Audite la parité `bilan.json` ↔ `donnees.json`, le schéma 3 axes, les alertes sécu/licences, les outils actifs `>45j` et (avec `--gh`) les gels `>60j` / dérives de licence |
+| `scripts/generer_html.py` | Génère la page HTML autonome [`synthese/veille-agents-code.html`](synthese/veille-agents-code.html) (alertes sécu/licences, tableau filtrable 3 axes, radar, matrice, problème par problème et rapport complet) |
+| `scripts/numeroter_citations.py` | Numérote les citations d'un rapport de recherche et construit l'annexe des sources |
+| `synthese/` | `bilan.json` & `donnees.json` (163 outils, 16 problèmes), page HTML, compléments par vague et contre-expertises multi-harnais |
+| `tests-pratiques/` | Protocoles, données et résultats des tests pratiques empiriques (T1 à T20) |
+| `recherche/<run>/` | Run initial du 2026-10-24 (digests par dimension, vérifications et rapport `research.md`) |
+| `contexte/` *(hors git)* | Contexte privé local (`projets-locaux.md` : état des dépôts locaux, profil clients Grands Comptes & collègues) |
 
-## Premier run (2026-10-24)
+## Synthèse & Lecture rapide
 
-- Page de lecture (synthèse visuelle, radar, verdicts par problème, puis rapport complet) : [`synthese/veille-agents-code.html`](synthese/veille-agents-code.html), à télécharger et ouvrir dans un navigateur.
-- Rapport : [`recherche/technical-outils-et-pratiques-des-agents-de-code-2026-10-24/research.md`](recherche/technical-outils-et-pratiques-des-agents-de-code-2026-10-24/research.md).
-- Le rapport est écrit pour la configuration de son auteur (Windows, abonnement Claude Max, méthode BMAD, plugin [agent-cost-kit](https://github.com/Aliquanto3/agent-cost-kit)) : ses verdicts ne valent pas tels quels pour un autre contexte.
+- **Guide pédagogique interactif de tous tes liens (Oct.–Déc. 2026, 10 thématiques, 5 harnais, écarts Claude Code)** : [`synthese/guide-pedagogique-liens.html`](synthese/guide-pedagogique-liens.html) (régénérable via `uv run --no-project python -I scripts/generer_guide_liens.py`).
+- **Page visuelle autonome (v0.3 — 163 outils, 3 axes, bandeau alertes sécu/licences)** : [`synthese/veille-agents-code.html`](synthese/veille-agents-code.html) (à ouvrir dans un navigateur).
+- **Synthèse globale de contre-expertise (6 vagues / 137 ressources uniques)** : [`synthese/synthese-globale-contre-expertise-antigravity.md`](synthese/synthese-globale-contre-expertise-antigravity.md).
+- **Méthode canonique** : [`docs/methode-veille-sota.md`](docs/methode-veille-sota.md).
+- **Rapport initial (2026-10-24)** : [`recherche/technical-outils-et-pratiques-des-agents-de-code-2026-10-24/research.md`](recherche/technical-outils-et-pratiques-des-agents-de-code-2026-10-24/research.md).
 
-- 47 dépôts et 6 articles, 10 dimensions : méthode, design front, contexte et mémoire, coûts, routage cloud / local, revue et sécurité, tests, orchestration et expérience, littérature scientifique, cabinets et praticiens.
-- Méthode : recherche parallèle avec la skill BMAD `bmad-deep-recon`, une source par affirmation, puis vérification des 21 affirmations porteuses par des agents au contexte vierge (15 confirmées, 4 non vérifiées faute de source indépendante, 2 contestées et corrigées).
-- Constat principal : en 2026, la différence vient du cadrage de l'agent (contexte court, contrôles automatiques, validation tôt) plus que des plugins ; la plupart des dépôts les plus étoilés ont un équivalent natif.
-
-## Refaire une collecte et la page
+## Commandes courantes
 
 ```sh
-uv run --no-project python -I scripts/collecter_depots.py sources/<liste>.txt
-uv run --no-project python -I scripts/numeroter_citations.py recherche/<run>
-uv run --no-project --with markdown python -I scripts/generer_html.py recherche/<run> synthese/veille-agents-code.html
+# Vérifier les liens déjà vus et leur fraîcheur (hors ligne)
+uv run --no-project python -I scripts/deja_vu.py sources/<liste>.txt
+
+# Collecter des dépôts GitHub en fusionnant dans data/depots.json
+uv run --no-project python -I scripts/collecter_depots.py --fusionner sources/<liste>.txt
+
+# Auditer la parité JSON, le schéma 3 axes, les alertes et la fraîcheur (>45j)
+uv run --no-project python -I scripts/audit_fraicheur.py
+uv run --no-project python -I scripts/audit_fraicheur.py --gh
+
+# Régénérer la page HTML autonome
+uv run --no-project --with markdown python -I scripts/generer_html.py recherche/technical-outils-et-pratiques-des-agents-de-code-2026-10-24 synthese/veille-agents-code.html
 ```
 
-Prérequis : `gh` authentifié. Les README collectés sont des données non fiables : ils ne sont jamais exécutés.
+Prérequis pour `--gh` et `collecter_depots.py` : `gh` authentifié. Tout contenu externe collecté est traité comme donnée non fiable et n'est jamais exécuté.
 
 ## Statut
 
-Version 0.2.0 : recherche faite et vérifiée ; 20 tests pratiques conclus sur les projets et les transcriptions d'Anaël, dont trois notes à l'aveugle (design, réécriture, règles de design maison). Bilan outil par outil dans la page de synthèse (partie « Après les tests ») et dans `synthese/bilan.json` ; détail par test dans `tests-pratiques/`.
+**Version 0.3.0 (2026-12-05)** : refonte complète du dispositif en double harnais (Claude Code + Antigravity) suite à la contre-expertise croisée en aveugle des 6 vagues ; 163 outils évalués sur 3 axes indépendants et 16 problèmes ; 20 séries de tests pratiques (T1–T20) préservées ; checklist sécurité/licences 5 niveaux et audit automatisé de fraîcheur (`audit_fraicheur.py`).
 
 ## Licence
 

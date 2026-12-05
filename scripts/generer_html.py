@@ -1,9 +1,10 @@
-"""Génère la page de lecture HTML : synthèse visuelle (catégories, radar, carte outils × problèmes,
-verdicts par problème, nouveautés) suivie du rapport complet.
+"""Génère la page de lecture HTML autonome (v0.3 — 3 axes : Poste/Projets, Clients Grands Comptes, Collègues,
+alertes sécurité/licences, synthèse visuelle, radar, matrice, verdicts par problème et rapport complet).
 
 Usage : uv run --no-project --with markdown python -I scripts/generer_html.py <dossier_du_run> <sortie.html>
 
-Entrées : synthese/donnees.json et <dossier_du_run>/research.md. Sortie : un fichier HTML autonome.
+Entrées : synthese/donnees.json, synthese/bilan.json et <dossier_du_run>/research.md.
+Sortie : un fichier HTML autonome.
 """
 
 import html
@@ -11,6 +12,7 @@ import json
 import math
 import re
 import sys
+from datetime import date
 from pathlib import Path
 
 import markdown
@@ -33,22 +35,38 @@ DECISIONS = {
     "Écarter": ("ecarter", "ecarter"),
     "Hors périmètre": ("hors", "hors"),
 }
+DECISIONS_AXE = {
+    "Adopter/Intégrer": "adopter",
+    "Tester": "essayer",
+    "S'inspirer": "essayer",
+    "Veille": "evaluer",
+    "Écarter": "ecarter",
+    "Hors périmètre": "hors",
+}
+RISQUES = {
+    "ok": ("adopter", "OK"),
+    "vigilance": ("evaluer", "Vigilance"),
+    "bloquant": ("ecarter", "Bloquant"),
+}
 ORIGINE = {
-    "liste": "liste initiale",
-    "liste-doc": "liste initiale (article)",
-    "nouveau": "nouveau",
+    "liste": "liste veille",
+    "liste-doc": "article / papier",
+    "nouveau": "ajout veille",
     "natif": "natif Anthropic",
 }
 COURT = {
     "methode": "Méthode",
     "contexte": "Contexte",
+    "rag-donnees": "RAG & Données",
     "front": "Front",
     "tests": "Tests",
     "revue": "Revue",
     "chaine": "Chaîne d'outils",
     "gouvernance": "Gouvernance",
+    "eval-redteam": "Évals & Red team",
     "couts": "Coûts",
     "routage": "Routage",
+    "slm-modeles": "SLM & Modèles",
     "orchestration": "Orchestration",
     "observabilite": "Mesure",
     "experience": "Expérience",
@@ -56,6 +74,7 @@ COURT = {
 }
 # Angles (degrés, sens trigonométrique, 0 = droite) : un quadrant par famille de problèmes.
 ANGLES = {"concevoir": (90, 180), "verifier": (0, 90), "couts": (180, 270), "piloter": (270, 360)}
+SEUIL_FRAICHEUR_JOURS = 45
 
 
 def e(texte: str) -> str:
@@ -64,6 +83,22 @@ def e(texte: str) -> str:
 
 def badge(verdict: str) -> str:
     return f'<span class="badge {CLASSE_VERDICT.get(verdict, "hors")}">{e(verdict)}</span>'
+
+
+def badge_axe(valeur: str | None) -> str:
+    if not valeur:
+        return '<span class="badge hors">—</span>'
+    return f'<span class="badge {DECISIONS_AXE.get(valeur, "hors")}">{e(valeur)}</span>'
+
+
+def badge_risque(conformite: dict | None) -> str:
+    if not conformite:
+        return '<span class="badge hors">—</span>'
+    r = conformite.get("risque", "ok")
+    cls, lib = RISQUES.get(r, ("hors", r))
+    lic = conformite.get("licence", "")
+    lic_html = f'<div class="petit">{e(lic)}</div>' if lic else ""
+    return f'<span class="badge {cls}">{e(lib)}</span>{lic_html}'
 
 
 def lien_outil(outil: dict) -> str:
@@ -88,13 +123,23 @@ def anneau_final(bilan: dict) -> str:
 
 def etiquette_origine(outil: dict) -> str:
     origine = outil["origine"]
-    return f'<span class="origine {origine}">{e(ORIGINE[origine])}</span>'
+    return f'<span class="origine {origine}">{e(ORIGINE.get(origine, origine))}</span>'
+
+
+def est_a_rafraichir(b: dict, aujourd_hui: date) -> bool:
+    v = b.get("verifie_le")
+    if not v:
+        return True
+    try:
+        return (aujourd_hui - date.fromisoformat(v)).days > SEUIL_FRAICHEUR_JOURS
+    except ValueError:
+        return True
 
 
 def radar(donnees: dict, outils: dict, quadrant_de: dict) -> tuple[str, dict]:
     """Construit le SVG du radar et renvoie aussi le numéro attribué à chaque outil."""
-    taille, centre, rayon = 940, 470, 440
-    bornes = [0, 0.3, 0.55, 0.8, 1.0]
+    taille, centre, rayon = 980, 490, 460
+    bornes = [0, 0.28, 0.52, 0.76, 1.0]
     parties = []
     for i in range(4, 0, -1):
         parties.append(f'<circle cx="{centre}" cy="{centre}" r="{rayon * bornes[i]:.0f}" class="anneau a{i}"/>')
@@ -120,21 +165,23 @@ def radar(donnees: dict, outils: dict, quadrant_de: dict) -> tuple[str, dict]:
         for anneau_index, anneau in enumerate(ANNEAUX):
             cellule = [o for o in outils.values() if quadrant_de[o["problemes"][0]] == q and o["verdict"] == anneau]
             debut, fin = ANGLES[q]
-            marge = 22 if anneau_index == 0 else 11
+            marge = 20 if anneau_index == 0 else 8
             for i, o in enumerate(cellule):
                 n += 1
                 numeros[o["id"]] = n
                 angle = math.radians(debut + marge + (i + 0.5) * (fin - debut - 2 * marge) / len(cellule))
                 r_in, r_out = rayon * bornes[anneau_index], rayon * bornes[anneau_index + 1]
-                fraction = (0.3, 0.72, 0.5)[i % 3] if anneau_index else (0.55, 0.85, 0.7)[i % 3]
+                fraction = (0.22, 0.5, 0.78, 0.36, 0.64)[i % 5] if anneau_index else (0.52, 0.84, 0.68)[i % 3]
                 r = r_in + (r_out - r_in) * fraction
                 x, y = centre + r * math.cos(angle), centre - r * math.sin(angle)
                 classe = f'blip {CLASSE_VERDICT[anneau]} {o["origine"]}'
-                titre = f'{n}. {o["nom"]} : {anneau} ({ORIGINE[o["origine"]]})'
+                gc = (o["bilan"].get("axes") or {}).get("clients_gc", "")
+                gc_txt = f" | Clients GC : {gc}" if gc else ""
+                titre = f'{n}. {o["nom"]} : {anneau} ({ORIGINE.get(o["origine"], o["origine"])}){gc_txt}'
                 if o["origine"] == "natif":
                     forme = f'<rect x="{x - 9:.1f}" y="{y - 9:.1f}" width="18" height="18" rx="3"/>'
                 else:
-                    forme = f'<circle cx="{x:.1f}" cy="{y:.1f}" r="10"/>'
+                    forme = f'<circle cx="{x:.1f}" cy="{y:.1f}" r="9.5"/>'
                 parties.append(
                     f'<a href="#pb-{o["problemes"][0]}" class="{classe}"><title>{e(titre)}</title>{forme}'
                     f'<text x="{x:.1f}" y="{y + 3.5:.1f}" text-anchor="middle">{n}</text></a>'
@@ -154,7 +201,8 @@ def legende_radar(donnees: dict, outils: dict, numeros: dict, quadrant_de: dict)
         lignes = []
         for o in sorted((o for o in outils.values() if o["id"] in numeros and quadrant_de[o["problemes"][0]] == q["id"]),
                         key=lambda o: numeros[o["id"]]):
-            lignes.append(f'<li><span class="num">{numeros[o["id"]]}</span> {lien_outil(o)} {badge(o["verdict"])} {etiquette_origine(o)}</li>')
+            alerte = ' <span class="badge ecarter" title="Alerte sécurité ou licence">!</span>' if o["bilan"].get("alerte") else ""
+            lignes.append(f'<li><span class="num">{numeros[o["id"]]}</span> {lien_outil(o)} {badge(o["verdict"])} {etiquette_origine(o)}{alerte}</li>')
         blocs.append(f'<div class="legende-q"><h4>{e(q["nom"])}</h4><ol>{"".join(lignes)}</ol></div>')
     return '<div class="legendes">' + "".join(blocs) + "</div>"
 
@@ -173,20 +221,31 @@ def matrice(donnees: dict, outils: dict) -> str:
                     cellules.append('<td class="c" title="problème secondaire">○</td>')
                 else:
                     cellules.append('<td class="c"></td>')
+            axes = o["bilan"].get("axes") or {}
+            tags = [o["origine"].replace("liste-doc", "liste")]
+            if axes.get("clients_gc") in ("Adopter/Intégrer", "Tester"):
+                tags.append("gc-top")
+            if axes.get("collegues") in ("Adopter/Intégrer", "Tester"):
+                tags.append("collegues-top")
+            if o["bilan"].get("alerte"):
+                tags.append("alerte")
             lignes.append(
-                f'<tr data-tags="{o["origine"].replace("liste-doc", "liste")}"><th scope="row">{lien_outil(o)} {etiquette_origine(o)}</th>'
-                f'<td>{badge_decision(o)}</td>{"".join(cellules)}</tr>'
+                f'<tr data-tags="{" ".join(tags)}"><th scope="row">{lien_outil(o)} {etiquette_origine(o)}</th>'
+                f'<td>{badge_decision(o)}</td><td>{badge_axe(axes.get("clients_gc"))}</td>{"".join(cellules)}</tr>'
             )
     filtres = (
         '<div class="filtres" data-cible="matrice" role="group" aria-label="Filtrer les outils">'
         '<button data-filtre="tous" class="actif">Tous</button>'
-        '<button data-filtre="liste">Liste initiale</button>'
-        '<button data-filtre="nouveau">Nouveaux</button>'
-        '<button data-filtre="natif">Natifs Anthropic</button></div>'
+        '<button data-filtre="liste">Listes veille</button>'
+        '<button data-filtre="nouveau">Ajouts veille</button>'
+        '<button data-filtre="natif">Natifs Anthropic</button>'
+        '<button data-filtre="gc-top">Clients GC (Adopter/Tester)</button>'
+        '<button data-filtre="collegues-top">Collègues (Adopter/Tester)</button>'
+        '<button data-filtre="alerte">Alertes sécu/licences</button></div>'
     )
     return (
         filtres
-        + '<div class="defile"><table class="matrice" id="matrice"><thead><tr><th scope="col">Outil</th><th scope="col">Décision</th>'
+        + '<div class="defile"><table class="matrice" id="matrice"><thead><tr><th scope="col">Outil</th><th scope="col">Poste</th><th scope="col">Clients GC</th>'
         + entete
         + "</tr></thead><tbody>"
         + "".join(lignes)
@@ -204,7 +263,8 @@ def classer(p: dict, outils: dict) -> dict:
              "S'inspirer": "ecartes", "Écarter": "ecartes", "Hors périmètre": "hors"}
     colonnes: dict[str, list] = {"recommandes": [], "doute": [], "ecartes": [], "hors": []}
     for ident, texte in pourquoi.items():
-        colonnes[cible[outils[ident]["bilan"]["decision"]]].append({"outil": ident, "pourquoi": texte})
+        if ident in outils:
+            colonnes[cible[outils[ident]["bilan"]["decision"]]].append({"outil": ident, "pourquoi": texte})
     return colonnes
 
 
@@ -215,9 +275,19 @@ def liste_verdicts(entrees: list, outils: dict) -> str:
     for entree in entrees:
         o = outils[entree["outil"]]
         b = o["bilan"]
+        axes = b.get("axes") or {}
         veille = f'<br>{e(entree["pourquoi"])}' if entree["pourquoi"] else ""
-        apres = f'<span class="bilan"><b>Après les tests ({e(b["preuve"])})</b> : {e(b["note"])}</span>'
-        items.append(f'<li><strong>{lien_outil(o)}</strong> {badge_decision(o)} {etiquette_origine(o)}{veille}{apres}</li>')
+        meta_axes = ""
+        if axes:
+            meta_axes = (
+                f'<div class="meta-axes">Clients GC : {badge_axe(axes.get("clients_gc"))} · '
+                f'Collègues : {badge_axe(axes.get("collegues"))}</div>'
+            )
+        alerte_html = f'<div class="alerte-inline"><strong>Alerte :</strong> {e(b["alerte"])}</div>' if b.get("alerte") else ""
+        apres = f'<span class="bilan"><b>Bilan ({e(b["preuve"])})</b> : {e(b["note"])}</span>'
+        items.append(
+            f'<li><strong>{lien_outil(o)}</strong> {badge_decision(o)} {etiquette_origine(o)}{meta_axes}{veille}{apres}{alerte_html}</li>'
+        )
     return "<ul>" + "".join(items) + "</ul>"
 
 
@@ -228,7 +298,7 @@ def section_probleme(p: dict, outils: dict, existants: list) -> str:
     outils_existants = ", ".join(e(x["nom"]) for x in existants if p["id"] in x["problemes"])
     hors = ""
     if colonnes["hors"]:
-        hors = '<details class="hors-perimetre"><summary>Hors périmètre</summary>' + liste_verdicts(colonnes["hors"], outils) + "</details>"
+        hors = '<details class="hors-perimetre"><summary>Hors périmètre (poste perso)</summary>' + liste_verdicts(colonnes["hors"], outils) + "</details>"
     return f"""
 <section class="probleme" id="pb-{p["id"]}">
   <h3>{e(p["nom"])}{nouveau}</h3>
@@ -236,15 +306,41 @@ def section_probleme(p: dict, outils: dict, existants: list) -> str:
   <div class="contexte-grille">
     <div class="carte"><h4>Le problème, d'après les sources</h4><p>{e(p["constat"])}</p></div>
     <div class="carte"><h4>État de l'art</h4><ul>{etat}</ul></div>
-    <div class="carte toi"><h4>Chez toi</h4><p>{e(p["chez_toi"])}</p>{f'<p class="petit">Outils en place : {outils_existants}</p>' if outils_existants else ""}</div>
+    <div class="carte toi"><h4>Chez toi & Clients</h4><p>{e(p["chez_toi"])}</p>{f'<p class="petit">Outils en place : {outils_existants}</p>' if outils_existants else ""}</div>
   </div>
   <div class="verdicts">
-    <div class="col recommandes"><h4>Recommandés</h4>{liste_verdicts(colonnes["recommandes"], outils)}</div>
-    <div class="col doute"><h4>Un doute plane</h4>{liste_verdicts(colonnes["doute"], outils)}</div>
-    <div class="col ecartes"><h4>À écarter ou s'en inspirer</h4>{liste_verdicts(colonnes["ecartes"], outils)}</div>
+    <div class="col recommandes"><h4>Recommandés (poste)</h4>{liste_verdicts(colonnes["recommandes"], outils)}</div>
+    <div class="col doute"><h4>À trancher</h4>{liste_verdicts(colonnes["doute"], outils)}</div>
+    <div class="col ecartes"><h4>Écartés ou s'en inspirer (poste)</h4>{liste_verdicts(colonnes["ecartes"], outils)}</div>
   </div>
   {hors}
 </section>"""
+
+
+def bloc_alertes_securite(outils: dict) -> str:
+    alertes = [o for o in outils.values() if o["bilan"].get("alerte") or (o["bilan"].get("conformite") or {}).get("risque") == "bloquant"]
+    if not alertes:
+        return ""
+    ordre_risque = {"bloquant": 0, "vigilance": 1, "ok": 2}
+    alertes.sort(key=lambda o: (ordre_risque.get((o["bilan"].get("conformite") or {}).get("risque", "ok"), 9), o["id"]))
+    lignes = []
+    for o in alertes:
+        b = o["bilan"]
+        conf = b.get("conformite") or {}
+        axes = b.get("axes") or {}
+        texte_alerte = b.get("alerte") or conf.get("note", "")
+        lignes.append(
+            f'<tr><td><strong>{lien_outil(o)}</strong></td>'
+            f'<td>{badge_risque(conf)}</td>'
+            f'<td>{badge_axe(axes.get("clients_gc"))}</td>'
+            f'<td class="note">{e(texte_alerte)}</td></tr>'
+        )
+    return f"""
+<h2 class="partie" id="alertes-securite">Alertes Sécurité, Supply-Chain & Licences ({len(alertes)})</h2>
+<div class="bloc-alerte">
+  <p>Points de vigilance critiques relevés lors de la contre-expertise multi-harnais et de la checklist Conformité 5 niveaux (CVE/CISA KEV/GHSA, doubles licences non-OSI, exclusions UE, télémétrie ou bugs destructifs).</p>
+  <div class="defile"><table class="tableau-bilan"><thead><tr><th scope="col">Outil</th><th scope="col">Risque & Licence</th><th scope="col">Clients GC</th><th scope="col">Alerte vérifiée</th></tr></thead><tbody>{"".join(lignes)}</tbody></table></div>
+</div>"""
 
 
 def rapport_complet(chemin: Path) -> str:
@@ -274,7 +370,7 @@ CSS = """
 html{scroll-behavior:smooth;scroll-padding-top:16px}
 body{margin:0;background:var(--fond);color:var(--texte);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 a{color:var(--lien)}
-.page{display:grid;grid-template-columns:250px minmax(0,1fr);max-width:1400px;margin:0 auto}
+.page{display:grid;grid-template-columns:250px minmax(0,1fr);max-width:1460px;margin:0 auto}
 nav.sommaire{position:sticky;top:0;align-self:start;height:100vh;overflow:auto;padding:24px 16px;border-right:1px solid var(--trait);font-size:14px}
 nav.sommaire a{display:block;padding:3px 0;color:var(--doux);text-decoration:none}
 nav.sommaire a:hover{color:var(--texte)}
@@ -283,14 +379,20 @@ nav.sommaire h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;col
 main{padding:32px 40px 80px;min-width:0}
 header.titre h1{font-size:2rem;line-height:1.2;margin:0 0 6px}
 header.titre p{color:var(--doux);margin:0}
-.chiffres{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:24px 0}
+.chiffres{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:24px 0}
 .chiffre{background:var(--surface);border:1px solid var(--trait);border-radius:10px;padding:12px 14px}
+.chiffre.alerte-kpi{border-left:4px solid var(--ecarter)}
 .chiffre b{display:block;font-size:1.6rem;line-height:1.2}
 .chiffre span{color:var(--doux);font-size:14px}
 h2.partie{font-size:1.5rem;margin:56px 0 8px;padding-top:8px;border-top:2px solid var(--trait)}
-.intro{color:var(--doux);max-width:75ch}
+.intro{color:var(--doux);max-width:78ch}
 .essentiel{background:var(--surface);border:1px solid var(--trait);border-left:4px solid var(--accent);border-radius:10px;padding:16px 20px}
 .essentiel li{margin:6px 0}
+.bloc-alerte{background:var(--surface);border:1px solid var(--ecarter);border-left:4px solid var(--ecarter);border-radius:10px;padding:16px 20px}
+.alerte-inline{margin-top:6px;padding:6px 10px;border-radius:6px;background:var(--ecarter-f);color:var(--ecarter);font-size:13px}
+.meta-axes{margin-top:4px;font-size:12px;color:var(--doux)}
+.projets-pills{margin-top:4px;display:flex;gap:4px;flex-wrap:wrap}
+.pill-projet{font-size:11px;padding:0 6px;border-radius:4px;background:var(--surface2);border:1px solid var(--trait);color:var(--doux)}
 .quadrants{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
 .quadrant{background:var(--surface);border:1px solid var(--trait);border-radius:12px;padding:16px}
 .quadrant h3{margin:0 0 10px;font-size:1.1rem}
@@ -309,7 +411,7 @@ h2.partie{font-size:1.5rem;margin:56px 0 8px;padding-top:8px;border-top:2px soli
 .origine.nouveau{border-color:var(--accent);color:var(--accent)}
 .origine.natif{border-color:var(--essayer);color:var(--essayer)}
 .radar-bloc{display:grid;grid-template-columns:1fr;gap:24px}
-.radar-bloc svg{width:100%;max-width:920px;margin:0 auto;display:block;height:auto;background:var(--surface);border:1px solid var(--trait);border-radius:12px}
+.radar-bloc svg{width:100%;max-width:960px;margin:0 auto;display:block;height:auto;background:var(--surface);border:1px solid var(--trait);border-radius:12px}
 .anneau{fill:none;stroke:var(--trait);stroke-width:1.5}
 .anneau.a1{fill:var(--adopter-f)}.anneau.a2{fill:var(--essayer-f)}.anneau.a3{fill:var(--evaluer-f)}.anneau.a4{fill:var(--ecarter-f)}
 .axe{stroke:var(--trait);stroke-width:2}
@@ -317,7 +419,7 @@ h2.partie{font-size:1.5rem;margin:56px 0 8px;padding-top:8px;border-top:2px soli
 .fond-anneau{fill:var(--surface);opacity:.9;stroke:var(--trait)}
 .nom-quadrant{font-size:17px;font-weight:700;fill:var(--texte)}
 .blip circle,.blip rect{stroke-width:2}
-.blip text{font-size:10px;font-weight:700;pointer-events:none}
+.blip text{font-size:9.5px;font-weight:700;pointer-events:none}
 .blip.adopter circle,.blip.adopter rect{fill:var(--adopter);stroke:var(--adopter)}
 .blip.essayer circle,.blip.essayer rect{fill:var(--essayer);stroke:var(--essayer)}
 .blip.evaluer circle,.blip.evaluer rect{fill:var(--evaluer);stroke:var(--evaluer)}
@@ -330,9 +432,9 @@ h2.partie{font-size:1.5rem;margin:56px 0 8px;padding-top:8px;border-top:2px soli
 .legende-q h4{margin:0 0 4px}
 .legende-q ol{list-style:none;margin:0;padding:0}
 .legende-q li{padding:2px 0}
-.num{display:inline-block;min-width:24px;font-weight:700;color:var(--doux)}
+.num{display:inline-block;min-width:26px;font-weight:700;color:var(--doux)}
 .filtres{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
-.filtres button{font:inherit;font-size:14px;padding:4px 12px;border-radius:999px;border:1px solid var(--trait);background:var(--surface);color:var(--texte);cursor:pointer}
+.filtres button{font:inherit;font-size:13px;padding:4px 11px;border-radius:999px;border:1px solid var(--trait);background:var(--surface);color:var(--texte);cursor:pointer}
 .filtres button.actif{background:var(--accent);border-color:var(--accent);color:#fff}
 .defile{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
 table{border-collapse:collapse;font-size:14px;background:var(--surface)}
@@ -350,7 +452,7 @@ thead th{background:var(--surface2);position:sticky;top:0}
 .carte h4,.col h4{margin:0 0 6px;font-size:14px;text-transform:uppercase;letter-spacing:.04em;color:var(--doux)}
 .carte ul{margin:0;padding-left:18px}
 .carte.toi{border-left:3px solid var(--accent)}
-.petit{font-size:13px;color:var(--doux)}
+.petit{font-size:12px;color:var(--doux)}
 .verdicts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:14px}
 .col{border-radius:8px;padding:12px 14px;font-size:15px}
 .col ul{margin:0;padding-left:18px}.col li{margin:0 0 10px}
@@ -360,7 +462,7 @@ thead th{background:var(--surface2);position:sticky;top:0}
 .vide{color:var(--doux);font-style:italic;margin:0}
 .bilan{display:block;margin-top:4px;font-size:14px;border-left:2px solid var(--accent);padding-left:8px}
 .statut-ouvert{font-size:11px;color:var(--evaluer);white-space:nowrap}
-.tableau-bilan td.note{min-width:300px}
+.tableau-bilan td.note{min-width:290px}
 .tableau-bilan td:first-child{min-width:170px}
 .oui{color:var(--adopter);font-weight:700}.non{color:var(--doux)}
 h3.sous-partie{font-size:1.2rem;margin:32px 0 6px}
@@ -407,8 +509,8 @@ JS = """
 """
 
 
-def partie_bilan(bilan: dict, donnees: dict, outils: dict) -> str:
-    """Partie « Après les tests » : configuration conseillée, duels entre concurrents, bilan outil par outil, tests ouverts."""
+def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) -> str:
+    """Partie « Après les tests & Contre-expertise 3 axes »."""
     setup = "".join(
         f'<tr><th scope="row">{e(s["domaine"])}</th><td>{e(s["garder"])}</td><td>{e(s["changer"])}</td><td>{e(s["ne_pas"])}</td></tr>'
         for s in bilan["setup"]
@@ -424,21 +526,51 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict) -> str:
     for p in donnees["problemes"]:
         for o in (o for o in outils.values() if o["problemes"][0] == p["id"]):
             b = o["bilan"]
+            axes = b.get("axes") or {}
+            conf = b.get("conformite") or {}
+            projets = b.get("projets_cibles") or []
             tags = [DECISIONS[b["decision"]][1], b["statut"]]
             if b["decision"] in ("Déjà en place", "Intégrer"):
                 tags.append("garder")
+            if axes.get("clients_gc") in ("Adopter/Intégrer", "Tester"):
+                tags.append("gc-top")
+            if axes.get("collegues") in ("Adopter/Intégrer", "Tester"):
+                tags.append("collegues-top")
+            if b.get("alerte") or conf.get("risque") == "bloquant":
+                tags.append("alerte")
+            if est_a_rafraichir(b, aujourd_hui):
+                tags.append("a-rafraichir")
+
+            projets_html = ""
+            if projets:
+                projets_html = '<div class="projets-pills">' + "".join(f'<span class="pill-projet">{e(pr)}</span>' for pr in projets) + "</div>"
+            verifie = b.get("verifie_le") or bilan.get("date", "")
+            alerte_html = f'<div class="alerte-inline"><strong>Alerte :</strong> {e(b["alerte"])}</div>' if b.get("alerte") else ""
+            conf_note = f'<div class="petit">Conformité : {e(conf["note"])}</div>' if conf.get("note") else ""
+
             lignes.append(
-                f'<tr data-tags="{" ".join(tags)}"><td>{lien_outil(o)} {etiquette_origine(o)}</td><td>{e(noms_pb[p["id"]])}</td>'
-                f'<td>{badge(o["verdict_veille"])}</td><td>{badge_decision(o)}</td><td>{e(b["preuve"])}</td><td class="note">{e(b["note"])}</td></tr>'
+                f'<tr data-tags="{" ".join(tags)}">'
+                f'<td>{lien_outil(o)} {etiquette_origine(o)}{projets_html}</td>'
+                f'<td>{e(noms_pb[p["id"]])}</td>'
+                f'<td>{badge_decision(o)}</td>'
+                f'<td>{badge_axe(axes.get("clients_gc"))}</td>'
+                f'<td>{badge_axe(axes.get("collegues"))}</td>'
+                f'<td>{badge_risque(conf)}</td>'
+                f'<td>{e(b["preuve"])}<div class="petit">{e(verifie)}</div></td>'
+                f'<td class="note">{e(b["note"])}{conf_note}{alerte_html}</td></tr>'
             )
     filtres = (
         '<div class="filtres" data-cible="tableau-outils" role="group" aria-label="Filtrer le bilan">'
         '<button data-filtre="tous" class="actif">Tous</button>'
-        '<button data-filtre="garder">À intégrer ou en place</button>'
+        '<button data-filtre="garder">Poste : intégrer / en place</button>'
+        '<button data-filtre="gc-top">Clients GC : adopter / tester</button>'
+        '<button data-filtre="collegues-top">Collègues : à transmettre</button>'
+        '<button data-filtre="alerte">Alertes sécu / licences</button>'
         '<button data-filtre="inspirer">S\'en inspirer</button>'
         '<button data-filtre="trancher">À trancher</button>'
-        '<button data-filtre="ecarter">Écartés</button>'
-        '<button data-filtre="ouvert">Encore ouverts</button></div>'
+        '<button data-filtre="ecarter">Écartés (poste)</button>'
+        '<button data-filtre="ouvert">Encore ouverts</button>'
+        '<button data-filtre="a-rafraichir">À rafraîchir (&gt;45j)</button></div>'
     )
     total = len(outils)
     conclus = sum(1 for o in outils.values() if o["bilan"]["statut"] == "conclu")
@@ -448,16 +580,16 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict) -> str:
         f'<tr><th scope="row">{e(t["test"])}</th><td>{e(t["manque"])}</td><td>{e(t["elargir"])}</td></tr>' for t in bilan["tests_ouverts"]
     )
     return f"""
-<p class="intro">Après les tests pratiques du {e(bilan["date"])} : ce que ta configuration devrait garder, ajouter ou laisser de côté, quels concurrents se départagent vraiment, et, pour chacun des {total} outils, la décision et ce qui la fonde (un test, ou l'analyse de la veille seule). {conclus} décisions sur {total} sont conclues ; les autres disent quel test les trancherait.</p>
+<p class="intro">Bilan actualisé le {e(bilan["date"])} (tests pratiques T1–T20 + contre-expertise multi-harnais sur 3 axes : poste/projets, clients Grands Comptes contraints, collègues). {conclus} décisions sur {total} sont conclues côté poste ; les filtres ci-dessous permettent d'isoler directement les recommandations Clients Grands Comptes, Collègues et les alertes sécurité/licences.</p>
 <p>{puces}</p>
-<h3 class="sous-partie" id="setup">Ta configuration recommandée</h3>
+<h3 class="sous-partie" id="setup">Ta configuration recommandée (Axe 1 — Poste)</h3>
 <div class="defile"><table class="tableau-bilan"><thead><tr><th scope="col">Domaine</th><th scope="col">Garder</th><th scope="col">Ajouter ou changer</th><th scope="col">Ne pas faire</th></tr></thead><tbody>{setup}</tbody></table></div>
 <h3 class="sous-partie" id="duels">Concurrents : y a-t-il un gagnant strict ?</h3>
 <p class="intro">« Strictement meilleur » : au moins aussi bon sur la qualité mesurée et moins cher, ou meilleur à coût égal, sur tes données.</p>
 <div class="defile"><table class="tableau-bilan"><thead><tr><th scope="col">Besoin</th><th scope="col">Candidats</th><th scope="col">Meilleur</th><th scope="col">Strict ?</th><th scope="col">Pourquoi</th><th scope="col">Preuve</th></tr></thead><tbody>{duels}</tbody></table></div>
-<h3 class="sous-partie" id="outil-par-outil">Outil par outil</h3>
+<h3 class="sous-partie" id="outil-par-outil">Outil par outil — Grille 3 axes &amp; Conformité ({total} outils)</h3>
 {filtres}
-<div class="defile"><table class="tableau-bilan" id="tableau-outils"><thead><tr><th scope="col">Outil</th><th scope="col">Problème</th><th scope="col">Veille</th><th scope="col">Après les tests</th><th scope="col">Preuve</th><th scope="col">Pourquoi</th></tr></thead><tbody>{"".join(lignes)}</tbody></table></div>
+<div class="defile"><table class="tableau-bilan" id="tableau-outils"><thead><tr><th scope="col">Outil &amp; Projets</th><th scope="col">Problème</th><th scope="col">Poste / Projets</th><th scope="col">Clients GC</th><th scope="col">Collègues</th><th scope="col">Sécu / Licence</th><th scope="col">Preuve &amp; Date</th><th scope="col">Synthèse &amp; Conformité</th></tr></thead><tbody>{"".join(lignes)}</tbody></table></div>
 <h3 class="sous-partie" id="tests-ouverts">Tests encore peu concluants</h3>
 <div class="defile"><table class="tableau-bilan"><thead><tr><th scope="col">Test</th><th scope="col">Ce qui manque</th><th scope="col">Pour l'élargir</th></tr></thead><tbody>{ouverts}</tbody></table></div>"""
 
@@ -478,28 +610,40 @@ def main() -> None:
     au_radar = {k: o for k, o in outils.items() if o["verdict"] in ANNEAUX}
     svg, numeros = radar(donnees, au_radar, quadrant_de)
 
-    nb_liste = sum(1 for o in outils.values() if o["origine"] == "liste")
-    nb_docs = sum(1 for o in outils.values() if o["origine"] == "liste-doc")
-    nb_nouveaux = sum(1 for o in outils.values() if o["origine"] in ("nouveau", "natif"))
+    aujourd_hui = date.today()
+    nb_gc_top = sum(1 for o in outils.values() if (o["bilan"].get("axes") or {}).get("clients_gc") in ("Adopter/Intégrer", "Tester"))
+    nb_col_top = sum(1 for o in outils.values() if (o["bilan"].get("axes") or {}).get("collegues") in ("Adopter/Intégrer", "Tester"))
+    nb_alertes = sum(
+        1 for o in outils.values()
+        if o["bilan"].get("alerte") or (o["bilan"].get("conformite") or {}).get("risque") == "bloquant"
+    )
     chiffres = [
-        (f"{nb_liste} + {nb_docs}", "dépôts et articles de ta liste"),
-        (str(len(donnees["problemes"])), "problèmes, en 4 familles"),
-        (str(nb_nouveaux), "ressources ajoutées par la veille"),
-        (str(len(donnees["nouveaux_problemes"])), "problèmes absents de ta liste"),
-        (str(len(bilan["tests"])), "tests pratiques sur tes dépôts"),
-        (f'{sum(1 for o in outils.values() if o["bilan"]["statut"] == "conclu")} / {len(outils)}', "décisions conclues après les tests"),
+        (str(len(outils)), "outils, modèles et pratiques évalués", False),
+        (str(len(donnees["problemes"])), "problèmes, en 4 familles", False),
+        (str(len(bilan["tests"])), "tests pratiques sur tes dépôts", False),
+        (str(nb_gc_top), "recommandés / à tester Clients GC", False),
+        (str(nb_col_top), "à transmettre aux collègues", False),
+        (str(nb_alertes), "alertes sécurité / licences actives", nb_alertes > 0),
     ]
-    bloc_chiffres = "".join(f'<div class="chiffre"><b>{e(a)}</b><span>{e(b)}</span></div>' for a, b in chiffres)
+    bloc_chiffres = "".join(
+        f'<div class="chiffre{" alerte-kpi" if est_alerte else ""}"><b>{e(a)}</b><span>{e(b)}</span></div>'
+        for a, b, est_alerte in chiffres
+    )
 
     cartes_quadrants = []
     for q in donnees["quadrants"]:
         cartes = []
         for p in (p for p in donnees["problemes"] if p["quadrant"] == q["id"]):
             colonnes = classer(p, outils)
+            gc_pb = sum(
+                1 for o in outils.values()
+                if o["problemes"][0] == p["id"] and (o["bilan"].get("axes") or {}).get("clients_gc") in ("Adopter/Intégrer", "Tester")
+            )
             compte = (
-                f'<span class="badge adopter">{len(colonnes["recommandes"])} recommandés</span>'
-                f'<span class="badge evaluer">{len(colonnes["doute"])} en doute</span>'
-                f'<span class="badge ecarter">{len(colonnes["ecartes"])} à écarter</span>'
+                f'<span class="badge adopter">{len(colonnes["recommandes"])} poste</span>'
+                f'<span class="badge essayer">{gc_pb} clients GC</span>'
+                f'<span class="badge evaluer">{len(colonnes["doute"])} à trancher</span>'
+                f'<span class="badge ecarter">{len(colonnes["ecartes"])} écartés/inspi</span>'
             )
             nouveau = ' <span class="origine nouveau">nouveau</span>' if p.get("nouveau") else ""
             cartes.append(f'<a class="pb-carte" href="#pb-{p["id"]}"><b>{e(p["nom"])}{nouveau}</b><small>{e(p["resume"])}</small><div class="compte">{compte}</div></a>')
@@ -525,75 +669,79 @@ def main() -> None:
     nav_problemes = "".join(f'<a class="niv2" href="#pb-{p["id"]}">{e(p["nom"])}</a>' for p in donnees["problemes"])
 
     essentiel = "<ul>" + "".join(f"<li>{x}</li>" for x in bilan["essentiel"]) + "</ul>"
+    section_alertes = bloc_alertes_securite(outils)
 
     page = f"""<!doctype html>
 <html lang="fr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Veille agents de code</title>
-<meta name="description" content="Synthèse visuelle et rapport complet de la veille du {e(donnees["date"])} sur les outils, plugins et pratiques des agents de code.">
+<title>Veille agents de code (v0.3 — 3 axes)</title>
+<meta name="description" content="Synthèse visuelle 3 axes (poste/projets, clients Grands Comptes, collègues), alertes sécurité/licences et rapport complet — mis à jour le {e(bilan["date"])}.">
 <style>{CSS}</style>
 </head>
 <body>
 <div class="page">
 <nav class="sommaire" aria-label="Sommaire">
-  <h2>Synthèse</h2>
+  <h2>Synthèse v0.3</h2>
   <a href="#essentiel">L'essentiel</a>
-  <a href="#apres-tests">0. Après les tests</a>
-  <a class="niv2" href="#setup">Configuration recommandée</a>
+  {('<a href="#alertes-securite">Alertes sécu &amp; licences</a>' if section_alertes else '')}
+  <a href="#apres-tests">0. Bilan 3 axes &amp; tests</a>
+  <a class="niv2" href="#setup">Configuration poste</a>
   <a class="niv2" href="#duels">Concurrents</a>
-  <a class="niv2" href="#outil-par-outil">Outil par outil</a>
+  <a class="niv2" href="#outil-par-outil">Outil par outil (3 axes)</a>
   <a class="niv2" href="#tests-ouverts">Tests peu concluants</a>
-  <a href="#categories">1. Les catégories de problèmes</a>
+  <a href="#categories">1. Catégories de problèmes</a>
   <a href="#radar">2. Le radar</a>
-  <a href="#carte">3. Quels outils pour quels problèmes</a>
+  <a href="#carte">3. Matrice outils × problèmes</a>
   <a href="#problemes">4. Problème par problème</a>
   {nav_problemes}
-  <a href="#nouveautes">5. Ce que la veille a ajouté</a>
-  <h2>Rapport complet</h2>
+  <a href="#nouveautes">5. Ajouts de la veille</a>
+  <h2>Rapport initial (24/10)</h2>
   <a href="#rapport">Rapport</a>
   {nav_rapport}
 </nav>
 <main>
 <header class="titre">
   <h1>{e(donnees["titre"])}</h1>
-  <p>Veille du {e(donnees["date"])} sur les outils, plugins et pratiques des agents de code, pour la configuration Claude Code d'Anaël : Windows, abonnement Max, BMAD, agent-cost-kit, FastAPI + Jinja2 + HTML/CSS/JS vanilla.</p>
+  <p>Dispositif v0.3 actualisé le {e(bilan["date"])} — double harnais (Claude Code + Antigravity), grille 3 axes : poste/projets Windows 11, clients Grands Comptes contraints (Copilot, Claude Enterprise, Antigravity, Kilo Code) et montée en compétence collègues.</p>
 </header>
 <div class="chiffres">{bloc_chiffres}</div>
 
 <h2 class="partie" id="essentiel">L'essentiel</h2>
 <div class="essentiel">{essentiel}</div>
 
-<h2 class="partie" id="apres-tests">0. Après les tests</h2>
-{partie_bilan(bilan, donnees, outils)}
+{section_alertes}
+
+<h2 class="partie" id="apres-tests">0. Bilan 3 axes &amp; Après les tests</h2>
+{partie_bilan(bilan, donnees, outils, aujourd_hui)}
 
 <h2 class="partie" id="categories">1. Les catégories de problèmes</h2>
-<p class="intro">Treize problèmes que rencontrent les agents de code, regroupés en quatre familles. Chaque carte mène au détail : le problème selon les sources, l'état de l'art, ce que tu as déjà, et les verdicts.</p>
+<p class="intro">{len(donnees["problemes"])} problèmes couvrant les agents de code, le RAG/données, les évaluations/red teaming et les SLM locaux, regroupés en quatre familles. Chaque carte mène au détail.</p>
 <div class="quadrants">{"".join(cartes_quadrants)}</div>
 
-<h2 class="partie" id="radar">2. Le radar</h2>
-<p class="intro">Chaque point est un outil ou une pratique, placé dans la famille de son problème principal et dans l'anneau de son verdict, du centre (Adopter) vers l'extérieur (Écarter). Les outils hors périmètre n'y figurent pas. Survole un point pour son nom, clique pour aller au problème.</p>
-<div class="legende-formes"><span>● plein : liste initiale</span><span>○ creux : nouveau, ajouté par la veille</span><span>■ carré : fonction native ou plugin officiel d'Anthropic</span></div>
+<h2 class="partie" id="radar">2. Le radar (Axe 1 — Poste / Projets)</h2>
+<p class="intro">Chaque point est un outil ou une pratique, placé dans la famille de son problème principal et dans l'anneau de son verdict côté poste, du centre (Adopter) vers l'extérieur (Écarter). Les outils hors périmètre poste n'y figurent pas (voir le tableau 3 axes pour leur statut Clients GC et Collègues). Survole un point pour son nom et son verdict Clients GC.</p>
+<div class="legende-formes"><span>● plein : listes de veille</span><span>○ creux : ajouté par la veille</span><span>■ carré : fonction native ou plugin officiel Anthropic</span></div>
 <div class="radar-bloc">{svg}{legende_radar(donnees, au_radar, numeros, quadrant_de)}</div>
 
 <h2 class="partie" id="carte">3. Quels outils pour quels problèmes</h2>
-<p class="intro">● problème principal de l'outil (couleur du verdict), ○ problème secondaire. Les filtres séparent ta liste initiale des ressources ajoutées par la veille.</p>
+<p class="intro">● problème principal de l'outil (couleur du verdict poste), ○ problème secondaire. Les filtres permettent d'isoler les recommandations Clients Grands Comptes, Collègues et les alertes sécurité/licences.</p>
 {matrice(donnees, outils)}
 
 <h2 class="partie" id="problemes">4. Problème par problème</h2>
-<p class="intro">Pour chaque problème : ce que disent les sources, l'état de l'art, ce que tu as déjà, puis les outils recommandés, ceux sur lesquels un doute plane, et ceux à écarter, avec la raison à chaque fois.</p>
+<p class="intro">Pour chaque problème : constat issu des sources, état de l'art, contexte poste &amp; clients, et détail des outils avec leurs verdicts sur les 3 axes et alertes éventuelles.</p>
 {sections}
 
-<h2 class="partie" id="nouveautes">5. Ce que la veille a ajouté à ta liste</h2>
+<h2 class="partie" id="nouveautes">5. Ce que la veille a ajouté</h2>
 <div class="nouveautes">
-  <div class="carte"><h4>Problèmes que ta liste ne couvrait pas</h4><ul>{nouveaux_pb}</ul></div>
+  <div class="carte"><h4>Problèmes non couverts par la liste initiale</h4><ul>{nouveaux_pb}</ul></div>
   <div class="carte"><h4>Études, radars et enquêtes</h4><ul>{sources}</ul></div>
 </div>
 <div class="carte" style="margin-top:16px"><h4>Ressources ajoutées, par problème</h4><ul>{"".join(nouvelles_ressources)}</ul></div>
 
-<h2 class="partie" id="rapport">Rapport complet</h2>
-<p class="intro">Le rapport de recherche, avec ses 142 sources numérotées (cliquer sur un renvoi mène à la source), la carte des affirmations à revérifier et les tests proposés.</p>
+<h2 class="partie" id="rapport">Rapport initial (2026-10-24)</h2>
+<p class="intro">Le rapport de recherche initial avec ses 142 sources numérotées (les compléments ultérieurs et les contre-expertises multi-harnais sont dans <code>synthese/</code>).</p>
 <article class="rapport">{rapport}</article>
 </main>
 </div>

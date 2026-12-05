@@ -1,0 +1,324 @@
+"""Audite l'intégrité, la fraîcheur (>45j), les alertes sécurité/licences et la couverture de la veille.
+
+Usage :
+  uv run --no-project python -I scripts/audit_fraicheur.py [--jours 45] [--gel-jours 60] [--gh] [--json]
+
+Mode hors ligne (défaut) :
+  - vérifie la parité exacte entre synthese/bilan.json et synthese/donnees.json ;
+  - valide le schéma 3 axes v0.3 de chaque outil ;
+  - recense les alertes sécurité/licences et les risques bloquants ou en vigilance ;
+  - liste les outils actifs à rafraîchir (verifie_le > --jours) ;
+  - mesure la couverture des liens dans sources/*.txt.
+
+Mode en ligne (--gh) :
+  - interroge `gh api repos/<p>/<d>` sur les dépôts GitHub actifs pour détecter
+    les dépôts archivés, gelés (> --gel-jours depuis pushed_at) ou dont la licence SPDX a changé.
+
+Code de retour : 0 si parité et schéma valides, 1 en cas d'erreur structurelle.
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from collections import Counter
+from datetime import date
+from pathlib import Path
+from urllib.parse import urlparse
+
+RACINE = Path(__file__).resolve().parent.parent
+MOTIF_URL = re.compile(r"https?://[^\s<>\"')\]]+")
+MOTIF_GH = re.compile(r"https?://github\.com/([\w.-]+)/([\w.-]+)")
+
+DECISIONS_PERSO = {"Déjà en place", "Intégrer", "S'inspirer", "À trancher", "Écarter", "Hors périmètre"}
+DECISIONS_AXE = {"Adopter/Intégrer", "Tester", "S'inspirer", "Veille", "Écarter", "Hors périmètre"}
+STATUTS = {"conclu", "ouvert"}
+RISQUES = {"ok", "vigilance", "bloquant"}
+
+
+def canon(url: str) -> str:
+    u = urlparse(url.strip().rstrip(".,;"))
+    chemin = re.sub(r"\.git$", "", u.path.rstrip("/"))
+    return f"{u.netloc.lower().removeprefix('www.')}{chemin}".lower()
+
+
+def gh_repo(proprietaire: str, nom: str) -> dict | None:
+    res = subprocess.run(["gh", "api", f"repos/{proprietaire}/{nom}"], capture_output=True, text=True, encoding="utf-8")
+    if res.returncode != 0:
+        return None
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def est_actif(entree: dict) -> bool:
+    axes = entree.get("axes") or {}
+    return (
+        entree.get("decision") in {"Déjà en place", "Intégrer", "À trancher"}
+        or axes.get("clients_gc") in {"Adopter/Intégrer", "Tester"}
+        or axes.get("collegues") in {"Adopter/Intégrer", "Tester"}
+    )
+
+
+def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
+    donnees = json.loads((RACINE / "synthese" / "donnees.json").read_text(encoding="utf-8"))
+    bilan = json.loads((RACINE / "synthese" / "bilan.json").read_text(encoding="utf-8"))
+
+    outils_donnees = {o["id"]: o for o in donnees["outils"]}
+    outils_bilan = bilan["outils"]
+    problemes_valides = {p["id"] for p in donnees["problemes"]}
+
+    erreurs: list[str] = []
+
+    # 1. Parité exacte et problèmes valides
+    uniquement_donnees = sorted(set(outils_donnees) - set(outils_bilan))
+    uniquement_bilan = sorted(set(outils_bilan) - set(outils_donnees))
+    if uniquement_donnees:
+        erreurs.append(f"Outils présents dans donnees.json mais absents de bilan.json : {uniquement_donnees}")
+    if uniquement_bilan:
+        erreurs.append(f"Outils présents dans bilan.json mais absents de donnees.json : {uniquement_bilan}")
+
+    for oid, o in outils_donnees.items():
+        pbs = o.get("problemes") or []
+        if not pbs:
+            erreurs.append(f"{oid} : aucun problème associé dans donnees.json")
+        for pb in pbs:
+            if pb not in problemes_valides:
+                erreurs.append(f"{oid} : problème inconnu « {pb} » dans donnees.json")
+
+    # 2. Validation schéma v0.3 + collecte alertes / fraîcheur
+    aujourd_hui = date.today()
+    date_defaut = bilan.get("date")
+    alertes: list[dict] = []
+    risques_non_ok: list[dict] = []
+    a_rafraichir_actifs: list[dict] = []
+    a_rafraichir_passifs: list[dict] = []
+    stats_perso: Counter[str] = Counter()
+    stats_gc: Counter[str] = Counter()
+    stats_collegues: Counter[str] = Counter()
+    stats_risque: Counter[str] = Counter()
+
+    for oid, b in outils_bilan.items():
+        dec = b.get("decision")
+        if dec not in DECISIONS_PERSO:
+            erreurs.append(f"{oid} : decision invalide « {dec} »")
+        if b.get("statut") not in STATUTS:
+            erreurs.append(f"{oid} : statut invalide « {b.get('statut')} »")
+        for champ in ("preuve", "note"):
+            if not isinstance(b.get(champ), str) or not b[champ].strip():
+                erreurs.append(f"{oid} : champ requis manquant ou vide « {champ} »")
+
+        verifie_le = b.get("verifie_le")
+        if not verifie_le:
+            erreurs.append(f"{oid} : champ requis « verifie_le » manquant")
+        else:
+            try:
+                age = (aujourd_hui - date.fromisoformat(verifie_le)).days
+                if age > seuil_jours:
+                    item = {"id": oid, "verifie_le": verifie_le, "age_jours": age, "decision": dec, "clients_gc": (b.get("axes") or {}).get("clients_gc")}
+                    if est_actif(b):
+                        a_rafraichir_actifs.append(item)
+                    else:
+                        a_rafraichir_passifs.append(item)
+            except ValueError:
+                erreurs.append(f"{oid} : date verifie_le invalide « {verifie_le} »")
+
+        axes = b.get("axes")
+        if not isinstance(axes, dict):
+            erreurs.append(f"{oid} : champ requis « axes » manquant")
+        else:
+            p_dec = axes.get("perso_projets")
+            gc_dec = axes.get("clients_gc")
+            col_dec = axes.get("collegues")
+            if p_dec not in DECISIONS_PERSO:
+                erreurs.append(f"{oid} : axes.perso_projets invalide « {p_dec} »")
+            elif p_dec != dec:
+                erreurs.append(f"{oid} : incohérence decision (« {dec} ») != axes.perso_projets (« {p_dec} »)")
+            if gc_dec not in DECISIONS_AXE:
+                erreurs.append(f"{oid} : axes.clients_gc invalide « {gc_dec} »")
+            if col_dec not in DECISIONS_AXE:
+                erreurs.append(f"{oid} : axes.collegues invalide « {col_dec} »")
+            stats_perso[p_dec or "?"] += 1
+            stats_gc[gc_dec or "?"] += 1
+            stats_collegues[col_dec or "?"] += 1
+
+        if "projets_cibles" not in b or not isinstance(b["projets_cibles"], list):
+            erreurs.append(f"{oid} : champ requis « projets_cibles » doit être une liste")
+
+        conf = b.get("conformite")
+        if not isinstance(conf, dict):
+            erreurs.append(f"{oid} : champ requis « conformite » manquant")
+        else:
+            risque = conf.get("risque")
+            if risque not in RISQUES:
+                erreurs.append(f"{oid} : conformite.risque invalide « {risque} »")
+            else:
+                stats_risque[risque] += 1
+            if not conf.get("licence") or not conf.get("note"):
+                erreurs.append(f"{oid} : conformite.licence et conformite.note requis")
+            if risque in ("bloquant", "vigilance"):
+                risques_non_ok.append(
+                    {
+                        "id": oid,
+                        "nom": outils_donnees.get(oid, {}).get("nom", oid),
+                        "risque": risque,
+                        "licence": conf.get("licence"),
+                        "note": conf.get("note"),
+                    }
+                )
+
+        if b.get("alerte"):
+            alertes.append(
+                {
+                    "id": oid,
+                    "nom": outils_donnees.get(oid, {}).get("nom", oid),
+                    "risque": (conf or {}).get("risque", "?"),
+                    "licence": (conf or {}).get("licence", "?"),
+                    "alerte": b["alerte"],
+                }
+            )
+
+    # 3. Couverture des listes sources/*.txt
+    urls_sources: set[str] = set()
+    for f in sorted((RACINE / "sources").glob("*.txt")):
+        for u in MOTIF_URL.findall(f.read_text(encoding="utf-8", errors="replace")):
+            urls_sources.add(canon(u.rstrip(".,;")))
+    urls_donnees = {canon(o["url"]) for o in donnees["outils"] if o.get("url")}
+    couvertes_donnees = len(urls_sources & urls_donnees)
+
+    # 4. Optionnel : contrôle GitHub en ligne sur les dépôts actifs
+    controles_gh: list[dict] = []
+    if verifier_gh:
+        for oid, o in outils_donnees.items():
+            b = outils_bilan.get(oid)
+            if not b or not est_actif(b):
+                continue
+            m = MOTIF_GH.match(o.get("url") or "")
+            if not m:
+                continue
+            prop, nom = m.group(1), re.sub(r"\.git$", "", m.group(2))
+            info = gh_repo(prop, nom)
+            if info is None:
+                controles_gh.append({"id": oid, "depot": f"{prop}/{nom}", "statut": "erreur_api"})
+                continue
+            pushed = (info.get("pushed_at") or "")[:10]
+            jours_push = (aujourd_hui - date.fromisoformat(pushed)).days if pushed else None
+            spdx = (info.get("license") or {}).get("spdx_id")
+            signaux: list[str] = []
+            if info.get("archived"):
+                signaux.append("archivé")
+            if jours_push is not None and jours_push > seuil_gel:
+                signaux.append(f"gelé ({jours_push}j sans push)")
+            lic_connue = (b.get("conformite") or {}).get("licence", "")
+            if spdx and spdx not in ("NOASSERTION", "NONE") and spdx.lower() not in lic_connue.lower():
+                signaux.append(f"licence SPDX « {spdx} » vs « {lic_connue} »")
+            if signaux:
+                controles_gh.append(
+                    {
+                        "id": oid,
+                        "depot": info.get("full_name", f"{prop}/{nom}"),
+                        "dernier_push": pushed,
+                        "spdx": spdx,
+                        "signaux": signaux,
+                    }
+                )
+
+    return {
+        "date_audit": aujourd_hui.isoformat(),
+        "date_bilan": date_defaut,
+        "seuil_fraicheur_jours": seuil_jours,
+        "total_outils": len(outils_bilan),
+        "total_problemes": len(donnees["problemes"]),
+        "erreurs": erreurs,
+        "stats": {
+            "perso_projets": dict(stats_perso),
+            "clients_gc": dict(stats_gc),
+            "collegues": dict(stats_collegues),
+            "risque": dict(stats_risque),
+        },
+        "couverture_sources": {
+            "urls_uniques_sources": len(urls_sources),
+            "presentes_dans_donnees_json": couvertes_donnees,
+        },
+        "alertes_actives": alertes,
+        "risques_bloquants": [r for r in risques_non_ok if r["risque"] == "bloquant"],
+        "risques_vigilance": [r for r in risques_non_ok if r["risque"] == "vigilance"],
+        "a_rafraichir_actifs": a_rafraichir_actifs,
+        "a_rafraichir_passifs": a_rafraichir_passifs,
+        "controles_gh": controles_gh,
+    }
+
+
+def afficher_markdown(rapport: dict) -> None:
+    print(f"# Audit de fraîcheur et d'intégrité — {rapport['date_audit']}\n")
+    print(f"- **Outils suivis** : {rapport['total_outils']} (sur {rapport['total_problemes']} problèmes)")
+    print(f"- **Erreurs structurelles / parité** : {len(rapport['erreurs'])}")
+    print(f"- **Alertes sécurité / licences actives** : {len(rapport['alertes_actives'])}")
+    print(f"- **Risques** : bloquant={rapport['stats']['risque'].get('bloquant', 0)}, vigilance={rapport['stats']['risque'].get('vigilance', 0)}, ok={rapport['stats']['risque'].get('ok', 0)}")
+    print(f"- **Actifs à rafraîchir (>{rapport['seuil_fraicheur_jours']}j)** : {len(rapport['a_rafraichir_actifs'])}")
+    cov = rapport["couverture_sources"]
+    print(f"- **Couverture `sources/*.txt` dans `donnees.json`** : {cov['presentes_dans_donnees_json']} / {cov['urls_uniques_sources']} URLs uniques\n")
+
+    if rapport["erreurs"]:
+        print("## Erreurs structurelles (BLOQUANT)\n")
+        for err in rapport["erreurs"]:
+            print(f"- {err}")
+        print()
+
+    print("## Répartition 3 axes\n")
+    for axe in ("perso_projets", "clients_gc", "collegues"):
+        detail = ", ".join(f"{k}: {v}" for k, v in sorted(rapport["stats"][axe].items()))
+        print(f"- **{axe}** : {detail}")
+    print()
+
+    if rapport["alertes_actives"]:
+        print("## Alertes sécurité & licences actives\n")
+        print("| Outil | Risque | Licence | Alerte |")
+        print("|---|---|---|---|")
+        for a in rapport["alertes_actives"]:
+            print(f"| `{a['id']}` ({a['nom']}) | `{a['risque']}` | {a['licence']} | {a['alerte']} |")
+        print()
+
+    if rapport["a_rafraichir_actifs"]:
+        print(f"## Outils actifs à rafraîchir (>{rapport['seuil_fraicheur_jours']} jours)\n")
+        print("| Outil | Vérifié le | Âge (j) | Poste | Clients GC |")
+        print("|---|---|---:|---|---|")
+        for item in sorted(rapport["a_rafraichir_actifs"], key=lambda x: -x["age_jours"]):
+            print(f"| `{item['id']}` | {item['verifie_le']} | {item['age_jours']} | {item['decision']} | {item['clients_gc']} |")
+        print()
+
+    if rapport["controles_gh"]:
+        print("## Signaux GitHub (`--gh`)\n")
+        for c in rapport["controles_gh"]:
+            signaux = ", ".join(c.get("signaux", [c.get("statut", "?")]))
+            print(f"- `{c['id']}` ({c['depot']}) : {signaux}")
+        print()
+
+
+def main() -> None:
+    reconfigurer = getattr(sys.stdout, "reconfigure", None)
+    if reconfigurer:
+        reconfigurer(encoding="utf-8")
+
+    analyseur = argparse.ArgumentParser(description="Audite parité, schéma 3 axes, alertes sécu/licences et fraîcheur de la veille.")
+    analyseur.add_argument("--jours", type=int, default=45, help="Seuil de fraîcheur en jours (défaut : 45).")
+    analyseur.add_argument("--gel-jours", type=int, default=60, help="Seuil de gel d'un dépôt GitHub en jours avec --gh (défaut : 60).")
+    analyseur.add_argument("--gh", action="store_true", help="Contrôle en ligne via `gh api` des dépôts GitHub actifs.")
+    analyseur.add_argument("--json", action="store_true", help="Sortie JSON structurée au lieu de Markdown.")
+    args = analyseur.parse_args()
+
+    rapport = auditer(args.jours, args.gel_jours, args.gh)
+    if args.json:
+        json.dump(rapport, sys.stdout, ensure_ascii=False, indent=1)
+        print()
+    else:
+        afficher_markdown(rapport)
+
+    if rapport["erreurs"]:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

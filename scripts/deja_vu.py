@@ -1,10 +1,11 @@
-"""Dit, pour chaque lien d'une liste, s'il a déjà été examiné par la veille et où.
+"""Dit, pour chaque lien d'une liste, s'il a déjà été examiné par la veille, où, et s'il doit être rafraîchi.
 
 Usage :
-  uv run --no-project python -I scripts/deja_vu.py <fichier de liens | lien> [<lien> ...]
+  uv run --no-project python -I scripts/deja_vu.py [--jours 45] <fichier de liens | lien> [<lien> ...]
 
 Cherche dans : sources/*.txt, synthese/donnees.json, synthese/bilan.json, data/depots.json,
-synthese/complement-*.md, tests-pratiques/PLAN.md et recherche/*/research.md.
+synthese/complement-*.md, synthese/contre-expertise-*.md, synthese/synthese-globale-*.md,
+tests-pratiques/PLAN.md et recherche/*/research.md.
 Écrit un JSON sur la sortie standard. Statut par lien :
   - "connu"    : l'URL ou le couple propriétaire/dépôt figure dans la veille ;
   - "indice"   : seul un nom (dépôt, propriétaire, domaine) apparaît, à confirmer en lisant les lignes citées ;
@@ -12,9 +13,11 @@ synthese/complement-*.md, tests-pratiques/PLAN.md et recherche/*/research.md.
 Ne fait aucun appel réseau et ne modifie rien.
 """
 
+import argparse
 import json
 import re
 import sys
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -59,6 +62,8 @@ def termes(url: str) -> tuple[list[str], list[str]]:
         indices.append(domaine[-2] if len(domaine) >= 2 else hote)
         if morceaux:
             indices.append(morceaux[-1])
+    for arxiv_id in re.findall(r"\b\d{4}\.\d{5}\b", c):
+        surs.append(arxiv_id)
     indices = [i for i in dict.fromkeys(indices) if len(i) >= 4 and i not in BANALS]
     return list(dict.fromkeys(surs)), indices
 
@@ -81,34 +86,101 @@ def charger_json(chemin: Path) -> dict:
         return {}
 
 
-def examiner(url: str, corpus: dict) -> dict:
+def info_fraicheur(entree: dict, date_defaut: str | None, seuil_jours: int, aujourd_hui: date) -> dict:
+    verifie_le = entree.get("verifie_le") or date_defaut
+    age_jours = None
+    a_rafraichir = False
+    if verifie_le:
+        try:
+            age_jours = (aujourd_hui - date.fromisoformat(verifie_le)).days
+            a_rafraichir = age_jours > seuil_jours
+        except ValueError:
+            pass
+    info: dict = {
+        "verifie_le": verifie_le,
+        "age_jours": age_jours,
+        "a_rafraichir": a_rafraichir,
+    }
+    if "axes" in entree:
+        info["axes"] = entree["axes"]
+    if "conformite" in entree:
+        info["conformite"] = entree["conformite"]
+    if entree.get("alerte"):
+        info["alerte"] = entree["alerte"]
+    return info
+
+
+def examiner(url: str, corpus: dict, seuil_jours: int, aujourd_hui: date) -> dict:
     surs, indices = termes(url)
     c = canon(url)
     traces: list[dict] = []
     ids_bilan: set[str] = set()
+    a_rafraichir = False
+    alertes: list[str] = []
 
     for vague, liens in corpus["sources"].items():
         if c in liens:
             traces.append({"force": "sûr", "ou": f"sources/{vague}", "quoi": "lien présent dans la liste"})
 
+    surs_set = set(surs)
     for outil in corpus["donnees"].get("outils", []):
-        if outil.get("url") and canon(outil["url"]) == c:
-            ids_bilan.add(outil["id"])
-            traces.append({"force": "sûr", "ou": "synthese/donnees.json", "quoi": f"outil « {outil['id']} », verdict initial {outil.get('verdict')}"})
+        if outil.get("url"):
+            o_surs, _ = termes(outil["url"])
+            if surs_set & set(o_surs):
+                ids_bilan.add(outil["id"])
+                traces.append(
+                    {
+                        "force": "sûr",
+                        "ou": "synthese/donnees.json",
+                        "quoi": f"outil « {outil['id']} », verdict initial {outil.get('verdict')}",
+                    }
+                )
 
     for depot in corpus["depots"].get("depots", []):
         if any(depot.get(k, "").lower() in surs for k in ("depot", "demande")):
-            traces.append({"force": "sûr", "ou": "data/depots.json", "quoi": f"collecté le {corpus['depots'].get('collecte_le')}, dernier push {depot.get('dernier_push')}"})
+            date_collecte = depot.get("collecte_le") or corpus["depots"].get("collecte_le")
+            traces.append(
+                {
+                    "force": "sûr",
+                    "ou": "data/depots.json",
+                    "quoi": f"collecté le {date_collecte}, dernier push {depot.get('dernier_push')}",
+                }
+            )
 
     outils_bilan = corpus["bilan"].get("outils", {})
+    date_bilan = corpus["bilan"].get("date")
     for cle in outils_bilan:
         if serre(cle) in {serre(t) for t in surs[1:]}:
             ids_bilan.add(cle)
         elif cle not in ids_bilan and serre(cle) in {serre(t) for t in indices}:
-            traces.append({"force": "indice", "ou": "synthese/bilan.json", "quoi": f"clé « {cle} » proche du nom", "bilan": outils_bilan[cle]})
+            entree = outils_bilan[cle]
+            fraicheur = info_fraicheur(entree, date_bilan, seuil_jours, aujourd_hui)
+            traces.append(
+                {
+                    "force": "indice",
+                    "ou": "synthese/bilan.json",
+                    "quoi": f"clé « {cle} » proche du nom",
+                    "bilan": entree,
+                    **fraicheur,
+                }
+            )
     for cle in sorted(ids_bilan):
         if cle in outils_bilan:
-            traces.append({"force": "sûr", "ou": "synthese/bilan.json", "quoi": f"outil « {cle} »", "bilan": outils_bilan[cle]})
+            entree = outils_bilan[cle]
+            fraicheur = info_fraicheur(entree, date_bilan, seuil_jours, aujourd_hui)
+            if fraicheur["a_rafraichir"]:
+                a_rafraichir = True
+            if entree.get("alerte"):
+                alertes.append(entree["alerte"])
+            traces.append(
+                {
+                    "force": "sûr",
+                    "ou": "synthese/bilan.json",
+                    "quoi": f"outil « {cle} »",
+                    "bilan": entree,
+                    **fraicheur,
+                }
+            )
 
     for nom, texte in corpus["textes"].items():
         for force, liste in (("sûr", surs), ("indice", indices)):
@@ -127,17 +199,24 @@ def examiner(url: str, corpus: dict) -> dict:
         statut = "indice"
     else:
         statut = "nouveau"
-    return {"lien": url, "statut": statut, "traces": traces}
+    resultat: dict = {"lien": url, "statut": statut, "a_rafraichir": a_rafraichir, "traces": traces}
+    if alertes:
+        resultat["alertes"] = alertes
+    return resultat
 
 
 def main() -> None:
     reconfigurer = getattr(sys.stdout, "reconfigure", None)
     if reconfigurer:
         reconfigurer(encoding="utf-8")
-    if len(sys.argv) < 2:
-        sys.exit(__doc__)
+
+    analyseur = argparse.ArgumentParser(description="Vérifie quels liens ont déjà été examinés par la veille et leur fraîcheur.")
+    analyseur.add_argument("--jours", type=int, default=45, help="Seuil de fraîcheur en jours avant de signaler a_rafraichir (défaut : 45).")
+    analyseur.add_argument("entrees", nargs="+", help="Fichier(s) de liens ou URL(s) directe(s).")
+    args = analyseur.parse_args()
+
     liens: list[str] = []
-    for argument in sys.argv[1:]:
+    for argument in args.entrees:
         chemin = Path(argument)
         brut = argument if MOTIF_URL.match(argument) else lire(chemin)
         if not brut:
@@ -145,7 +224,14 @@ def main() -> None:
         liens += [u.rstrip(".,;") for u in MOTIF_URL.findall(brut)]
 
     # La liste passée en argument ne compte pas comme trace d'elle-même.
-    exclues = {Path(a).resolve() for a in sys.argv[1:] if Path(a).is_file()}
+    exclues = {Path(a).resolve() for a in args.entrees if Path(a).is_file()}
+    fichiers_textes = [
+        *sorted((RACINE / "synthese").glob("complement-*.md")),
+        *sorted((RACINE / "synthese").glob("contre-expertise-*.md")),
+        *sorted((RACINE / "synthese").glob("synthese-globale-*.md")),
+        RACINE / "tests-pratiques" / "PLAN.md",
+        *sorted((RACINE / "recherche").glob("*/research.md")),
+    ]
     corpus = {
         "sources": {
             f.name: {canon(u) for u in MOTIF_URL.findall(lire(f))}
@@ -157,24 +243,26 @@ def main() -> None:
         "depots": charger_json(RACINE / "data" / "depots.json"),
         "textes": {
             str(f.relative_to(RACINE)).replace("\\", "/"): lire(f)
-            for f in [
-                *sorted((RACINE / "synthese").glob("complement-*.md")),
-                RACINE / "tests-pratiques" / "PLAN.md",
-                *sorted((RACINE / "recherche").glob("*/research.md")),
-            ]
+            for f in fichiers_textes
             if f.is_file()
         },
     }
 
+    aujourd_hui = date.today()
     vus, resultats, doublons = set(), [], []
     for lien in liens:
         if canon(lien) in vus:
             doublons.append(lien)
             continue
         vus.add(canon(lien))
-        resultats.append(examiner(lien, corpus))
-    compte = {s: sum(r["statut"] == s for r in resultats) for s in ("connu", "indice", "nouveau")}
-    json.dump({"compte": compte, "doublons_dans_la_liste": doublons, "liens": resultats}, sys.stdout, ensure_ascii=False, indent=1)
+        resultats.append(examiner(lien, corpus, args.jours, aujourd_hui))
+
+    compte = {
+        **{s: sum(r["statut"] == s for r in resultats) for s in ("connu", "indice", "nouveau")},
+        "a_rafraichir": sum(1 for r in resultats if r["a_rafraichir"]),
+        "avec_alerte": sum(1 for r in resultats if r.get("alertes")),
+    }
+    json.dump({"seuil_fraicheur_jours": args.jours, "compte": compte, "doublons_dans_la_liste": doublons, "liens": resultats}, sys.stdout, ensure_ascii=False, indent=1)
     print()
 
 
