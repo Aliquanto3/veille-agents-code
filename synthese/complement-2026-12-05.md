@@ -208,7 +208,10 @@ Réponse d'Anaël du 2026-12-05. Pour chaque outil client, ce que la vague appor
 ## Suite donnée (Anaël, 2026-12-05)
 
 Tout est validé.
-- T19 et T20 sont lancés le 2026-12-05 avec un bras témoin commun, ce qui économise environ 8 $ sur les 22 $ prévus.
+- T19 et T20 ont tourné le 2026-12-05 avec un bras témoin commun, pour 15,07 $ en tout.
+  - **T19, Trail-Code : écarté.** Coût +4,8 % [−5,4 ; +15,8] contre −15 % visés, réussite égale. L'agent n'a jamais interrogé la carte. Seule l'idée des apprentissages versionnés est gardée.
+  - **T20, code mode : arrêté en phase 0.** `claude -p` ignore le mode, il n'y a donc rien de mesurable pour la chaîne du kit.
+  - Détail dans `tests-pratiques/T19-trail-code/resultats.md` et `T20-code-mode/resultats.md`.
 - Phase 0 de MiniCPM5-15B, mesurée le 2026-12-05 : **échec**. Le pull de `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` passe (9,1 Go, 11 min), mais Ollama 0.40.14 refuse le chargement : `unknown model architecture: 'minicpm5_moe'`. Aucune note de version d'Ollama jusqu'à la 0.40.21 ne cite MiniCPM5 (relevé du jour, non essayé). Le modèle rejoint donc Olala et Inkling dans la liste « en attente du support d'Ollama » de slm-quality-bench. Le modèle téléchargé reste dans Ollama.
 - Les six entrées et la note de modern-web-guidance sont dans `bilan.json` et `donnees.json`, et la page est régénérée.
 - La consigne de curation est dans `~/.claude/CLAUDE.md` (section « Mémoire : signaler, puis curer »), avec `claude-config/memoire/a-curer.md` et `CURATION.md`, poussés (commit `e126500`).

@@ -1,0 +1,471 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index ad0da28..67b61b8 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -210,6 +210,19 @@ ignore_imports = [
+ unmatched_ignore_imports_alerting = "none"
+ allow_indirect_imports = true
+ 
++# AD-5 : l'Agent lit un Passage par `Consultation`, sans port d'écriture ni accès à Jira.
++[[tool.importlinter.contracts]]
++name = "ia.agent : lecture seule"
++type = "forbidden"
++source_modules = ["usine.ia.agent"]
++forbidden_modules = [
++    "usine.ports.source_tickets", "usine.ports.entrepot", "usine.ports.etape",
++    "usine.ports.fournisseur_llm", "usine.ports.cache_llm",
++]
++ignore_imports = ["usine.ia.agent.cli -> usine.**"]
++unmatched_ignore_imports_alerting = "none"
++allow_indirect_imports = true
++
+ [[tool.importlinter.contracts]]
+ name = "rendu : contrats, ports, consultation ; openpyxl, pptx"
+ type = "forbidden"
+diff --git a/src/usine/ia/agent/outils.py b/src/usine/ia/agent/outils.py
+new file mode 100644
+index 0000000..b8f1404
+--- /dev/null
++++ b/src/usine/ia/agent/outils.py
+@@ -0,0 +1,184 @@
++"""Outils de consultation de l'Agent, en lecture seule (FR-39, FR-41, AD-5, AD-11).
++
++Chaque outil prend les `Arguments*` de `contrats.agent` et rend le `Resultat*` lu par
++`Consultation`. Un outil daté rend `AucuneDonnee` quand le Passage ne couvre pas la Date
++d'arrêté. La Pseudonymisation, la trace et la sérialisation reviennent à la passerelle.
++"""
++
++from collections.abc import Callable, Mapping
++from dataclasses import dataclass
++from datetime import date
++from typing import Any
++
++from usine.contrats.agent import (
++    ArgumentsGetMeteo,
++    ArgumentsGetPrevision,
++    ArgumentsGetRisques,
++    ArgumentsGetTendance,
++    ArgumentsListAnomalies,
++    AucuneDonnee,
++    PointTendance,
++    ResultatGetMeteo,
++    ResultatGetPrevision,
++    ResultatGetRisques,
++    ResultatGetTendance,
++    ResultatListAnomalies,
++)
++from usine.contrats.modele import Enregistrement
++from usine.ports.consultation import Consultation
++
++NOMS_OUTILS: tuple[str, ...] = (
++    "get_meteo",
++    "list_anomalies",
++    "get_tendance",
++    "get_prevision",
++    "get_risques",
++)
++"""Noms des cinq outils de l'Agent, dans l'ordre de leur définition."""
++
++
++@dataclass(frozen=True)
++class DefinitionOutil:
++    """Outil de l'Agent avant son enveloppe par la passerelle.
++
++    `executer` valide les arguments JSON par `arguments` (`ValidationError` sinon).
++    """
++
++    nom: str
++    description: str
++    arguments: type[Enregistrement]
++    executer: Callable[[Mapping[str, Any]], Enregistrement]
++
++
++class OutilsConsultation:
++    """Les cinq outils, servis par la `Consultation` d'un Passage."""
++
++    def __init__(self, consultation: Consultation) -> None:
++        self._consultation = consultation
++
++    def _jour(self, date_arrete: date | None) -> date | AucuneDonnee:
++        """Date d'arrêté couverte par le Passage (celle du manifeste par défaut)."""
++        dates = self._consultation.dates_disponibles()
++        if not dates:
++            return AucuneDonnee(date_arrete=date_arrete)
++        jour = date_arrete or self._consultation.manifeste().date_arrete
++        if jour not in dates:
++            return AucuneDonnee(date_arrete=jour)
++        return jour
++
++    def get_meteo(self, arguments: ArgumentsGetMeteo) -> ResultatGetMeteo | AucuneDonnee:
++        """Météo, Règles déclenchantes et évolution J-1 / J-5."""
++        jour = self._jour(arguments.date_arrete)
++        if isinstance(jour, AucuneDonnee):
++            return jour
++        entite = arguments.entite
++        return ResultatGetMeteo(
++            date_arrete=jour,
++            meteos=self._consultation.meteo(jour, entite),
++            evolutions=tuple(
++                e
++                for e in self._consultation.evolution_meteo(jour)
++                if entite is None or e.entite == entite
++            ),
++        )
++
++    def list_anomalies(
++        self, arguments: ArgumentsListAnomalies
++    ) -> ResultatListAnomalies | AucuneDonnee:
++        """Anomalies ouvertes filtrées ; `total` les compte avant la limite."""
++        jour = self._jour(arguments.date_arrete)
++        if isinstance(jour, AucuneDonnee):
++            return jour
++        statut = arguments.statut
++        # `Consultation` ne filtre pas par statut : la limite s'applique après la sélection.
++        resultat = self._consultation.anomalies(
++            date_arrete=jour,
++            entite=arguments.entite,
++            gravite=arguments.gravite,
++            phase=arguments.phase,
++            domaine=arguments.domaine,
++            limite=arguments.limite if statut is None else None,
++        )
++        if statut is None:
++            return resultat
++        retenues = tuple(a for a in resultat.anomalies if a.statut == statut)
++        return ResultatListAnomalies(
++            date_arrete=resultat.date_arrete,
++            anomalies=retenues[: arguments.limite],
++            total=len(retenues),
++        )
++
++    def get_tendance(self, arguments: ArgumentsGetTendance) -> ResultatGetTendance:
++        """Points de Tendance hebdomadaire."""
++        table = self._consultation.tendances(arguments.entite, arguments.code_kpi)
++        return ResultatGetTendance(
++            points=tuple(PointTendance.model_validate(ligne) for ligne in table.to_dicts())
++        )
++
++    def get_prevision(
++        self, arguments: ArgumentsGetPrevision
++    ) -> ResultatGetPrevision | AucuneDonnee:
++        """Prévisions de sortie du rouge."""
++        jour = self._jour(arguments.date_arrete)
++        if isinstance(jour, AucuneDonnee):
++            return jour
++        return ResultatGetPrevision(
++            date_arrete=jour, previsions=self._consultation.previsions(jour, arguments.entite)
++        )
++
++    def get_risques(self, arguments: ArgumentsGetRisques) -> ResultatGetRisques | AucuneDonnee:
++        """Risques d'entrée en rouge."""
++        jour = self._jour(arguments.date_arrete)
++        if isinstance(jour, AucuneDonnee):
++            return jour
++        return ResultatGetRisques(
++            date_arrete=jour, risques=self._consultation.risques(jour, arguments.entite)
++        )
++
++
++def _definition[A: Enregistrement](
++    nom: str, description: str, arguments: type[A], outil: Callable[[A], Enregistrement]
++) -> DefinitionOutil:
++    def executer(brut: Mapping[str, Any]) -> Enregistrement:
++        return outil(arguments.model_validate(dict(brut)))
++
++    return DefinitionOutil(nom, description, arguments, executer)
++
++
++def outils_consultation(consultation: Consultation) -> tuple[DefinitionOutil, ...]:
++    """Définitions des cinq outils (`NOMS_OUTILS`) sur `consultation`."""
++    outils = OutilsConsultation(consultation)
++    return (
++        _definition(
++            "get_meteo",
++            "Météo des Entités à une Date d'arrêté, Règles déclenchantes et évolution"
++            " J-1 / J-5. Filtre facultatif : Entité.",
++            ArgumentsGetMeteo,
++            outils.get_meteo,
++        ),
++        _definition(
++            "list_anomalies",
++            "Anomalies ouvertes à une Date d'arrêté. Filtres facultatifs : Entité, Gravité,"
++            " Phase, domaine, statut ; `limite` borne la liste, `total` compte tout.",
++            ArgumentsListAnomalies,
++            outils.list_anomalies,
++        ),
++        _definition(
++            "get_tendance",
++            "Tendances hebdomadaires des KPI. Filtres facultatifs : Entité, code de KPI.",
++            ArgumentsGetTendance,
++            outils.get_tendance,
++        ),
++        _definition(
++            "get_prevision",
++            "Prévisions de sortie du rouge à une Date d'arrêté. Filtre facultatif : Entité.",
++            ArgumentsGetPrevision,
++            outils.get_prevision,
++        ),
++        _definition(
++            "get_risques",
++            "Risques d'entrée en rouge à une Date d'arrêté. Filtre facultatif : Entité.",
++            ArgumentsGetRisques,
++            outils.get_risques,
++        ),
++    )
+diff --git a/tests/depot/test_import_linter.py b/tests/depot/test_import_linter.py
+index 3bf7e25..a614cd7 100644
+--- a/tests/depot/test_import_linter.py
++++ b/tests/depot/test_import_linter.py
+@@ -23,6 +23,9 @@ CONTRATS_INTERDITS: list[dict[str, Any]] = [
+     for c in PYPROJECT["tool"]["importlinter"]["contracts"]
+     if c["type"] == "forbidden" and c["name"] != NOM_ISOLATION_LLM
+ ]
++NOM_LECTURE_SEULE = "ia.agent : lecture seule"
++"""Contrat d'AD-5, qui restreint un sous-paquet : hors du tableau des couches."""
++CONTRATS_DES_COUCHES = [c for c in CONTRATS_INTERDITS if c["name"] != NOM_LECTURE_SEULE]
+ 
+ # Classement des dépendances directes (groupes compris) : modules importables de chacune.
+ MODULES_DES_DEPENDANCES: dict[str, tuple[str, ...]] = {
+@@ -186,11 +189,11 @@ def test_chaque_dependance_directe_est_classee() -> None:
+ 
+ 
+ def test_chaque_couche_a_un_contrat() -> None:
+-    sources = {c["source_modules"][0] for c in CONTRATS_INTERDITS}
++    sources = {c["source_modules"][0] for c in CONTRATS_DES_COUCHES}
+     assert sources == set(AUTORISATIONS)
+ 
+ 
+-@pytest.mark.parametrize("contrat", CONTRATS_INTERDITS, ids=lambda c: c["name"])
++@pytest.mark.parametrize("contrat", CONTRATS_DES_COUCHES, ids=lambda c: c["name"])
+ def test_interdits_conformes_a_la_liste_blanche(contrat: dict[str, Any]) -> None:
+     attendus = _interdits_attendus(contrat["source_modules"][0])
+     assert sorted(set(contrat["forbidden_modules"]) ^ attendus) == []
+diff --git a/tests/unit/ia/agent/__init__.py b/tests/unit/ia/agent/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/unit/ia/agent/test_outils.py b/tests/unit/ia/agent/test_outils.py
+new file mode 100644
+index 0000000..8b72405
+--- /dev/null
++++ b/tests/unit/ia/agent/test_outils.py
+@@ -0,0 +1,220 @@
++"""Outils de consultation de l'Agent (Story 7.8)."""
++
++import ast
++from datetime import date
++from pathlib import Path
++from typing import Any, cast
++
++import polars as pl
++import pytest
++from pydantic import ValidationError
++
++import usine.ia.agent
++from tests.contrat.consultation.fabriques import passage_palier_2
++from usine.contrats import agent as contrats_agent
++from usine.contrats.agent import (
++    AnomalieResume,
++    ArgumentsListAnomalies,
++    AucuneDonnee,
++    ResultatGetMeteo,
++    ResultatGetPrevision,
++    ResultatGetRisques,
++    ResultatGetTendance,
++    ResultatListAnomalies,
++)
++from usine.contrats.calcul import SCHEMA_TENDANCE
++from usine.contrats.tickets import Gravite, Phase, StatutAnomalie
++from usine.ia.agent.outils import NOMS_OUTILS, OutilsConsultation, outils_consultation
++from usine.ports.consultation import Consultation
++
++JOUR = date(2026, 10, 9)
++VEILLE = date(2026, 10, 8)
++ABSENTE = date(2026, 10, 10)
++OUTILS_DATES = ("get_meteo", "list_anomalies", "get_prevision", "get_risques")
++RESULTATS: dict[str, type[Any]] = {
++    "get_meteo": ResultatGetMeteo,
++    "list_anomalies": ResultatListAnomalies,
++    "get_tendance": ResultatGetTendance,
++    "get_prevision": ResultatGetPrevision,
++    "get_risques": ResultatGetRisques,
++}
++
++
++def _anomalie(numero: int, statut: StatutAnomalie) -> AnomalieResume:
++    return AnomalieResume(
++        cle_ticket=f"PRG-{numero}",
++        entite="ENT-A",
++        gravite=Gravite.bloquante,
++        phase=next(iter(Phase)),
++        domaine="Paiements",
++        statut=statut,
++        age_jours_ouvres=1,
++    )
++
++
++class ConsultationFactice:
++    """Lectures utiles aux outils ; note les appels reçus."""
++
++    def __init__(self, dates: tuple[date, ...] = (VEILLE, JOUR)) -> None:
++        self.dates = dates
++        corriges = (_anomalie(n, StatutAnomalie.en_correction) for n in (2, 3, 4))
++        self.liste = (_anomalie(1, StatutAnomalie.nouvelle), *corriges)
++        self.appels: list[tuple[Any, ...]] = []
++
++    def dates_disponibles(self) -> tuple[date, ...]:
++        return self.dates
++
++    def manifeste(self) -> Any:
++        return type("Manifeste", (), {"date_arrete": JOUR})()
++
++    def meteo(self, date_arrete: date, entite: str | None) -> tuple[()]:
++        self.appels.append(("meteo", date_arrete, entite))
++        return ()
++
++    def evolution_meteo(self, date_arrete: date) -> tuple[()]:
++        return ()
++
++    def anomalies(self, **filtres: Any) -> ResultatListAnomalies:
++        self.appels.append(("anomalies", filtres))
++        return ResultatListAnomalies(
++            date_arrete=filtres["date_arrete"],
++            anomalies=self.liste[: filtres["limite"]],
++            total=len(self.liste),
++        )
++
++    def tendances(self, entite: str | None, code_kpi: str | None) -> pl.DataFrame:
++        self.appels.append(("tendances", entite, code_kpi))
++        return pl.DataFrame(schema=dict(SCHEMA_TENDANCE.colonnes))
++
++    def previsions(self, date_arrete: date, entite: str | None) -> tuple[()]:
++        self.appels.append(("previsions", date_arrete, entite))
++        return ()
++
++    def risques(self, date_arrete: date, entite: str | None) -> tuple[()]:
++        self.appels.append(("risques", date_arrete, entite))
++        return ()
++
++
++def _executer(consultation: object, nom: str, arguments: dict[str, Any]) -> Any:
++    outils = {o.nom: o for o in outils_consultation(cast(Consultation, consultation))}
++    return outils[nom].executer(arguments)
++
++
++@pytest.mark.parametrize("nom", OUTILS_DATES)
++@pytest.mark.parametrize(
++    ("arguments", "jour"), [({}, JOUR), ({"date_arrete": "2026-10-08"}, VEILLE)]
++)
++def test_date_absente_ou_disponible(nom: str, arguments: dict[str, Any], jour: date) -> None:
++    resultat = _executer(ConsultationFactice(), nom, arguments)
++    assert isinstance(resultat, RESULTATS[nom])
++    assert resultat.date_arrete == jour
++
++
++@pytest.mark.parametrize("nom", OUTILS_DATES)
++@pytest.mark.parametrize(
++    ("dates", "arguments", "attendue"),
++    [
++        ((VEILLE, JOUR), {"date_arrete": ABSENTE}, ABSENTE),
++        ((), {"date_arrete": ABSENTE}, ABSENTE),
++        ((), {}, None),
++    ],
++)
++def test_date_sans_passage(
++    nom: str, dates: tuple[date, ...], arguments: dict[str, Any], attendue: date | None
++) -> None:
++    consultation = ConsultationFactice(dates)
++    resultat = _executer(consultation, nom, arguments)
++    assert resultat == AucuneDonnee(date_arrete=attendue)
++    assert resultat.message == "aucune donnée pour cette date"
++    assert consultation.appels == []
++
++
++def test_filtre_statut_avant_la_limite() -> None:
++    consultation = ConsultationFactice()
++    resultat = _executer(consultation, "list_anomalies", {"statut": "en_correction", "limite": 2})
++    assert [a.cle_ticket for a in resultat.anomalies] == ["PRG-2", "PRG-3"]
++    assert resultat.total == 3
++    assert consultation.appels[0][1]["limite"] is None
++
++
++def test_filtres_transmis_a_consultation() -> None:
++    consultation = ConsultationFactice()
++    phase = next(iter(Phase))
++    OutilsConsultation(cast(Consultation, consultation)).list_anomalies(
++        ArgumentsListAnomalies(
++            entite="ENT-A", gravite=Gravite.bloquante, phase=phase, domaine="Paiements", limite=1
++        )
++    )
++    attendus = {
++        "date_arrete": JOUR,
++        "entite": "ENT-A",
++        "gravite": Gravite.bloquante,
++        "phase": phase,
++        "domaine": "Paiements",
++        "limite": 1,
++    }
++    assert consultation.appels == [("anomalies", attendus)]
++
++
++@pytest.mark.parametrize("nom", NOMS_OUTILS)
++def test_arguments_invalides(nom: str) -> None:
++    with pytest.raises(ValidationError):
++        _executer(ConsultationFactice(), nom, {"inconnu": 1})
++
++
++def test_cinq_outils_aux_signatures_des_contrats() -> None:
++    outils = outils_consultation(cast(Consultation, ConsultationFactice()))
++    noms = {"get_meteo", "list_anomalies", "get_tendance", "get_prevision", "get_risques"}
++    assert tuple(o.nom for o in outils) == NOMS_OUTILS
++    assert set(NOMS_OUTILS) == noms and len(outils) == 5
++    assert {n for n in vars(OutilsConsultation) if not n.startswith("_")} == noms
++    for outil in outils:
++        assert outil.arguments is getattr(contrats_agent, outil.arguments.__name__)
++        assert outil.description
++        assert isinstance(outil.executer({}), RESULTATS[outil.nom])
++
++
++def test_lecture_seule_des_imports() -> None:
++    """AD-5 : hors `cli`, `ia.agent` n'importe que les contrats et le port `Consultation`."""
++    importes: set[str] = set()
++    for chemin in Path(usine.ia.agent.__file__).parent.rglob("*.py"):
++        if chemin.name == "cli.py":
++            continue
++        for noeud in ast.walk(ast.parse(chemin.read_text(encoding="utf-8"))):
++            if isinstance(noeud, ast.Import):
++                importes |= {a.name for a in noeud.names}
++            elif isinstance(noeud, ast.ImportFrom):
++                importes.add(noeud.module or "")
++    internes = {m for m in importes if m.split(".")[0] == "usine"}
++    assert all(
++        m == "usine.ports.consultation" or m.startswith(("usine.contrats.", "usine.ia.agent"))
++        for m in internes
++    ), internes
++    assert not {m for m in importes if m.split(".")[0] in {"httpx", "pydantic_ai"}}
++
++
++def test_integration_sur_un_passage_palier_2() -> None:
++    cas = passage_palier_2()
++    consultation = cas.consultation
++    jour = consultation.manifeste().date_arrete
++    entite = {"entite": cas.entite}
++
++    meteo = _executer(consultation, "get_meteo", entite)
++    assert meteo.date_arrete == jour
++    assert [m.entite for m in meteo.meteos] == [cas.entite]
++    assert [e.entite for e in meteo.evolutions] == [cas.entite]
++
++    toutes = consultation.anomalies(entite=cas.entite)
++    statut = toutes.anomalies[0].statut
++    filtrees = _executer(consultation, "list_anomalies", {**entite, "statut": statut.value})
++    assert filtrees.total == sum(a.statut == statut for a in toutes.anomalies)
++    assert all(a.statut == statut for a in filtrees.anomalies)
++
++    tendance = _executer(consultation, "get_tendance", entite)
++    assert tendance.points
++    assert len(tendance.points) == consultation.tendances(cas.entite).height
++
++    prevision = _executer(consultation, "get_prevision", entite)
++    assert prevision.previsions == consultation.previsions(entite=cas.entite) != ()
++    risques = _executer(consultation, "get_risques", {})
++    assert risques.risques == consultation.risques() != ()
