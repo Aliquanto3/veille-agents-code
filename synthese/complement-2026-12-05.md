@@ -209,7 +209,7 @@ Réponse d'Anaël du 2026-12-05. Pour chaque outil client, ce que la vague appor
 
 Tout est validé.
 - T19 et T20 sont lancés le 2026-12-05 avec un bras témoin commun, ce qui économise environ 8 $ sur les 22 $ prévus.
-- La phase 0 de MiniCPM5-15B dans Ollama est lancée.
+- Phase 0 de MiniCPM5-15B, mesurée le 2026-12-05 : **échec**. Le pull de `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` passe (9,1 Go, 11 min), mais Ollama 0.40.14 refuse le chargement : `unknown model architecture: 'minicpm5_moe'`. Aucune note de version d'Ollama jusqu'à la 0.40.21 ne cite MiniCPM5 (relevé du jour, non essayé). Le modèle rejoint donc Olala et Inkling dans la liste « en attente du support d'Ollama » de slm-quality-bench. Le modèle téléchargé reste dans Ollama.
 - Les six entrées et la note de modern-web-guidance sont dans `bilan.json` et `donnees.json`, et la page est régénérée.
 - La consigne de curation est dans `~/.claude/CLAUDE.md` (section « Mémoire : signaler, puis curer »), avec `claude-config/memoire/a-curer.md` et `CURATION.md`, poussés (commit `e126500`).
 - Les deux pistes de story sont dans agent-cost-kit, `docs/amelioration-continue.md` (points 41 et 42, PR #53).
