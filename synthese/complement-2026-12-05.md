@@ -213,6 +213,12 @@ Tout est validé.
   - **T20, code mode : arrêté en phase 0.** `claude -p` ignore le mode, il n'y a donc rien de mesurable pour la chaîne du kit.
   - Détail dans `tests-pratiques/T19-trail-code/resultats.md` et `T20-code-mode/resultats.md`.
 - Phase 0 de MiniCPM5-15B, mesurée le 2026-12-05 : **échec**. Le pull de `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` passe (9,1 Go, 11 min), mais Ollama 0.40.14 refuse le chargement : `unknown model architecture: 'minicpm5_moe'`. Aucune note de version d'Ollama jusqu'à la 0.40.21 ne cite MiniCPM5 (relevé du jour, non essayé). Le modèle rejoint donc Olala et Inkling dans la liste « en attente du support d'Ollama » de slm-quality-bench. Le modèle téléchargé reste dans Ollama.
+- **Ollama mis à jour en 0.40.21 le 2026-12-05** (winget, demande d'Anaël), puis les trois modèles ont été essayés avec une requête de contrôle en français, mesurée sur ce PC :
+  - **MiniCPM5-15B-A2.5B (Q4_K_M) : il tourne.** La montée de version de llama.cpp (b12973) apporte `minicpm5_moe`. Il occupe 9,5 Go, à 32 % sur le CPU et 68 % sur le GPU, et génère environ 60 jetons/s (une mesure). Son français est correct, avec de petites maladresses. Candidat pour slm-quality-bench.
+  - **Inkling 2 Mini (bibliothèque Ollama, iq4_NL, 19 Go avec le projecteur et le drafter) : il tourne sous Windows**, avec le runner `llamacpp`. Mais il ne génère que **4 jetons/s** : les couches en boucle et le débordement de la VRAM de 8 Go le rendent impropre à un usage interactif sur ce PC. Le français est bon.
+  - **Olala mini 7A1B (GGUF officiel d'OVH, Q5_K_M) : il ne tourne pas.** Erreur `unknown model architecture: 'olala'`. Il faut toujours les forks d'OVH.
+  - Ollama 0.40.21 ajoute aussi Qwen4-35B-A3B, candidat pour le banc. Le banc reste épinglé sur 0.40.5 dans `campaigns/*.yaml`.
+  - Les téléchargements ont été lents sur le réseau d'origine (100 à 250 Ko/s, coupures du stockage Cloudflare d'Ollama et de Hugging Face). Ils ont été finis sur données mobiles (3 à 10 Mo/s).
 - Les six entrées et la note de modern-web-guidance sont dans `bilan.json` et `donnees.json`, et la page est régénérée.
 - La consigne de curation est dans `~/.claude/CLAUDE.md` (section « Mémoire : signaler, puis curer »), avec `claude-config/memoire/a-curer.md` et `CURATION.md`, poussés (commit `e126500`).
 - Les deux pistes de story sont dans agent-cost-kit, `docs/amelioration-continue.md` (points 41 et 42, PR #53).
