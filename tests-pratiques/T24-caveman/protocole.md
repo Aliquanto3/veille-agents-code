@@ -18,6 +18,19 @@ Lus le 2026-12-20 par `gh api` (README, `docs/technical/proxy-and-providers.md`,
 - Module `waste-fixes`, actif par défaut : pendant une pause de l'agent, le proxy renvoie la dernière requête à `api.anthropic.com` (`max_tokens: 0`) pour garder le cache au chaud. **Ces requêtes ne passent pas par Claude Code et n'apparaissent pas dans ses transcriptions.** On l'arrête avec `CAVEMAN_CACHE_WARM=off`.
 - Les originaux des blocs repliés sont gardés en clair dans `~/.caveman/ccr.db` et ne sont jamais supprimés d'eux-mêmes. Les pauses de l'agent sont notées dans `~/.caveman/cache-warm-gaps.json`.
 
+## Retours d'autres tests (recherche web du 2026-12-20)
+Huit pages lues (sept chargées ; la page de JetBrains a répondu 403, ses chiffres viennent donc des comptes rendus de tiers). Rien n'a été reproduit.
+- **Proxy et compression des entrées : aucune mesure indépendante trouvée.** Tous les chiffres viennent de l'auteur : −33,2 % de tokens d'entrée en 3.0 (18 paires, artefacts bruts non publiés, une charge HTML à +9,9 %), puis −16,3 % d'entrée et −42,9 % de coût en 5.1 (32 tâches, une exécution chacune). Les autres pages qui en parlent ([wavect.io](https://wavect.io/blog/caveman-3-claude-code-input-compression/), [dev.to/noratang](https://dev.to/noratang/your-coding-agent-isnt-burning-tokens-on-replies-its-burning-them-on-tool-output-a-practical-11aj), [goremy.ai](https://goremy.ai/blog/articles/caveman-5-trim-2-rocks-explained)) reprennent ces chiffres ou relisent la méthode, sans faire tourner caveman. [andrew.ooo](https://andrew.ooo/posts/caveman-claude-code-skill-token-savings-review/) a installé la v5.1.0 dans un conteneur : `caveman shrink` y a laissé passer l'entrée sans la réduire (moteur absent), et il n'a mesuré aucun gain.
+- **Skill « réponses courtes », mesurée par des tiers** :
+  - JetBrains (86 tâches, activation forcée) : −8,5 % de tokens de sortie, qualité égale ; selon [badgerworks](https://www.badgerworks.co.uk/posts/saving-token-spend/), le coût brut du bras skill a pourtant été plus haut de 11,6 %, à cause d'une tâche facturée 8,29 $ ;
+  - [stuckinalocalminima](https://stuckinalocalminima.com/blog/2026/caveman/) (60 tâches × 3, Harbor, coût modélisé) : Claude Code −18,4 % de tokens et −24,5 % de coût ; Codex −3,9 % ; Pass@3 de 91,7 à 86,7 %. Un bras Claude en effort medium atteint la même réussite pour environ 20 % de moins ;
+  - [agentsroom.dev](https://agentsroom.dev/blog/caveman-skill-claude-code-tested) (une exécution par bras, `claude -p`, v5.1.0) : réponse 39 % plus courte, mais session 10 % plus chère, parce que les règles de la skill sont relues à chaque tour.
+- **Ce que le protocole en retient** :
+  1. Le test reste le seul moyen de trancher l'axe poste et projets : personne n'a mesuré le proxy.
+  2. Le coût se juge à la session, cache compris, et non sur un compteur de tokens : agentsroom.dev et le coût brut de JetBrains montrent qu'un gain de tokens peut coûter plus cher.
+  3. Les tests cachés servent à détecter les lignes d'échec de test supprimées par `trim-2`, un risque soulevé dans les commentaires de dev.to.
+  4. La page de stuckinalocalminima affirme que caveman « ne collecte pas de télémétrie », ce que contredit `SECURITY.md` : on s'en tient à `SECURITY.md`.
+
 ## Ce qui est mesuré, et ce qui ne l'est pas
 - Mesuré : le proxy de caveman dans sa configuration livrée (`compress`, profil `max`), sous `dev-story`, sur le banc de rejeu de T19, T21 et T23.
 - Non mesuré :
