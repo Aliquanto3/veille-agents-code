@@ -2,6 +2,8 @@
 
 Proposé le 2026-12-20, **validé par Anaël le 2026-12-20** (budget ≤ 20 $, runs sur l'abonnement, règle de pare-feu sur le proxy ; arbitrages en fin de fichier). Origine : `synthese/complement-2026-12-20-concurrents-cout.md` (fiche caveman et « Reports ») ; entrée `caveman` de `synthese/bilan.json`, axe poste et projets « À trancher ».
 
+**Résultat (2026-12-21) : « Écarter ».** Coût +13,4 % (IC 95 % [+6,2 ; +23,8]) à qualité égale, 19,49 $ dépensés sur 20 $. Détail et explication : `resultats.md`.
+
 ## Question
 caveman (JuliusBrussee/caveman, v5.1.0, Apache-2.0) annonce −42,9 % de coût sur des sessions Claude Code entières. La mesure est de l'auteur : 32 tâches, Sonnet 5.5, une exécution par tâche, IC 95 % de −5,1 à −26,6 % sur les tokens d'entrée. Sur les stories réelles d'agent-cost-kit, le proxy local de caveman, télémétrie coupée et sans `Auto`, baisse-t-il le coût de `dev-story` sans baisser la réussite ?
 

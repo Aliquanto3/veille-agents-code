@@ -56,3 +56,65 @@ Protocole et adaptations : `protocole.md`. Banc : `scripts/t24.py` (copie adapt�
 
 ### Ce que la phase 0 laisse prévoir
 Sur ces stories courtes (contexte de 50 à 100 k, pas de pause), caveman ne peut agir que sur deux leviers : le catalogue d'outils raccourci, qui porte sur des tokens lus depuis le cache à 0,1×, et quelques résultats d'outils raccourcis. Le levier différenciant (repli des anciens résultats) a peu de chances de se déclencher. Une baisse de −15 % paraît peu probable. La phase 1 reste le seul moyen de le vérifier, au plafond prévu.
+
+## Phase 1 (2026-12-20 20 h 21 → 2026-12-21 0 h 32, 18,40 $) : caveman coûte 13 % de plus, verdict « Écarter »
+
+32 runs, 4 stories × 4 répétitions × 2 bras, dans l'ordre tiré de `scripts/plan_t24.json`. Le lot s'est arrêté au plafond de 19 $ avant le dernier run (s78-a4), relancé seul avec un plafond par run abaissé à 0,75 $ (`T24_BUDGET_USD`) pour que le total reste sous 20 $ ; il a coûté 0,24 $. **Total du test : 19,49 $** (phase 0 et sondes comprises) sur 20 $. Tableaux : `uv run --no-project python -I scripts/rapport.py` ; décomposition : `scripts/decomposition.py`. Les métadonnées des requêtes du proxy (compteurs, empreintes, prix, sans contenu ni jeton) sont copiées dans `donnees/proxy/`.
+
+### Résultats (mesuré)
+
+| Story | Bras | Coût médian | Tours (méd.) | Pic de contexte (méd.) | Écrits en cache (méd.) | Sortie (méd.) | Tests cachés (moy.) | Lint propre |
+|---|---|---|---|---|---|---|---|---|
+| s32 | A direct | 0,459 $ | 25 | 52,8 k | 46,8 k | 21,1 k | 87,0 % | 4/4 |
+| s32 | B caveman | 0,563 $ | 24 | 51,0 k | 60,7 k | 26,8 k | 87,0 % | 4/4 |
+| s42 | A | 0,500 $ | 36 | 57,5 k | 48,0 k | 22,7 k | 81,4 % | 4/4 |
+| s42 | B | 0,550 $ | 30 | 48,2 k | 63,4 k | 22,1 k | 82,1 % | 4/4 |
+| s64 | A | 0,854 $ | 64 | 94,8 k | 86,7 k | 30,0 k | 75,0 % | 4/4 |
+| s64 | B | 0,986 $ | 64 | 67,2 k | 118,0 k | 29,5 k | 80,6 % | 4/4 |
+| s78 | A | 0,348 $ | 28 | 39,4 k | 30,7 k | 16,2 k | 100,0 % | 4/4 |
+| s78 | B | 0,351 $ | 24 | 40,0 k | 30,5 k | 17,9 k | 98,9 % | 4/4 |
+
+- **Coût B/A (somme des médianes par story) : +13,4 %, IC 95 % bootstrap apparié [+6,2 ; +23,8]** (16 paires, 10 000 tirages). Moyenne par run : 0,536 $ contre 0,614 $ (+14,4 %). B est plus cher dans les 4 stories.
+- Tests cachés : 85,8 % (A) contre 87,1 % (B), écart +1,3 point, IC [−0,6 ; +3,1]. Lint propre 16/16 dans les deux bras. Un run B (s64-b4) a atteint le plafond de 1 $ (15/18 tests cachés) : son coût est censuré, ce qui avantage B.
+- Conformité : aucune connexion hors des plages d'Anthropic sur 2 718 relevés, aucun préfixe de jeton sur le disque, aucune rupture de cache signalée par le proxy, écart nul entre les tokens du proxy et ceux de la transcription.
+
+### Critère fixé avant les runs
+
+| Condition | Résultat |
+|---|---|
+| Coût ≤ −15 % | non (+13,4 %) |
+| Borne haute de l'IC sous 0 | non (+23,8 %) |
+| Réussite ≥ A − 5 points | oui |
+| Lint ≥ A | oui |
+| Aucune rupture de cache | oui |
+| Conformité (éliminatoire) | oui |
+
+Le coût n'est ni à −15 % ni entre −5 et −15 % : **verdict « Écarter » sur l'axe poste et projets.**
+
+### Pourquoi caveman coûte plus cher (mesuré, sauf mention)
+
+Décomposition par poste au tarif de Sonnet 5.5 (lecture du cache 0,10 $/Mtok, écriture 1 h 4 $/Mtok, sortie 10 $/Mtok), recalcul exact du coût de chaque run :
+
+| Poste, par run | A | B | Écart |
+|---|---|---|---|
+| Écriture en cache | 0,210 $ | 0,278 $ | **+0,068 $** |
+| Sortie | 0,223 $ | 0,243 $ | +0,020 $ |
+| Lecture du cache | 0,103 $ | 0,092 $ | −0,011 $ |
+| Total | 0,536 $ | 0,614 $ | +0,077 $ |
+
+1. **Raccourcir le passé force la réécriture du cache (≈ 90 % du surcoût).** Sur 438 requêtes B, 37 ont replié d'anciens résultats (`epoch-aged-compaction`, 13) ou remplacé un passage répété par un renvoi (`cross-turn-shingle-delta`, 24). Ces requêtes écrivent en moyenne 9 607 tokens en cache, contre 1 890 pour les autres, et portent 32 % de toutes les écritures de B. L'excédent, environ 18 k tokens par run à 4 $/Mtok, fait à lui seul l'écart d'écriture. Ce que caveman retire du passé était relu depuis le cache à 0,10 $/Mtok : il échange des lectures presque gratuites contre des écritures 40 fois plus chères. Sa règle (`ttl_aware`) vise un cache expiré ; sous Claude Code, le cache est écrit à 1 h et n'expire pas pendant un travail continu. Pourquoi la règle s'est déclenchée quand même n'est pas établi (hypothèse : un calcul fondé sur le cache de 5 min).
+2. **Plus d'appels au modèle (≈ 25 % du surcoût).** 27 appels par run contre 24, à tours égaux et à sortie par appel égale. B lit les fichiers par Bash plutôt que par l'outil Read : `sed -n` 4,0 par run contre 2,4, `grep` 1,1 contre 0,1, Read 0,6 contre 2,2 (transcriptions, non versionnées). Les commandes relancées à l'identique restent rares (0,1 par run). La cause du changement d'outil n'est pas établie ; le catalogue d'outils raccourci (`toolschema-shrink`, appliqué à presque toutes les requêtes) est une piste.
+3. **La compression elle-même rapporte peu.** caveman réduit de 54 % le contenu qu'il compresse (342 k → 157 k tokens estimés sur 122 requêtes) et de 21 % le volume relu par appel (32 k contre 41 k tokens), mais sur le poste le moins cher : −0,011 $ par run.
+
+L'agent n'a jamais appelé `caveman_retrieve` : aucun original replié n'a manqué.
+
+### Limites
+- Une seule configuration : Sonnet 5.5 en effort medium, `claude -p`, abonnement Max, 4 stories courtes (pic de contexte de 32 à 100 k), sans pause. Sur un abonnement, le TTL scindé et `clear_thinking` ne jouent pas.
+- Non mesuré : les hooks de la CLI (`shrink-hook`), et la requête de maintien du cache au chaud de fin de session, qui ajouterait du coût en usage réel.
+- Le résultat ne vaut pas pour des sessions où le cache expire (pauses de plus d'une heure) ni pour des contextes beaucoup plus longs : c'est le cas que caveman vise, et il n'est pas testé ici.
+
+### Ce que le test apprend au-delà de caveman
+Sous Claude Code, un outil qui réécrit l'historique de la conversation (repli, compaction, changement de modèle d'un tour à l'autre) se paie en écritures de cache. Il ne peut être rentable que si le cache aurait expiré de toute façon. Réduire ce que l'agent écrit reste le levier : c'est l'objet du protocole T25 (PR #12).
+
+### Nettoyage (2026-12-21)
+Supprimés du scratchpad : les binaires `caveman-proxy` et `caveman-mcp`, l'archive npm, le clone des sources et les dossiers maison des runs (dont `ccr.db`, qui gardait les originaux en clair). Plus rien n'écoute sur le port 8787, aucun processus caveman. Vérifié aussi : rien dans les variables d'environnement, les tâches planifiées, les services, le démarrage automatique, `~/.claude` ni le profil. **Reste à faire : retirer les deux règles du pare-feu** (`scripts/pare_feu.ps1 retirer`, avec élévation). Une fois les binaires supprimés, elles ne visent plus rien.
