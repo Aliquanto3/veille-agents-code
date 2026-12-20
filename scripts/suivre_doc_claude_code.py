@@ -182,12 +182,19 @@ def ecrire_etat(etat: dict, chemin: Path = ETAT) -> None:
         raise
 
 
+def ids_inconnus(bilan: dict, themes: dict) -> list[str]:
+    """Ids de recoupements.json absents du bilan : ignorés, mais signalés (faute de frappe ?)."""
+    connus = bilan.get("outils", {})
+    return sorted({i for d in themes.values() for i in d["outils"] if i not in connus})
+
+
 def analyser(llms: str | None, changelog: str | None, erreurs: dict, etat: dict, depuis: str | None,
              bilan: dict, themes: dict) -> dict:
     erreurs = dict(erreurs)
     ref = depuis or etat.get("derniere_version")
     res = {"erreurs": erreurs, "reference": ref, "pages_ajoutees": [], "pages_retirees": [],
-           "versions": [], "a_reexaminer": [], "pages": None, "derniere_version": None}
+           "versions": [], "a_reexaminer": [], "pages": None, "derniere_version": None,
+           "ids_inconnus": ids_inconnus(bilan, themes)}
     nouveautes = []
     if llms is not None:
         pages = parser_llms(llms)
@@ -225,7 +232,10 @@ def rapport_md(r: dict, detail: bool = False, entete: str | None = None) -> str:
         L += [entete, ""]
     for src, msg in r["erreurs"].items():
         L.append(f"- ERREUR source {src} : {court(str(msg))}")
-    if r["erreurs"]:
+    if r.get("ids_inconnus"):
+        L.append("- Avertissement : ids de recoupements.json absents du bilan, ignorés : "
+                 + ", ".join(r["ids_inconnus"]))
+    if r["erreurs"] or r.get("ids_inconnus"):
         L.append("")
     for titre, cle, fmt in (("Pages ajoutées", "pages_ajoutees", lambda p: f"- [{court(p['titre'])}]({p['url']})"),
                             ("Pages retirées", "pages_retirees", lambda p: f"- {court(p['titre'])} ({p['url']})")):

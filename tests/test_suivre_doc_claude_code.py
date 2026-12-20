@@ -187,3 +187,13 @@ def test_rapport_compact_et_detail(tmp_path, capsys):
     assert "| changelog 2.1.305 | Added cost attribution by skill in /usage | coûts | outil-bon (Intégrer · " in compact
     assert s.main(args + ["--detail"]) == 0
     assert "- Fixed a crash \\| pipe" in capsys.readouterr().out
+
+
+def test_ids_de_recoupements_absents_du_bilan_signales(tmp_path):
+    _, b = bilan_test(tmp_path)
+    themes = {"coûts": {"nouveautes": [s.motif_mot("/usage")], "outils": {"outil-bon", "outil-fantome"},
+                        "mots_outils": []}}
+    r = s.analyser(None, CHANGELOG, {}, {"pages": []}, "2.1.251", b, themes)
+    assert r["ids_inconnus"] == ["outil-fantome"]
+    assert {x["outil"] for x in r["a_reexaminer"]} == {"outil-bon"}
+    assert "absents du bilan, ignorés : outil-fantome" in s.rapport_md(r)
