@@ -53,6 +53,7 @@ ORIGINE = {
     "liste-doc": "article / papier",
     "nouveau": "ajout veille",
     "natif": "natif Anthropic",
+    "balayage": "balayage",
 }
 COURT = {
     "methode": "Méthode",
@@ -239,6 +240,7 @@ def matrice(donnees: dict, outils: dict) -> str:
         '<button data-filtre="liste">Listes veille</button>'
         '<button data-filtre="nouveau">Ajouts veille</button>'
         '<button data-filtre="natif">Natifs Anthropic</button>'
+        '<button data-filtre="balayage">Balayage</button>'
         '<button data-filtre="gc-top">Clients GC (Adopter/Tester)</button>'
         '<button data-filtre="collegues-top">Collègues (Adopter/Tester)</button>'
         '<button data-filtre="alerte">Alertes sécu/licences</button></div>'
@@ -410,6 +412,7 @@ h2.partie{font-size:1.5rem;margin:56px 0 8px;padding-top:8px;border-top:2px soli
 .origine{display:inline-block;font-size:11px;padding:0 6px;border:1px solid var(--trait);border-radius:4px;color:var(--doux);white-space:nowrap}
 .origine.nouveau{border-color:var(--accent);color:var(--accent)}
 .origine.natif{border-color:var(--essayer);color:var(--essayer)}
+.origine.balayage{border-color:var(--evaluer);color:var(--evaluer)}
 .radar-bloc{display:grid;grid-template-columns:1fr;gap:24px}
 .radar-bloc svg{width:100%;max-width:960px;margin:0 auto;display:block;height:auto;background:var(--surface);border:1px solid var(--trait);border-radius:12px}
 .anneau{fill:none;stroke:var(--trait);stroke-width:1.5}
@@ -425,8 +428,8 @@ h2.partie{font-size:1.5rem;margin:56px 0 8px;padding-top:8px;border-top:2px soli
 .blip.evaluer circle,.blip.evaluer rect{fill:var(--evaluer);stroke:var(--evaluer)}
 .blip.ecarter circle,.blip.ecarter rect{fill:var(--ecarter);stroke:var(--ecarter)}
 .blip text{fill:#fff}
-.blip.nouveau circle{fill:var(--surface)}
-.blip.nouveau.adopter text{fill:var(--adopter)}.blip.nouveau.essayer text{fill:var(--essayer)}.blip.nouveau.evaluer text{fill:var(--evaluer)}.blip.nouveau.ecarter text{fill:var(--ecarter)}
+.blip.nouveau circle,.blip.balayage circle{fill:var(--surface)}
+.blip.nouveau.adopter text,.blip.balayage.adopter text{fill:var(--adopter)}.blip.nouveau.essayer text,.blip.balayage.essayer text{fill:var(--essayer)}.blip.nouveau.evaluer text,.blip.balayage.evaluer text{fill:var(--evaluer)}.blip.nouveau.ecarter text,.blip.balayage.ecarter text{fill:var(--ecarter)}
 .legende-formes{display:flex;gap:16px;flex-wrap:wrap;font-size:14px;color:var(--doux);margin:8px 0}
 .legendes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 24px;font-size:14px}
 .legende-q h4{margin:0 0 4px}
@@ -654,7 +657,7 @@ def main() -> None:
     nouveaux_pb = "".join(f'<li><strong>{e(x["nom"])}</strong> : {e(x["detail"])}</li>' for x in donnees["nouveaux_problemes"])
     nouvelles_ressources = []
     for p in donnees["problemes"]:
-        ajoutes = [o for o in outils.values() if o["origine"] in ("nouveau", "natif") and o["problemes"][0] == p["id"]]
+        ajoutes = [o for o in outils.values() if o["origine"] in ("nouveau", "natif", "balayage") and o["problemes"][0] == p["id"]]
         if ajoutes:
             items = ", ".join(f'{lien_outil(o)} {badge(o["verdict"])}' for o in ajoutes)
             nouvelles_ressources.append(f'<li><strong>{e(p["nom"])}</strong> : {items}</li>')
@@ -722,7 +725,7 @@ def main() -> None:
 
 <h2 class="partie" id="radar">2. Le radar (Axe 1 — Poste / Projets)</h2>
 <p class="intro">Chaque point est un outil ou une pratique, placé dans la famille de son problème principal et dans l'anneau de son verdict côté poste, du centre (Adopter) vers l'extérieur (Écarter). Les outils hors périmètre poste n'y figurent pas (voir le tableau 3 axes pour leur statut Clients GC et Collègues). Survole un point pour son nom et son verdict Clients GC.</p>
-<div class="legende-formes"><span>● plein : listes de veille</span><span>○ creux : ajouté par la veille</span><span>■ carré : fonction native ou plugin officiel Anthropic</span></div>
+<div class="legende-formes"><span>● plein : listes de veille</span><span>○ creux : ajouté par la veille ou le balayage</span><span>■ carré : fonction native ou plugin officiel Anthropic</span></div>
 <div class="radar-bloc">{svg}{legende_radar(donnees, au_radar, numeros, quadrant_de)}</div>
 
 <h2 class="partie" id="carte">3. Quels outils pour quels problèmes</h2>

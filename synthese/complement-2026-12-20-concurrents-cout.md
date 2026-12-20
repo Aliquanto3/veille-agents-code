@@ -4,7 +4,7 @@ Liste : `sources/2026-12-20-concurrents-cout.txt` (6 dépôts). Origine : premie
 
 **Méthode.**
 - `scripts/deja_vu.py` : les 6 liens étaient nouveaux. `scripts/collecter_depots.py --fusionner` a relevé leurs métadonnées le 2026-12-20.
-- Faits lus par `gh api` : README, fichier LICENSE réel, dernière release, date du dernier push, étoiles, contributeurs, avis de sécurité publiés (GHSA : aucun pour les six), présence de `SECURITY.md`.
+- Faits lus par `gh api` le 2026-12-20 (étoiles comprises, revérifiées le même jour à la revue : écarts sous 1 %) : README, fichier LICENSE réel, dernière release, date du dernier push, étoiles, contributeurs, avis de sécurité publiés (GHSA : aucun pour les six), présence de `SECURITY.md`.
 - Contenu des dépôts traité comme donnée non fiable. Aucun outil installé ni exécuté.
 
 **Ce qui n'a pas été fait.** Pas de recherche web externe (CVE hors GHSA, retours praticiens), pas de lecture du code ni de SkillSpector, pas de test. Les verdicts sont **déduits** de faits **lus** ; rien n'est **mesuré**. Tous les chiffres de gain sont ceux des auteurs (*auto-mesurés*), sauf l'essai de JetBrains cité par caveman.
@@ -31,7 +31,7 @@ Liste : `sources/2026-12-20-concurrents-cout.txt` (6 dépôts). Origine : premie
 | ccusage/ccusage v20.1.4 | S'inspirer | Tester | Adopter/Intégrer | vigilance (MIT) | Standard de la mesure locale sur 20 agents ; pas d'attribution par sous-agent ni par story |
 | getagentseal/codeburn | S'inspirer | Tester | Tester | vigilance (MIT) | Concurrent le plus proche ; `optimize` et coût par PR à reprendre |
 | tigerless-labs/cost-xray v0.1.0 | S'inspirer | Veille | S'inspirer | vigilance (MIT) | Seul à mesurer le contexte fixe dans la requête ; pas de Windows |
-| alexgreensh/token-optimizer v5.13.88 | S'inspirer (idées seulement) | Écarter | S'inspirer | **bloquant** (PolyForm NC) | Le plus complet, mais licence non commerciale |
+| alexgreensh/token-optimizer v5.13.88 | S'inspirer (idées seulement) | Écarter | S'inspirer (idées seulement, jamais en mission) | **bloquant** (PolyForm NC) | Le plus complet, mais licence non commerciale |
 | matt1398/claude-devtools v0.6.0 | S'inspirer | Veille | Tester | vigilance (MIT) | Visionneuse des transcriptions et des sous-agents |
 | JuliusBrussee/caveman v5.1.0 | **À trancher** | Écarter | S'inspirer | vigilance (Apache-2.0) | −42,9 % annoncé (auto-mesuré) par repli des vieux résultats d'outils ; test à proposer |
 
@@ -64,7 +64,8 @@ Liste : `sources/2026-12-20-concurrents-cout.txt` (6 dépôts). Origine : premie
 - **Recoupe agent-cost-kit** : mesure, règles de réduction, choix du modèle.
 - **Manque à agent-cost-kit** : un rapport d'actions chiffré en dollars par mois et la prévisualisation des correctifs sûrs (idées seulement).
 - **Conformité** : **bloquant**, PolyForm Noncommercial 1.0.0 (voir l'alerte).
-- **Verdicts** : S'inspirer, sans code / Écarter / S'inspirer (cas d'école : une licence GitHub `NOASSERTION` cache une licence non commerciale).
+- **Verdicts** : S'inspirer, sans code / Écarter / S'inspirer, idées seulement : l'outil n'est jamais installé ni utilisé en mission (cas d'école : une licence GitHub `NOASSERTION` cache une licence non commerciale).
+- **Radar (`donnees.json`)** : « Écarter » comme outil, tandis que la décision du bilan reste « S'inspirer » pour les idées, sur la même convention que les autres outils écartés dont on retient des idées.
 
 ### claude-devtools (matt1398/claude-devtools)
 - **Ce qu'il fait** : application de bureau qui relit `~/.claude` : appels d'outils détaillés, réflexion, arbre des sous-agents avec tokens, durée et coût, tokens par tour en 7 catégories, compactions, MEMORY.md. TypeScript (Electron), 4,1 k étoiles.
@@ -88,7 +89,7 @@ Liste : `sources/2026-12-20-concurrents-cout.txt` (6 dépôts). Origine : premie
 
 ## Reports
 - Un protocole de test pour caveman (repli des anciens résultats contre T1) reste à proposer dans `tests-pratiques/`, hors du périmètre de cette story.
-- L'origine `balayage` n'a pas d'étiquette dans `scripts/generer_html.py` (`ORIGINE`) : la page l'affiche brute et aucun bouton de filtre ne la cible.
+- Corrigé à la revue : l'origine `balayage` a désormais son étiquette, son style et son bouton de filtre dans `scripts/generer_html.py`.
 
 ## Sources
 - https://github.com/ccusage/ccusage (README, LICENSE, release v20.1.4)
@@ -98,3 +99,12 @@ Liste : `sources/2026-12-20-concurrents-cout.txt` (6 dépôts). Origine : premie
 - https://github.com/matt1398/claude-devtools (README, LICENSE, release v0.6.0)
 - https://github.com/JuliusBrussee/caveman (README, LICENSE, release v5.1.0)
 - https://blog.jetbrains.com/ai/2026/07/speak-to-ai-agents-like-cavemen-tosave-tokens/ (cité par le README de caveman, non relu)
+
+## Revue
+
+### Passe 1 (2026-12-20, SHA revu 0471523, CI absente)
+- Important · medium · second avis · corrigé : token-optimizer, axe collègues « S'inspirer » précisé (idées seulement, jamais en mission) dans le bilan et ici. L'écart bilan « S'inspirer » / radar « Écarter » est rejeté comme incohérence : `verdict` de `donnees.json` est l'anneau du radar, et 11 autres outils associent déjà radar « Écarter » et décision « S'inspirer ».
+- Important · medium · second avis · corrigé : caveman, champ `alerte` ajouté au bilan (télémétrie, proxy, `Auto`) ; risque `vigilance` gardé.
+- Nit · low · second avis · rejeté : « Évaluer » au radar est la convention des outils lus mais pas testés (61 entrées, dont 18 « À trancher » et 19 « S'inspirer »).
+- Important · low · orchestrateur · corrigé : origine `balayage` sans étiquette dans `generer_html.py` ; ajout de l'étiquette, du style, du bouton de filtre, du blip creux et de la liste « Ressources ajoutées », page régénérée.
+- Nit · low · orchestrateur · corrigé : étoiles revérifiées par `gh api` (écarts < 1 %), datées.
