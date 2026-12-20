@@ -33,7 +33,7 @@ Liste : `sources/2026-12-20-liste.txt` (21 liens, plus OCRia-nano ajouté en cou
 |---|---|---|---|---|---|---|
 | **Nouveaux** | | | | | | |
 | claude.dev, *Unhobbling agent harnesses* (2026-12-08) | Structure de harnais devenue contre-productive | **À trancher, T21 proposé** | S'inspirer | **Adopter/Intégrer** | ok | Retirer 8 anti-patterns (rituels de vérification, relecteur à chaque appel d'outil, délégation imposée, MAJUSCULES) : −23 % de coût et précision 99,1 → 99,9 %, sur un banc jouet de l'éditeur. Touche directement ta chaîne d'agents. |
-| llamaindex/OCRia-nano v1.5 | OCR et mise en page sur CPU | **Intégrer (librarian-bench), T22 proposé** | Écarter en production ; Tester en évaluation interne | S'inspirer | **bloquant** (licence des poids) | 32 M de paramètres en ONNX (55 Mo), 26 pages/s sur 16 vCPU. olmOCR-Bench 64,0 contre 71,5 pour Granite-Docling (GPU). Il manquait au banc un bras « CPU léger ». |
+| llamaindex/OCRia-nano v1.5 | OCR et mise en page sur CPU | **Intégrer (librarian-bench), T22 proposé** | Écarter en production ; Tester en évaluation interne | S'inspirer | **bloquant** (licence des poids) | 32 M de paramètres en ONNX (55 Mo), 26 pages/s sur 16 vCPU. olmOCR-Bench 64,0 contre 71,5 pour Granite-Docling (GPU). Phase 0 de T22 : OCR quasi exact sur des pages rendues (0,984 à 0,995), inutile sur PDF numériques ; phase 1 suspendue. |
 | warpdotdev/open-factory-spec v0.2.0 | Pipeline multi-agents déclaratif et versionné | S'inspirer | Veille | S'inspirer | vigilance | Spec MIT (workers, blueprints, gates humains, scorers, benchmarks rejoués sur SHA figés, imports GitLab et Azure DevOps). Mais le seul runtime est Warp Factories, un cloud propriétaire avec son propre schéma. |
 | NVIDIA/AutoFA v0.1.0 | Causes d'échec sur des lots de traces d'agents | S'inspirer (eval-dojo) | Veille | Veille | ok | Code Apache-2.0, docs et skills CC BY 4.0. Écrit des détecteurs Python réutilisables et sépare faute du modèle et faute du harnais. Lit NeMo Gym, Harbor et EvalRDL, pas les transcriptions Claude Code. CI Linux seulement. |
 | Plugin open-capture (awesome-llm-apps, SHA `5f98ca1`) | Démos vidéo et captures pour les PR d'interface | À trancher | Tester | Veille | vigilance | MIT, MCP Node 22 sans dépendance npm, sans hook, ffmpeg (Windows natif via `gdigrab`). Interdire l'upload non documenté et le mode `always`. |
@@ -103,7 +103,7 @@ Liste : `sources/2026-12-20-liste.txt` (21 liens, plus OCRia-nano ajouté en cou
 
 - **Points faibles** : graphiques (3,5) et anciens scans (28).
 
-**Décision.** Le banc librarian-bench compare déjà Docling et MarkItDown. OCRia-nano y ajoute un point « CPU seul, 55 Mo », qui colle au PC pro 16 Go. La licence des poids le réserve à l'évaluation chez un grand compte.
+**Décision.** OCRia-nano ajouterait à librarian-bench un point « CPU seul, 55 Mo », qui colle au PC pro 16 Go. *Correction après la phase 0 de T22 (même jour)* : le banc ne lit encore ses PDF qu'avec pypdfium2 (Docling prévu mais pas branché, MarkItDown absent), et sur ses PDF numériques OCRia-nano n'apporte rien ; voir `tests-pratiques/T22-ocria-nano/resultats.md`. La licence des poids le réserve à l'évaluation chez un grand compte.
 
 ### Strata
 
