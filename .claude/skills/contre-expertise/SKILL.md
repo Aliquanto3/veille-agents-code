@@ -53,4 +53,6 @@ Objectif : casser les biais de confirmation, de harnais et de modèle en rééva
    - vérifier en modèle frontier les **CVE / GHSA / CISA KEV** parues depuis `verifie_le` ;
    - vérifier tout changement de **licence, tarification, télémétrie ou compatibilité ZDR/Windows** ;
    - vérifier si une fonction native ou un concurrent supérieur a changé la donne.
-3. Remettre à Anaël un court rapport des changements détectés et les mises à jour proposées pour `synthese/bilan.json` (`verifie_le`, `conformite`, `alerte`, `axes`) avant régénération HTML.
+3. Étape manuelle de couverture : `uv run --no-project python -I scripts/balayer_couverture.py --liste sources/balayage-AAAA-MM-JJ.txt`, puis passer la liste produite à `veille-liens`.
+4. Étape manuelle de caducité : `uv run --no-project python -I scripts/suivre_doc_claude_code.py` (script livré par la story 6.1) pour repérer les verdicts devenus caducs.
+5. Remettre à Anaël un court rapport des changements détectés et les mises à jour proposées pour `synthese/bilan.json` (`verifie_le`, `conformite`, `alerte`, `axes`) avant régénération HTML.

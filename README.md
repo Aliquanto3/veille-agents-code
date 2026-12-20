@@ -13,6 +13,7 @@ Veille technologique outillée **double harnais** (Claude Code + Antigravity) su
 | `.claude/skills/` & `.agents/skills/` | Skills double harnais : `veille-liens` (v2, 3 axes + conformité) et `contre-expertise` (audit croisé en aveugle + fraîcheur mensuelle) |
 | `sources/` | Listes brutes des ressources examinées, une par vague de veille |
 | `scripts/deja_vu.py` | Vérifie hors ligne si un lien a déjà été examiné, ses verdicts 3 axes, alertes actives et fraîcheur (`>45j`) |
+| `scripts/balayer_couverture.py` | Balayage mensuel : dépôts GitHub jamais examinés par la veille (topics des dépôts publics, section « Recently Added » d'awesome-claude-code), recoupés avec `deja_vu.py` ; `--liste` produit un fichier d'URL pour `veille-liens` |
 | `scripts/collecter_depots.py` | Collecte via `gh api` les faits publics d'une liste GitHub (mode `--fusionner` pour préserver les vagues précédentes + marqueurs conformité/agents) |
 | `scripts/audit_fraicheur.py` | Audite la parité `bilan.json` ↔ `donnees.json`, le schéma 3 axes, les alertes sécu/licences, les outils actifs `>45j` et (avec `--gh`) les gels `>60j` / dérives de licence |
 | `scripts/generer_html.py` | Génère la page HTML autonome [`synthese/veille-agents-code.html`](synthese/veille-agents-code.html) (alertes sécu/licences, tableau filtrable 3 axes, radar, matrice, problème par problème et rapport complet) |
@@ -42,6 +43,9 @@ uv run --no-project python -I scripts/collecter_depots.py --fusionner sources/<l
 # Auditer la parité JSON, le schéma 3 axes, les alertes et la fraîcheur (>45j)
 uv run --no-project python -I scripts/audit_fraicheur.py
 uv run --no-project python -I scripts/audit_fraicheur.py --gh
+
+# Balayer la couverture (mensuel) et produire une liste pour veille-liens
+uv run --no-project python -I scripts/balayer_couverture.py --liste sources/balayage-AAAA-MM-JJ.txt
 
 # Régénérer la page HTML autonome
 uv run --no-project --with markdown python -I scripts/generer_html.py recherche/technical-outils-et-pratiques-des-agents-de-code-2026-10-24 synthese/veille-agents-code.html

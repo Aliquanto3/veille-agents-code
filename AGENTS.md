@@ -31,6 +31,9 @@ uv run --no-project python -I scripts/generer_guide_liens.py
 # 5. Suivre et générer les capsules de veille (parcours 20 capsules, HTML compatible Gmail)
 uv run --no-project python -I scripts/generer_capsules.py --statut
 uv run --no-project python -I scripts/generer_capsules.py --prochaine --nb 1 --check-gh
+
+# 6. Balayer la couverture (mensuel) : dépôts GitHub jamais examinés (topics publics, awesome-claude-code), liste pour veille-liens
+uv run --no-project python -I scripts/balayer_couverture.py --liste sources/balayage-AAAA-MM-JJ.txt
 ```
 
 ## Tests et contrôle rapide

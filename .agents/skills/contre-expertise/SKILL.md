@@ -46,4 +46,6 @@ Objectif : apporter un regard véritablement neuf (autre harnais + autre modèle
    - nouvelles **CVE / GHSA / CISA KEV** et compromissions supply-chain ;
    - dérives de **licence** (ex. MIT → BUSL/GPL/Commons Clause), tarification, télémétrie ou ZDR ;
    - nouvelles fonctions natives rendant l'outil obsolète.
-3. Présenter la liste des alertes et propositions de mise à jour de `synthese/bilan.json` (`verifie_le`, `conformite`, `alerte`, `axes`) pour validation avant régénération HTML.
+3. Étape manuelle de couverture : `uv run --no-project python -I scripts/balayer_couverture.py --liste sources/balayage-AAAA-MM-JJ.txt`, puis passer la liste produite à `veille-liens`.
+4. Étape manuelle de caducité : `uv run --no-project python -I scripts/suivre_doc_claude_code.py` (script livré par la story 6.1) pour repérer les verdicts devenus caducs.
+5. Présenter la liste des alertes et propositions de mise à jour de `synthese/bilan.json` (`verifie_le`, `conformite`, `alerte`, `axes`) pour validation avant régénération HTML.
