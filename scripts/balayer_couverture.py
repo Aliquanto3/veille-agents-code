@@ -8,7 +8,8 @@ Usage :
 Sources :
   1. par dépôt public de l'utilisateur : ses topics spécifiques (hors `ai-portfolio`, `status-*` et la liste
      TOPICS_GENERIQUES, complétable par --ignorer-topic). Deux topics ou plus : une recherche ET par paire de topics
-     (6 paires au plus) ; un seul : une recherche simple. Dépôts non archivés au-dessus du seuil d'étoiles ;
+     (6 paires au plus) ; un seul : une recherche simple. `data/balayage.json` (facultatif) ajoute par projet des
+     recherches par mots-clés (seuil --seuil-mots-cles) et des paires explicites, lancés avant les paires automatiques. Dépôts non archivés au-dessus du seuil d'étoiles ;
   2. awesome-claude-code : entrées de `THE_RESOURCES_TABLE_NEW.csv` dont la colonne « Date Added » date de moins de
      --jours jours (le README ne montre plus « Recently Added » qu'en image), sans seuil d'étoiles.
 Les URL sont passées à la logique de `deja_vu.py` ; seuls les statuts « nouveau » et « indice » sont gardés.
@@ -169,7 +170,54 @@ def _entree(url: str, etoiles, pousse: str | None, statut: str, description: str
     }
 
 
-def balayer_topics(gh: GhFn, utilisateur: str, min_etoiles: int, limite: int, ignorer: list[str], corpus: dict, aujourd_hui: date, vus: set[str], max_paires: int = MAX_PAIRES) -> dict:
+class ErreurConfig(Exception):
+    """Le fichier de configuration est absent (demandé explicitement) ou invalide."""
+
+
+def charger_config(chemin: Path, explicite: bool = False) -> dict:
+    """Lit `data/balayage.json` : {"projets": {"<dépôt public>": {"mots_cles": [...], "paires": [[a, b], ...], "paires_auto": true}}}.
+
+    Fichier facultatif : absent et non demandé donne {} ; invalide (ou absent et demandé) lève ErreurConfig."""
+    if not chemin.is_file():
+        if explicite:
+            raise ErreurConfig(f"fichier de configuration introuvable : {chemin}")
+        return {}
+    try:
+        brut = json.loads(chemin.read_text(encoding="utf-8"))
+        projets = brut["projets"]
+        if not isinstance(projets, dict):
+            raise TypeError("« projets » doit être un objet")
+        resultat = {}
+        for nom, conf in projets.items():
+            mots = conf.get("mots_cles", [])
+            paires = conf.get("paires", [])
+            if not (isinstance(mots, list) and all(isinstance(m, str) and m.strip() for m in mots)):
+                raise TypeError(f"{nom} : « mots_cles » doit être une liste de textes")
+            if not (isinstance(paires, list) and all(isinstance(q, list) and len(q) == 2 and all(isinstance(t, str) and t for t in q) for q in paires)):
+                raise TypeError(f"{nom} : « paires » doit être une liste de couples de topics")
+            auto = conf.get("paires_auto", True)
+            if not isinstance(auto, bool):
+                raise TypeError(f"{nom} : « paires_auto » doit être true ou false")
+            resultat[nom] = {"mots_cles": [m.strip() for m in mots], "paires": [tuple(q) for q in paires], "paires_auto": auto}
+        return resultat
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise ErreurConfig(f"configuration invalide ({chemin.name}) : {e}") from e
+
+
+def requetes_configurees(topics: list[str], conf: dict, max_paires: int) -> list[tuple[str, tuple[str, ...]]]:
+    """Requêtes d'un projet, dans l'ordre : mots-clés, paires explicites, puis paires automatiques (limite restante)."""
+    requetes: list[tuple[str, tuple[str, ...]]] = [("mots", (m,)) for m in conf.get("mots_cles", [])]
+    explicites = list(dict.fromkeys(conf.get("paires", [])))
+    requetes += [("topics", q) for q in explicites]
+    reste = max(0, max_paires - len(explicites))
+    if reste and topics and conf.get("paires_auto", True):
+        auto = [q for q in requetes_projet(topics, reste + len(explicites)) if q not in explicites and tuple(reversed(q)) not in explicites]
+        requetes += [("topics", q) for q in auto[:reste]]
+    return requetes
+
+
+def balayer_topics(gh: GhFn, utilisateur: str, min_etoiles: int, limite: int, ignorer: list[str], corpus: dict, aujourd_hui: date, vus: set[str], max_paires: int = MAX_PAIRES, config: dict | None = None, seuil_mots_cles: int = 50) -> dict:
+    config = config or {}
     source: dict = {"source": f"concurrents des projets publics de {utilisateur}", "erreur": None, "sections": []}
     try:
         depots = json.loads(gh(["repo", "list", utilisateur, "--visibility", "public", "--limit", "200", "--json", "name,repositoryTopics"]))
@@ -180,20 +228,30 @@ def balayer_topics(gh: GhFn, utilisateur: str, min_etoiles: int, limite: int, ig
     erreurs = nb_requetes = 0
     raretes: dict[str, int] = {}
     for nom, topics in projets:
-        if not topics:
+        conf = config.get(nom, {})
+        if not topics and not conf:
             continue
-        garde = next(k for k in range(2, 100) if k * (k - 1) // 2 >= max_paires)  # topics nécessaires pour max_paires paires
-        if len(topics) > garde:  # plus de paires que le plafond : on ne garde que les topics les plus rares
-            topics = classer_par_rarete(gh, topics, raretes)[:garde]
-        for requete in requetes_projet(topics, max_paires):
+        if topics and len(topics) > 1:
+            garde = next(k for k in range(2, 100) if k * (k - 1) // 2 >= max_paires)  # topics nécessaires pour max_paires paires
+            if len(topics) > garde:  # plus de paires que le plafond : on ne garde que les topics les plus rares
+                topics = classer_par_rarete(gh, topics, raretes)[:garde]
+        if conf:
+            requetes = requetes_configurees(topics, conf, max_paires)
+        else:
+            requetes = [("topics", q) for q in requetes_projet(topics, max_paires)]
+        for genre, requete in requetes:
             nb_requetes += 1
-            section: dict = {"projet": nom, "topic": " + ".join(requete), "erreur": None, "depots": []}
+            mots = genre == "mots"
+            libelle = f"mots-clés « {requete[0]} »" if mots else "topics " + " + ".join(requete)
+            section: dict = {"projet": nom, "topic": libelle, "seuil": seuil_mots_cles if mots else min_etoiles, "erreur": None, "depots": []}
             cmd = ["search", "repos"]
-            for t in requete:
+            if mots:
+                cmd.append(requete[0])
+            for t in () if mots else requete:
                 cmd += ["--topic", t]
             cmd += ["--sort", "stars", "--limit", str(limite), "--json", "fullName,url,stargazersCount,description,pushedAt,isArchived"]
             try:
-                retenus = filtrer_recherche(json.loads(gh(cmd)), min_etoiles)
+                retenus = filtrer_recherche(json.loads(gh(cmd)), section["seuil"])
                 statuts = filtrer_deja_vu([r["url"] for r in retenus], corpus, aujourd_hui)
                 for r in retenus:
                     if r["url"] in statuts and deja_vu.canon(r["url"]) not in vus:
@@ -204,7 +262,7 @@ def balayer_topics(gh: GhFn, utilisateur: str, min_etoiles: int, limite: int, ig
                 erreurs += 1
             source["sections"].append(section)
     if nb_requetes and erreurs == nb_requetes:
-        source["erreur"] = "toutes les recherches par topic ont échoué"
+        source["erreur"] = "toutes les recherches ont échoué"
     return source
 
 
@@ -238,14 +296,16 @@ def balayer_awesome(gh: GhFn, corpus: dict, aujourd_hui: date, vus: set[str], jo
     return source
 
 
-def balayer(gh: GhFn = appeler_gh, aujourd_hui: date | None = None, utilisateur: str = "Aliquanto3", min_etoiles: int = 200, limite: int = 10, ignorer: list[str] | None = None, corpus: dict | None = None, jours: int = 31, max_paires: int = MAX_PAIRES) -> dict:
+def balayer(gh: GhFn = appeler_gh, aujourd_hui: date | None = None, utilisateur: str = "Aliquanto3", min_etoiles: int = 200, limite: int = 10, ignorer: list[str] | None = None, corpus: dict | None = None, jours: int = 31, max_paires: int = MAX_PAIRES, config: dict | None = None, seuil_mots_cles: int = 50, avertissement: str | None = None) -> dict:
     aujourd_hui = aujourd_hui or date.today()
     corpus = corpus if corpus is not None else charger_corpus()
     vus: set[str] = set()
     sources = [
-        balayer_topics(gh, utilisateur, min_etoiles, limite, ignorer or [], corpus, aujourd_hui, vus, max_paires),
+        balayer_topics(gh, utilisateur, min_etoiles, limite, ignorer or [], corpus, aujourd_hui, vus, max_paires, config, seuil_mots_cles),
         balayer_awesome(gh, corpus, aujourd_hui, vus, jours),
     ]
+    if avertissement:
+        sources[0]["note"] = avertissement
     urls = [d["url"] for s in sources for sec in s["sections"] for d in sec["depots"]]
     return {"date": aujourd_hui.isoformat(), "min_etoiles": min_etoiles, "sources": sources, "urls": urls}
 
@@ -267,7 +327,7 @@ def rapport_markdown(resultat: dict) -> str:
             continue
         for sec in s["sections"]:
             if sec.get("projet"):
-                out.append(f"### Projet `{sec['projet']}` : topics {sec['topic']} (seuil {resultat['min_etoiles']} étoiles)")
+                out.append(f"### Projet `{sec['projet']}` : {sec['topic']} (seuil {sec.get('seuil', resultat['min_etoiles'])} étoiles)")
                 out.append("")
             if sec["erreur"]:
                 out += [f"**Recherche en erreur** : {_cellule(sec['erreur'])}", ""]
@@ -291,13 +351,21 @@ def main(argv: list[str] | None = None, gh: GhFn = appeler_gh, aujourd_hui: date
     p.add_argument("--min-etoiles", type=int, default=200)
     p.add_argument("--limite", type=int, default=10, help="Résultats demandés par recherche (défaut : 10).")
     p.add_argument("--max-paires", type=int, default=MAX_PAIRES, help="Paires de topics au plus par projet (défaut : 6 ; les topics les plus rares d'abord).")
+    p.add_argument("--seuil-mots-cles", type=int, default=50, help="Étoiles minimales des recherches par mots-clés (défaut : 50).")
+    p.add_argument("--config", help="Fichier de configuration par projet (défaut : data/balayage.json, facultatif).")
     p.add_argument("--jours", type=int, default=31, help="Fenêtre des ajouts d'awesome-claude-code (défaut : 31).")
     p.add_argument("--ignorer-topic", action="append", default=[], help="Topic à ignorer en plus de ai-portfolio, status-* et TOPICS_GENERIQUES (répétable).")
     p.add_argument("--liste", help="Écrit les URL, une par ligne, dans ce fichier (pour la skill veille-liens).")
     p.add_argument("--json", action="store_true", help="Sortie JSON au lieu de Markdown.")
     args = p.parse_args(argv)
 
-    resultat = balayer(gh, aujourd_hui, args.utilisateur, args.min_etoiles, args.limite, args.ignorer_topic, None, args.jours, args.max_paires)
+    config: dict = {}
+    avertissement = None
+    try:
+        config = charger_config(Path(args.config) if args.config else RACINE / "data" / "balayage.json", explicite=bool(args.config))
+    except ErreurConfig as e:
+        avertissement = f"{e} ; paires automatiques seules"
+    resultat = balayer(gh, aujourd_hui, args.utilisateur, args.min_etoiles, args.limite, args.ignorer_topic, None, args.jours, args.max_paires, config, args.seuil_mots_cles, avertissement)
     if args.liste:
         chemin = Path(args.liste)
         chemin.parent.mkdir(parents=True, exist_ok=True)

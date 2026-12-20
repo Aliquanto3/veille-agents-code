@@ -148,7 +148,7 @@ def test_balayage_complet():
     res = bc.balayer(faux_gh(DEPOTS, RECHERCHE, README, appels=appels), JOUR)
     assert res["urls"] == [URL_INVENTEE, "https://github.com/zzqx-so/zzqx-solo", "https://github.com/zzqx-aw/zzqx-nouveau", "https://github.com/o2/r2"]
     topics = res["sources"][0]["sections"]
-    assert [(s["projet"], s["topic"], len(s["depots"])) for s in topics] == [("p", "claude-code + token-usage", 1), ("solo", "zzqx-niche", 1)]
+    assert [(s["projet"], s["topic"], len(s["depots"])) for s in topics] == [("p", "topics claude-code + token-usage", 1), ("solo", "topics zzqx-niche", 1)]
     recherches = [a for a in appels if a[:2] == ["search", "repos"]]
     assert recherches[0][:6] == ["search", "repos", "--topic", "claude-code", "--topic", "token-usage"]
     assert recherches[0][recherches[0].index("--limit") + 1] == "10"
@@ -200,3 +200,83 @@ def test_section_vide_signalee():
     res = bc.balayer(faux_gh(DEPOTS, RECHERCHE, "ID,Link,Date Added\\n"), JOUR)
     assert res["sources"][1]["note"] == "aucune entrée datée des 31 derniers jours dans THE_RESOURCES_TABLE_NEW.csv"
     assert "Note : aucune entrée datée" in bc.rapport_markdown(res)
+
+
+def _ecrire(tmp_path, contenu):
+    f = tmp_path / "balayage.json"
+    f.write_text(contenu, encoding="utf-8")
+    return f
+
+
+def test_config_valide(tmp_path):
+    f = _ecrire(tmp_path, '{"projets": {"p": {"mots_cles": [" mot un "], "paires": [["a", "b"]]}, "z": {}}}')
+    assert bc.charger_config(f) == {
+        "p": {"mots_cles": ["mot un"], "paires": [("a", "b")], "paires_auto": True},
+        "z": {"mots_cles": [], "paires": [], "paires_auto": True},
+    }
+
+
+def test_config_absente_facultative_ou_demandee(tmp_path):
+    assert bc.charger_config(tmp_path / "rien.json") == {}
+    with pytest.raises(bc.ErreurConfig, match="introuvable"):
+        bc.charger_config(tmp_path / "rien.json", explicite=True)
+
+
+@pytest.mark.parametrize("contenu", ["{pas du json", '{"projets": []}', '{"autre": 1}', '{"projets": {"p": {"paires": [["a"]]}}}', '{"projets": {"p": {"mots_cles": "x"}}}', '{"projets": {"p": {"paires_auto": 1}}}'])
+def test_config_invalide_erreur_claire(tmp_path, contenu):
+    with pytest.raises(bc.ErreurConfig, match="configuration invalide"):
+        bc.charger_config(_ecrire(tmp_path, contenu))
+
+
+def test_requetes_configurees_ordre_et_limite():
+    conf = {"mots_cles": ["m1", "m2"], "paires": [("b", "a")], "paires_auto": True}
+    assert bc.requetes_configurees(["a", "b", "c"], conf, 3) == [
+        ("mots", ("m1",)), ("mots", ("m2",)), ("topics", ("b", "a")), ("topics", ("b", "c")), ("topics", ("a", "c"))
+    ]
+    conf["paires_auto"] = False
+    assert [g for g, _ in bc.requetes_configurees(["a", "b", "c"], conf, 3)] == ["mots", "mots", "topics"]
+
+
+def test_projet_configure_mots_puis_paires_puis_auto_et_projet_absent(tmp_path):
+    depots = [
+        {"name": "conf", "repositoryTopics": [{"name": "zzqx-a"}, {"name": "zzqx-b"}, {"name": "zzqx-c"}]},
+        {"name": "libre", "repositoryTopics": [{"name": "zzqx-x"}, {"name": "zzqx-y"}]},
+    ]
+    config = {"conf": {"mots_cles": ["zzqx mot"], "paires": [("zzqx-a", "zzqx-c")], "paires_auto": True}}
+    recherche = {
+        ("zzqx-a", "zzqx-c"): [], ("zzqx-a", "zzqx-b"): [], ("zzqx-b", "zzqx-c"): [], ("zzqx-x", "zzqx-y"): [],
+    }
+    appels = []
+    base = faux_gh(depots, recherche, "ID,Link,Date Added\n", appels=appels)
+
+    def gh(args):
+        if args[:3] == ["search", "repos", "zzqx mot"]:
+            appels.append(args)
+            return json.dumps([
+                {"url": "https://github.com/zzqx-k/zzqx-bas", "stargazersCount": 49, "isArchived": False, "description": "", "pushedAt": ""},
+                {"url": "https://github.com/zzqx-k/zzqx-ok", "stargazersCount": 50, "isArchived": False, "description": "", "pushedAt": ""},
+            ])
+        return base(args)
+
+    res = bc.balayer(gh, JOUR, max_paires=3, config=config)
+    sections = res["sources"][0]["sections"]
+    assert [(s["projet"], s["topic"]) for s in sections] == [
+        ("conf", "mots-clés « zzqx mot »"),
+        ("conf", "topics zzqx-a + zzqx-c"),
+        ("conf", "topics zzqx-a + zzqx-b"),
+        ("conf", "topics zzqx-b + zzqx-c"),
+        ("libre", "topics zzqx-x + zzqx-y"),
+    ]
+    assert [d["url"] for d in sections[0]["depots"]] == ["https://github.com/zzqx-k/zzqx-ok"]
+    assert sections[0]["seuil"] == 50 and sections[1]["seuil"] == 200
+
+
+def test_main_config_invalide_avertit_sans_planter(tmp_path, capsys):
+    f = _ecrire(tmp_path, "{pas du json")
+    assert bc.main(["--config", str(f)], faux_gh(DEPOTS, RECHERCHE, README), JOUR) == 0
+    assert "configuration invalide (balayage.json)" in capsys.readouterr().out
+
+
+def test_config_du_depot_est_valide():
+    conf = bc.charger_config(RACINE / "data" / "balayage.json", explicite=True)
+    assert "agent-cost-kit" in conf and conf["agent-cost-kit"]["mots_cles"]

@@ -14,6 +14,7 @@ Veille technologique outillée **double harnais** (Claude Code + Antigravity) su
 | `sources/` | Listes brutes des ressources examinées, une par vague de veille |
 | `scripts/deja_vu.py` | Vérifie hors ligne si un lien a déjà été examiné, ses verdicts 3 axes, alertes actives et fraîcheur (`>45j`) |
 | `scripts/balayer_couverture.py` | Balayage mensuel : dépôts GitHub jamais examinés par la veille (topics des dépôts publics, section « Recently Added » d'awesome-claude-code), recoupés avec `deja_vu.py` ; `--liste` produit un fichier d'URL pour `veille-liens` |
+| `data/balayage.json` | Configuration facultative de `balayer_couverture.py`, par dépôt public : `mots_cles` (recherches par mots-clés), `paires` de topics explicites, `paires_auto` (`false` coupe les paires automatiques) |
 | `scripts/collecter_depots.py` | Collecte via `gh api` les faits publics d'une liste GitHub (mode `--fusionner` pour préserver les vagues précédentes + marqueurs conformité/agents) |
 | `scripts/audit_fraicheur.py` | Audite la parité `bilan.json` ↔ `donnees.json`, le schéma 3 axes, les alertes sécu/licences, les outils actifs `>45j` et (avec `--gh`) les gels `>60j` / dérives de licence |
 | `scripts/generer_html.py` | Génère la page HTML autonome [`synthese/veille-agents-code.html`](synthese/veille-agents-code.html) (alertes sécu/licences, tableau filtrable 3 axes, radar, matrice, problème par problème et rapport complet) |
