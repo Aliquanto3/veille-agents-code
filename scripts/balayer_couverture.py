@@ -1,13 +1,16 @@
-"""Balaye deux sources publiques pour trouver les dépôts GitHub que la veille n'a jamais examinés.
+"""Balaye deux sources publiques pour trouver les concurrents directs des projets de l'utilisateur
+(dépôts GitHub que la veille n'a jamais examinés).
 
 Usage :
   uv run --no-project python -I scripts/balayer_couverture.py [--liste sources/balayage-AAAA-MM-JJ.txt] [--json]
-      [--utilisateur Aliquanto3] [--min-etoiles 500] [--limite 30] [--ignorer-topic TOPIC ...]
+      [--utilisateur Aliquanto3] [--min-etoiles 200] [--limite 10] [--jours 31] [--ignorer-topic TOPIC ...]
 
 Sources :
-  1. les topics des dépôts publics de l'utilisateur (hors `ai-portfolio` et `status-*`), recherchés sur GitHub
-     (dépôts non archivés au-dessus du seuil d'étoiles) ;
-  2. la section « Recently Added » du README d'awesome-claude-code (sans seuil d'étoiles).
+  1. par dépôt public de l'utilisateur : ses topics spécifiques (hors `ai-portfolio`, `status-*` et la liste
+     TOPICS_GENERIQUES, complétable par --ignorer-topic). Deux topics ou plus : une recherche ET par paire de topics
+     (6 paires au plus) ; un seul : une recherche simple. Dépôts non archivés au-dessus du seuil d'étoiles ;
+  2. awesome-claude-code : entrées de `THE_RESOURCES_TABLE_NEW.csv` dont la colonne « Date Added » date de moins de
+     --jours jours (le README ne montre plus « Recently Added » qu'en image), sans seuil d'étoiles.
 Les URL sont passées à la logique de `deja_vu.py` ; seuls les statuts « nouveau » et « indice » sont gardés.
 Appels réseau : `gh` seulement, bornés ; la panne d'une source est signalée sans casser les autres.
 Tout texte collecté est une donnée non fiable : lu et tronqué, jamais interprété.
@@ -15,11 +18,15 @@ Code de retour non nul seulement si toutes les sources échouent.
 """
 
 import argparse
+import csv
+import io
+import itertools
 import json
 import re
 import subprocess
 import sys
-from datetime import date
+import time
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Callable
 
@@ -28,11 +35,22 @@ import deja_vu  # noqa: E402
 
 RACINE = deja_vu.RACINE
 DEPOT_AWESOME = "hesreallyhim/awesome-claude-code"
+CSV_AWESOME = "THE_RESOURCES_TABLE_NEW.csv"
+MAX_PAIRES = 6
+# Topics trop larges pour désigner un concurrent direct (versionnés ici ; complétés par --ignorer-topic).
+TOPICS_GENERIQUES = frozenset(
+    {
+        "ai", "llm", "llms", "ai-agents", "agents", "agent", "agentic-ai", "python", "rag", "langchain", "machine-learning",
+        "deep-learning", "generative-ai", "genai", "openai", "chatgpt", "gpt", "nlp", "typescript", "javascript", "cli",
+        "automation", "artificial-intelligence", "developer-tools", "tools", "open-source", "nodejs", "rust", "go",
+        "docker", "api", "framework", "library", "data-science", "pytorch", "transformers", "ollama", "mcp",
+        "prompt-engineering", "chatbot", "assistant", "ai-tools", "llm-agents", "large-language-models",
+    }
+)
 TOPICS_GESTION = {"ai-portfolio"}
 PREFIXES_GESTION = ("status-",)
 STATUTS_GARDES = ("nouveau", "indice")
 MOTIF_DEPOT = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
-MOTIF_TITRE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 DELAI_GH = 60
 
 
@@ -44,6 +62,8 @@ GhFn = Callable[[list[str]], str]
 
 
 def appeler_gh(args: list[str]) -> str:
+    if args[:1] == ["search"] or args[1:2] == ["search/repositories"]:
+        time.sleep(2.2)  # l'API de recherche est limitée à 30 requêtes par minute
     try:
         r = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8", timeout=DELAI_GH, check=False)
     except FileNotFoundError as e:
@@ -56,8 +76,8 @@ def appeler_gh(args: list[str]) -> str:
 
 
 def topics_a_balayer(topics: list[str], ignorer: list[str] | tuple[str, ...] = ()) -> list[str]:
-    """Topics uniques, dans l'ordre, sans les topics de gestion ni ceux à ignorer."""
-    exclus = TOPICS_GESTION | {t.lower() for t in ignorer}
+    """Topics uniques, dans l'ordre, sans les topics de gestion, génériques ou à ignorer."""
+    exclus = TOPICS_GESTION | TOPICS_GENERIQUES | {t.lower() for t in ignorer}
     gardes: list[str] = []
     for t in topics:
         t = t.strip().lower()
@@ -66,29 +86,47 @@ def topics_a_balayer(topics: list[str], ignorer: list[str] | tuple[str, ...] = (
     return gardes
 
 
-def topics_des_depots(depots: list[dict]) -> list[str]:
+def topics_d_un_depot(depot: dict) -> list[str]:
     noms: list[str] = []
-    for d in depots:
-        for t in d.get("repositoryTopics") or []:
-            nom = t if isinstance(t, str) else (t.get("name") or (t.get("topic") or {}).get("name"))
-            if nom:
-                noms.append(nom)
+    for t in depot.get("repositoryTopics") or []:
+        nom = t if isinstance(t, str) else (t.get("name") or (t.get("topic") or {}).get("name"))
+        if nom:
+            noms.append(nom)
     return noms
 
 
-def extraire_recently_added(readme: str) -> list[str]:
-    """URL de dépôts GitHub de la section « Recently Added » (jusqu'au titre de même niveau ou supérieur)."""
-    niveau = None
+def classer_par_rarete(gh: GhFn, topics: list[str], cache: dict[str, int]) -> list[str]:
+    """Topics du plus rare au plus courant (nombre de dépôts GitHub qui le portent) ; panne : le topic passe en dernier."""
+    for t in topics:
+        if t not in cache:
+            try:
+                cache[t] = int(json.loads(gh(["api", "search/repositories", "-X", "GET", "-f", f"q=topic:{t}", "-f", "per_page=1", "--jq", ".total_count"])))
+            except (ErreurGh, ValueError, TypeError):
+                cache[t] = sys.maxsize
+    return sorted(topics, key=lambda t: cache[t])  # tri stable : ex aequo dans l'ordre d'origine
+
+
+def requetes_projet(topics: list[str], max_paires: int = MAX_PAIRES) -> list[tuple[str, ...]]:
+    """Un seul topic : recherche simple. Deux ou plus : paires de topics voisins dans l'ordre donné d'abord, 6 au plus."""
+    if len(topics) == 1:
+        return [(topics[0],)]
+    paires = [(i, j) for i, j in itertools.combinations(range(len(topics)), 2)]
+    paires.sort(key=lambda ij: (ij[1] - ij[0], ij[0]))
+    return [(topics[i], topics[j]) for i, j in paires[:max_paires]]
+
+
+def extraire_csv_recent(texte_csv: str, aujourd_hui: date, jours: int = 31) -> list[str]:
+    """URL GitHub (propriétaire/dépôt) des entrées dont « Date Added » date d'au plus `jours` jours ; sans date : ignorées."""
+    depuis = aujourd_hui - timedelta(days=jours)
     urls: list[str] = []
-    for ligne in readme.splitlines():
-        titre = MOTIF_TITRE.match(ligne)
-        if niveau is None:
-            if titre and "recently added" in titre.group(2).lower():
-                niveau = len(titre.group(1))
+    for ligne in csv.DictReader(io.StringIO(texte_csv)):
+        try:
+            ajoute = date.fromisoformat((ligne.get("Date Added") or "")[:10])
+        except ValueError:
             continue
-        if titre and len(titre.group(1)) <= niveau:
-            break
-        for proprietaire, nom in MOTIF_DEPOT.findall(ligne):
+        if not depuis <= ajoute <= aujourd_hui:
+            continue
+        for proprietaire, nom in MOTIF_DEPOT.findall(ligne.get("Link") or ""):
             nom = re.sub(r"\.git$", "", nom).rstrip(".")
             url = f"https://github.com/{proprietaire}/{nom}"
             if url not in urls:
@@ -131,46 +169,55 @@ def _entree(url: str, etoiles, pousse: str | None, statut: str, description: str
     }
 
 
-def balayer_topics(gh: GhFn, utilisateur: str, min_etoiles: int, limite: int, ignorer: list[str], corpus: dict, aujourd_hui: date, vus: set[str]) -> dict:
-    source: dict = {"source": f"topics de {utilisateur}", "erreur": None, "sections": []}
+def balayer_topics(gh: GhFn, utilisateur: str, min_etoiles: int, limite: int, ignorer: list[str], corpus: dict, aujourd_hui: date, vus: set[str], max_paires: int = MAX_PAIRES) -> dict:
+    source: dict = {"source": f"concurrents des projets publics de {utilisateur}", "erreur": None, "sections": []}
     try:
         depots = json.loads(gh(["repo", "list", utilisateur, "--visibility", "public", "--limit", "200", "--json", "name,repositoryTopics"]))
-        topics = topics_a_balayer(topics_des_depots(depots), ignorer)
-    except (ErreurGh, ValueError, TypeError, AttributeError) as e:
+        projets = [(d["name"], topics_a_balayer(topics_d_un_depot(d), ignorer)) for d in depots]
+    except (ErreurGh, ValueError, TypeError, AttributeError, KeyError) as e:
         source["erreur"] = f"liste des dépôts : {e}"
         return source
-    erreurs = 0
-    for topic in topics:
-        section: dict = {"topic": topic, "erreur": None, "depots": []}
-        try:
-            trouves = json.loads(
-                gh(["search", "repos", "--topic", topic, "--sort", "stars", "--limit", str(limite), "--json", "fullName,url,stargazersCount,description,pushedAt,isArchived"])
-            )
-            retenus = filtrer_recherche(trouves, min_etoiles)
-            statuts = filtrer_deja_vu([r["url"] for r in retenus], corpus, aujourd_hui)
-            for r in retenus:
-                if r["url"] in statuts and deja_vu.canon(r["url"]) not in vus:
-                    vus.add(deja_vu.canon(r["url"]))
-                    section["depots"].append(_entree(r["url"], r.get("stargazersCount"), r.get("pushedAt"), statuts[r["url"]], r.get("description")))
-        except (ErreurGh, ValueError, TypeError, KeyError) as e:
-            section["erreur"] = str(e)
-            erreurs += 1
-        source["sections"].append(section)
-    if topics and erreurs == len(topics):
+    erreurs = nb_requetes = 0
+    raretes: dict[str, int] = {}
+    for nom, topics in projets:
+        if not topics:
+            continue
+        garde = next(k for k in range(2, 100) if k * (k - 1) // 2 >= max_paires)  # topics nécessaires pour max_paires paires
+        if len(topics) > garde:  # plus de paires que le plafond : on ne garde que les topics les plus rares
+            topics = classer_par_rarete(gh, topics, raretes)[:garde]
+        for requete in requetes_projet(topics, max_paires):
+            nb_requetes += 1
+            section: dict = {"projet": nom, "topic": " + ".join(requete), "erreur": None, "depots": []}
+            cmd = ["search", "repos"]
+            for t in requete:
+                cmd += ["--topic", t]
+            cmd += ["--sort", "stars", "--limit", str(limite), "--json", "fullName,url,stargazersCount,description,pushedAt,isArchived"]
+            try:
+                retenus = filtrer_recherche(json.loads(gh(cmd)), min_etoiles)
+                statuts = filtrer_deja_vu([r["url"] for r in retenus], corpus, aujourd_hui)
+                for r in retenus:
+                    if r["url"] in statuts and deja_vu.canon(r["url"]) not in vus:
+                        vus.add(deja_vu.canon(r["url"]))
+                        section["depots"].append(_entree(r["url"], r.get("stargazersCount"), r.get("pushedAt"), statuts[r["url"]], r.get("description")))
+            except (ErreurGh, ValueError, TypeError, KeyError) as e:
+                section["erreur"] = str(e)
+                erreurs += 1
+            source["sections"].append(section)
+    if nb_requetes and erreurs == nb_requetes:
         source["erreur"] = "toutes les recherches par topic ont échoué"
     return source
 
 
-def balayer_awesome(gh: GhFn, corpus: dict, aujourd_hui: date, vus: set[str]) -> dict:
-    source: dict = {"source": f"{DEPOT_AWESOME} (Recently Added)", "erreur": None, "sections": []}
+def balayer_awesome(gh: GhFn, corpus: dict, aujourd_hui: date, vus: set[str], jours: int = 31) -> dict:
+    source: dict = {"source": f"{DEPOT_AWESOME} (ajouts des {jours} derniers jours)", "erreur": None, "sections": []}
     try:
-        readme = gh(["api", f"repos/{DEPOT_AWESOME}/readme", "-H", "Accept: application/vnd.github.raw"])
+        readme = gh(["api", f"repos/{DEPOT_AWESOME}/contents/{CSV_AWESOME}", "-H", "Accept: application/vnd.github.raw"])
     except ErreurGh as e:
         source["erreur"] = str(e)
         return source
-    urls = extraire_recently_added(readme)
+    urls = extraire_csv_recent(readme, aujourd_hui, jours)
     if not urls:
-        source["note"] = "aucun lien GitHub dans la section (absente, ou rendue en image)"
+        source["note"] = f"aucune entrée datée des {jours} derniers jours dans {CSV_AWESOME}"
     statuts = filtrer_deja_vu(urls, corpus, aujourd_hui)
     depots = []
     for url in urls:
@@ -191,13 +238,13 @@ def balayer_awesome(gh: GhFn, corpus: dict, aujourd_hui: date, vus: set[str]) ->
     return source
 
 
-def balayer(gh: GhFn = appeler_gh, aujourd_hui: date | None = None, utilisateur: str = "Aliquanto3", min_etoiles: int = 500, limite: int = 30, ignorer: list[str] | None = None, corpus: dict | None = None) -> dict:
+def balayer(gh: GhFn = appeler_gh, aujourd_hui: date | None = None, utilisateur: str = "Aliquanto3", min_etoiles: int = 200, limite: int = 10, ignorer: list[str] | None = None, corpus: dict | None = None, jours: int = 31, max_paires: int = MAX_PAIRES) -> dict:
     aujourd_hui = aujourd_hui or date.today()
     corpus = corpus if corpus is not None else charger_corpus()
     vus: set[str] = set()
     sources = [
-        balayer_topics(gh, utilisateur, min_etoiles, limite, ignorer or [], corpus, aujourd_hui, vus),
-        balayer_awesome(gh, corpus, aujourd_hui, vus),
+        balayer_topics(gh, utilisateur, min_etoiles, limite, ignorer or [], corpus, aujourd_hui, vus, max_paires),
+        balayer_awesome(gh, corpus, aujourd_hui, vus, jours),
     ]
     urls = [d["url"] for s in sources for sec in s["sections"] for d in sec["depots"]]
     return {"date": aujourd_hui.isoformat(), "min_etoiles": min_etoiles, "sources": sources, "urls": urls}
@@ -219,8 +266,8 @@ def rapport_markdown(resultat: dict) -> str:
             out += [f"**Source en erreur** : {_cellule(s['erreur'])}", ""]
             continue
         for sec in s["sections"]:
-            if sec["topic"]:
-                out.append(f"### Topic `{sec['topic']}` (seuil {resultat['min_etoiles']} étoiles)")
+            if sec.get("projet"):
+                out.append(f"### Projet `{sec['projet']}` : topics {sec['topic']} (seuil {resultat['min_etoiles']} étoiles)")
                 out.append("")
             if sec["erreur"]:
                 out += [f"**Recherche en erreur** : {_cellule(sec['erreur'])}", ""]
@@ -241,14 +288,16 @@ def main(argv: list[str] | None = None, gh: GhFn = appeler_gh, aujourd_hui: date
         reconfigurer(encoding="utf-8")
     p = argparse.ArgumentParser(description="Trouve les dépôts GitHub jamais examinés par la veille (topics de l'utilisateur, awesome-claude-code).")
     p.add_argument("--utilisateur", default="Aliquanto3")
-    p.add_argument("--min-etoiles", type=int, default=500)
-    p.add_argument("--limite", type=int, default=30, help="Résultats demandés par topic (défaut : 30).")
-    p.add_argument("--ignorer-topic", action="append", default=[], help="Topic à ignorer en plus de ai-portfolio et status-* (répétable).")
+    p.add_argument("--min-etoiles", type=int, default=200)
+    p.add_argument("--limite", type=int, default=10, help="Résultats demandés par recherche (défaut : 10).")
+    p.add_argument("--max-paires", type=int, default=MAX_PAIRES, help="Paires de topics au plus par projet (défaut : 6 ; les topics les plus rares d'abord).")
+    p.add_argument("--jours", type=int, default=31, help="Fenêtre des ajouts d'awesome-claude-code (défaut : 31).")
+    p.add_argument("--ignorer-topic", action="append", default=[], help="Topic à ignorer en plus de ai-portfolio, status-* et TOPICS_GENERIQUES (répétable).")
     p.add_argument("--liste", help="Écrit les URL, une par ligne, dans ce fichier (pour la skill veille-liens).")
     p.add_argument("--json", action="store_true", help="Sortie JSON au lieu de Markdown.")
     args = p.parse_args(argv)
 
-    resultat = balayer(gh, aujourd_hui, args.utilisateur, args.min_etoiles, args.limite, args.ignorer_topic)
+    resultat = balayer(gh, aujourd_hui, args.utilisateur, args.min_etoiles, args.limite, args.ignorer_topic, None, args.jours, args.max_paires)
     if args.liste:
         chemin = Path(args.liste)
         chemin.parent.mkdir(parents=True, exist_ok=True)
