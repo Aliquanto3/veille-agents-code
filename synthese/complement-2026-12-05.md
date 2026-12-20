@@ -83,7 +83,7 @@ La doc (https://code.claude.com/docs/en/memory, lue le 2026-12-05) donne trois �
 2. **Chargé à la demande** : le `CLAUDE.md` d'un sous-dossier quand l'agent y touche un fichier, les règles avec `paths` quand un fichier correspondant est touché, les fichiers thématiques de la mémoire, les skills.
 3. **Partage** : la mémoire automatique reste locale à la machine. Elle est partagée entre les worktrees d'un même dépôt. La doc ne décrit aucune mémoire d'équipe, et le changelog du 2026-11-14 au 2026-12-05 n'en ajoute pas.
 
-Ta mise en place (`autoMemoryDirectory` dans `claude-config`, synchronisé toutes les 15 min) couvre déjà « plusieurs PC ». Trois ajouts :
+Ta mise en place (`autoMemoryDirectory` dans le dépôt privé de configuration multi-PC, synchronisé toutes les 15 min) couvre déjà « plusieurs PC ». Trois ajouts :
 - **Déplacer le savoir des `CLAUDE.md` vers des règles à `paths`** quand il ne vaut que pour une partie du code. C'est le levier natif contre la surcharge du contexte, et il n'est pas encore utilisé dans tes dépôts (non vérifié dépôt par dépôt).
 - **La boucle de la knowledge factory** : une consigne qui fait noter à l'agent un manque ou une erreur dans un fichier `a-curer.md` de la mémoire, puis une curation mensuelle (une routine `/schedule`, ou à la main). C'est l'étape 2 du plan mémoire (« élagage mensuel »), outillée.
 - **Pour plusieurs utilisateurs, plus tard** : le savoir sur le code va dans le dépôt, versionné. C'est le modèle de Trail-Code (`.trail/`, des apprentissages rangés en personnels, du dépôt ou d'équipe, transmis par git). T19 mesure d'abord si cela paie sur ton poste.
@@ -220,7 +220,7 @@ Tout est validé.
   - Ollama 0.40.21 ajoute aussi Qwen4-35B-A3B, candidat pour le banc. Le banc reste épinglé sur 0.40.5 dans `campaigns/*.yaml`.
   - Les téléchargements ont été lents sur le réseau d'origine (100 à 250 Ko/s, coupures du stockage Cloudflare d'Ollama et de Hugging Face). Ils ont été finis sur données mobiles (3 à 10 Mo/s).
 - Les six entrées et la note de modern-web-guidance sont dans `bilan.json` et `donnees.json`, et la page est régénérée.
-- La consigne de curation est dans `~/.claude/CLAUDE.md` (section « Mémoire : signaler, puis curer »), avec `claude-config/memoire/a-curer.md` et `CURATION.md`, poussés (commit `e126500`).
+- La consigne de curation est dans `~/.claude/CLAUDE.md` (section « Mémoire : signaler, puis curer »), avec ``memoire/a-curer.md` du dépôt privé de configuration` et `CURATION.md`, poussés (commit `e126500`).
 - Les deux pistes de story sont dans agent-cost-kit, `docs/amelioration-continue.md` (points 41 et 42, PR #53).
 
 ## Propositions faites le 2026-12-05

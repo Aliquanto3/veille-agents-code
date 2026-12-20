@@ -8,11 +8,18 @@ Mode hors ligne (défaut) :
   - valide le schéma 3 axes v0.3 de chaque outil ;
   - recense les alertes sécurité/licences et les risques bloquants ou en vigilance ;
   - liste les outils actifs à rafraîchir (verifie_le > --jours) ;
-  - mesure la couverture des liens dans sources/*.txt.
+  - impose une `alerte` sur tout risque `bloquant` et l'existence dans bilan.json des outils
+    cités par synthese/capsules-plan.json (erreurs structurelles) ;
+  - signale les licences refusées sans validation chez un grand compte (AGPL, BUSL, SSPL,
+    Commons Clause, Rider, aucune, CC BY-NC, ELv2, non OSI) dont le risque n'est pas `bloquant`
+    et qui n'ont pas de `conformite.derogation` écrite ;
+  - mesure la couverture des liens dans sources/*.txt (`url` ou `urls_alias` de donnees.json)
+    et liste les liens absents.
 
 Mode en ligne (--gh) :
   - interroge `gh api repos/<p>/<d>` sur les dépôts GitHub actifs pour détecter
-    les dépôts archivés, gelés (> --gel-jours depuis pushed_at) ou dont la licence SPDX a changé.
+    les dépôts archivés, gelés (> --gel-jours depuis pushed_at), sans licence (spdx null),
+    à licence non reconnue (NOASSERTION) ou dont la licence SPDX a changé.
 
 Code de retour : 0 si parité et schéma valides, 1 en cas d'erreur structurelle.
 """
@@ -35,6 +42,10 @@ DECISIONS_PERSO = {"Déjà en place", "Intégrer", "S'inspirer", "À trancher", 
 DECISIONS_AXE = {"Adopter/Intégrer", "Tester", "S'inspirer", "Veille", "Écarter", "Hors périmètre"}
 STATUTS = {"conclu", "ouvert"}
 RISQUES = {"ok", "vigilance", "bloquant"}
+# Licences qu'un grand compte refuse sans validation écrite (méthode §4 et §4.1).
+MOTIF_LICENCE_RESTRICTIVE = re.compile(
+    r"AGPL|BUSL|SSPL|Commons Clause|Rider|\baucune\b|CC BY-NC|ELv2|Elastic License|non.OSI", re.IGNORECASE
+)
 
 
 def canon(url: str) -> str:
@@ -71,6 +82,7 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
     problemes_valides = {p["id"] for p in donnees["problemes"]}
 
     erreurs: list[str] = []
+    avertissements: list[str] = []
 
     # 1. Parité exacte et problèmes valides
     uniquement_donnees = sorted(set(outils_donnees) - set(outils_bilan))
@@ -158,6 +170,19 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
                 stats_risque[risque] += 1
             if not conf.get("licence") or not conf.get("note"):
                 erreurs.append(f"{oid} : conformite.licence et conformite.note requis")
+            if risque == "bloquant" and not b.get("alerte"):
+                erreurs.append(f"{oid} : risque « bloquant » sans champ « alerte » (règle méthode §8)")
+            licence_txt = conf.get("licence") or ""
+            if (
+                risque in RISQUES
+                and risque != "bloquant"
+                and MOTIF_LICENCE_RESTRICTIVE.search(licence_txt)
+                and not (conf.get("derogation") or "").strip()
+            ):
+                avertissements.append(
+                    f"{oid} : licence « {licence_txt} » refusée sans validation chez un grand compte, "
+                    f"mais risque « {risque} » (passer en « bloquant » ou justifier dans conformite.derogation)"
+                )
             if risque in ("bloquant", "vigilance"):
                 risques_non_ok.append(
                     {
@@ -186,7 +211,19 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
         for u in MOTIF_URL.findall(f.read_text(encoding="utf-8", errors="replace")):
             urls_sources.add(canon(u.rstrip(".,;")))
     urls_donnees = {canon(o["url"]) for o in donnees["outils"] if o.get("url")}
+    for o in donnees["outils"]:
+        urls_donnees.update(canon(u) for u in o.get("urls_alias") or [])
     couvertes_donnees = len(urls_sources & urls_donnees)
+    urls_non_couvertes = sorted(urls_sources - urls_donnees)
+
+    # 3 bis. Capsules : chaque outil cité doit exister dans bilan.json
+    plan_capsules = RACINE / "synthese" / "capsules-plan.json"
+    if plan_capsules.exists():
+        plan = json.loads(plan_capsules.read_text(encoding="utf-8"))
+        for cap in plan.get("capsules", []):
+            for oid in cap.get("outils", []):
+                if oid not in outils_bilan:
+                    erreurs.append(f"capsules-plan.json : {cap.get('id')} cite « {oid} », absent de bilan.json")
 
     # 4. Optionnel : contrôle GitHub en ligne sur les dépôts actifs
     controles_gh: list[dict] = []
@@ -212,7 +249,12 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
             if jours_push is not None and jours_push > seuil_gel:
                 signaux.append(f"gelé ({jours_push}j sans push)")
             lic_connue = (b.get("conformite") or {}).get("licence", "")
-            if spdx and spdx not in ("NOASSERTION", "NONE") and spdx.lower() not in lic_connue.lower():
+            if spdx in (None, "NONE"):
+                if not re.search(r"aucune|sans licence", lic_connue, re.IGNORECASE):
+                    signaux.append(f"aucune licence détectée par GitHub vs « {lic_connue} » (tous droits réservés ?)")
+            elif spdx == "NOASSERTION":
+                signaux.append(f"licence non reconnue par GitHub (NOASSERTION) : lire le fichier LICENSE (connue : « {lic_connue} »)")
+            elif spdx.lower() not in lic_connue.lower():
                 signaux.append(f"licence SPDX « {spdx} » vs « {lic_connue} »")
             if signaux:
                 controles_gh.append(
@@ -232,6 +274,7 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
         "total_outils": len(outils_bilan),
         "total_problemes": len(donnees["problemes"]),
         "erreurs": erreurs,
+        "avertissements": avertissements,
         "stats": {
             "perso_projets": dict(stats_perso),
             "clients_gc": dict(stats_gc),
@@ -241,6 +284,7 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
         "couverture_sources": {
             "urls_uniques_sources": len(urls_sources),
             "presentes_dans_donnees_json": couvertes_donnees,
+            "absentes_de_donnees_json": urls_non_couvertes,
         },
         "alertes_actives": alertes,
         "risques_bloquants": [r for r in risques_non_ok if r["risque"] == "bloquant"],
@@ -255,6 +299,7 @@ def afficher_markdown(rapport: dict) -> None:
     print(f"# Audit de fraîcheur et d'intégrité — {rapport['date_audit']}\n")
     print(f"- **Outils suivis** : {rapport['total_outils']} (sur {rapport['total_problemes']} problèmes)")
     print(f"- **Erreurs structurelles / parité** : {len(rapport['erreurs'])}")
+    print(f"- **Avertissements de cohérence** : {len(rapport['avertissements'])}")
     print(f"- **Alertes sécurité / licences actives** : {len(rapport['alertes_actives'])}")
     print(f"- **Risques** : bloquant={rapport['stats']['risque'].get('bloquant', 0)}, vigilance={rapport['stats']['risque'].get('vigilance', 0)}, ok={rapport['stats']['risque'].get('ok', 0)}")
     print(f"- **Actifs à rafraîchir (>{rapport['seuil_fraicheur_jours']}j)** : {len(rapport['a_rafraichir_actifs'])}")
@@ -265,6 +310,18 @@ def afficher_markdown(rapport: dict) -> None:
         print("## Erreurs structurelles (BLOQUANT)\n")
         for err in rapport["erreurs"]:
             print(f"- {err}")
+        print()
+
+    if rapport["avertissements"]:
+        print("## Avertissements de cohérence (non bloquants)\n")
+        for av in rapport["avertissements"]:
+            print(f"- {av}")
+        print()
+
+    if cov["absentes_de_donnees_json"]:
+        print("## Liens de `sources/*.txt` absents de `donnees.json` (ni `url` ni `urls_alias`)\n")
+        for u in cov["absentes_de_donnees_json"]:
+            print(f"- {u}")
         print()
 
     print("## Répartition 3 axes\n")

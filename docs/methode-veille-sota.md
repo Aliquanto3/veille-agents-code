@@ -165,7 +165,8 @@ Chaque entrée de `bilan["outils"][id]` suit ce schéma rétrocompatible :
   "conformite": {
     "licence": "Apache-2.0",
     "risque": "ok",
-    "note": "Binaire local, pas de télémétrie sortante."
+    "note": "Binaire local, pas de télémétrie sortante.",
+    "derogation": "Optionnel : arbitrage écrit qui accepte une licence restrictive en risque non bloquant."
   },
   "alerte": "Optionnel : uniquement si risque bloquant ou alerte sécu/licence active."
 }
@@ -174,4 +175,5 @@ Chaque entrée de `bilan["outils"][id]` suit ce schéma rétrocompatible :
 - `decision` = copie exacte de `axes.perso_projets` (échelle historique : `Déjà en place`, `Intégrer`, `S'inspirer`, `À trancher`, `Écarter`, `Hors périmètre`).
 - `statut` ∈ `{"conclu", "ouvert"}`.
 - `conformite.risque` ∈ `{"ok", "vigilance", "bloquant"}`.
-- `alerte` : présent uniquement lorsqu'une alerte sécurité, supply-chain ou licence doit remonter en bandeau dans la page HTML et dans `scripts/audit_fraicheur.py`.
+- `conformite.derogation` (optionnel) : justification écrite et datée d'un arbitrage d'Anaël qui accepte une licence restrictive (AGPL, BUSL, SSPL, ELv2, non OSI, aucune) sans passer le risque en `bloquant` ; sans elle, `scripts/audit_fraicheur.py` le signale.
+- `alerte` : présent uniquement lorsqu'une alerte sécurité, supply-chain ou licence doit remonter en bandeau dans la page HTML et dans `scripts/audit_fraicheur.py`. Un risque `bloquant` sans `alerte` est une erreur structurelle de l'audit.

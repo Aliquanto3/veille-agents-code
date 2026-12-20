@@ -5,7 +5,7 @@ Cadrage fait sur Fable ; l'exécution se fait sur des modèles moins chers (Opus
 
 ## Cadre
 
-- 2 PC personnels ou plus, tous avec accès aux dépôts privés (`claude-config`, `pilotage-projets-donnees`).
+- 2 PC personnels ou plus, tous avec accès aux dépôts privés (configuration multi-PC, données de pilotage).
 - Ouverture de `pilotage-projets` à d'autres développeurs : hypothèse lointaine. Ne rien construire pour, ne rien fermer.
 - Livrables visés : une mesure publiée (LibrarianBench), une note de synthèse client, un démonstrateur de second brain d'équipe.
 - Veille personnelle : aujourd'hui un serveur Discord privé à canaux thématiques ; alternative plus privée souhaitée, avec dépôt d'un lien depuis le téléphone en un geste.
@@ -14,8 +14,8 @@ Cadrage fait sur Fable ; l'exécution se fait sur des modèles moins chers (Opus
 
 | # | Constat | Preuve |
 |---|---|---|
-| 1 | La mémoire ne se synchronise plus entre PC | Dernière sauvegarde `claude-config/memoire/` le 2026-10-25 ; 23 fichiers de mémoire sur 92 modifiés depuis ; `sync.ps1 sauver` est manuel |
-| 2 | Mémoire en double pour les projets renommés | `~/.claude/projects/…-wavelibrarian/memory` (5 fichiers) et `…-librarian-bench/memory` (6) ; même chose pour wavestack, wavelocalai, wavedevsecops, WaveEval ; `claude-config/memoire/` porte les anciens noms |
+| 1 | La mémoire ne se synchronise plus entre PC | Dernière sauvegarde `memoire/` du dépôt privé de configuration le 2026-10-25 ; 23 fichiers de mémoire sur 92 modifiés depuis ; `sync.ps1 sauver` est manuel |
+| 2 | Mémoire en double pour les projets renommés | `~/.claude/projects/…-wavelibrarian/memory` (5 fichiers) et `…-librarian-bench/memory` (6) ; même chose pour wavestack, wavelocalai, wavedevsecops, WaveEval ; `memoire/` du dépôt privé de configuration porte les anciens noms |
 | 3 | Mémoires périmées, pas d'élagage | Racine : « Sync skills claude.ai à remettre à false » alors que `syncClaudeAiSkills` est `false` ; librarian-bench : « v0.3.0 attend la recette » alors que v0.3.1 est fusionnée |
 | 4 | Modèle par défaut `fable` dans `settings.json` | Voulu pour le cadrage seulement ; à remettre sur Opus 5.5 |
 | 5 | La note de reprise ne revient pas à l'agent | `pilotage/hooks/cycle.py` : `SessionStart` injecte `regle-marqueur.md` et les messages de la boîte, pas la dernière note ; note bornée à 300 caractères |
@@ -29,8 +29,8 @@ Cadrage fait sur Fable ; l'exécution se fait sur des modèles moins chers (Opus
 
 ### 1. Mémoire entre PC (environ 1 h)
 - Vérifier d'abord dans la doc (https://code.claude.com/docs/en/memory) et par un test que `autoMemoryDirectory` existe, à quel niveau de réglages il s'accepte, et s'il vaut pour tous les projets ou par projet. L'information vient d'un sous-agent de recherche, pas d'une lecture directe.
-- S'il convient : le pointer vers un dépôt git privé (ou `claude-config/memoire/`), poussé par la tâche planifiée de pilotage ou par `SessionEnd`. Sinon : rendre `sync.ps1 sauver` automatique.
-- Fusionner les doublons de renommage, renommer les dossiers de `claude-config/memoire/`.
+- S'il convient : le pointer vers un dépôt git privé (ou `memoire/` du dépôt privé de configuration), poussé par la tâche planifiée de pilotage ou par `SessionEnd`. Sinon : rendre `sync.ps1 sauver` automatique.
+- Fusionner les doublons de renommage, renommer les dossiers de `memoire/` du dépôt privé de configuration.
 - Fait quand : une mémoire écrite sur un PC est lisible sur l'autre sans geste manuel.
 
 ### 2. Élagage (30 min, puis mensuel)

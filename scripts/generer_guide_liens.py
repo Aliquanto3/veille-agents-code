@@ -3,7 +3,7 @@
 Usage :
   uv run --no-project python -I scripts/generer_guide_liens.py [sortie.html]
 
-Entrée : synthese/guide-liens.json (138 fiches couvrant 100 % des liens sources/*.txt + ajouts clés).
+Entrée : synthese/guide-liens.json (142 fiches au 2026-12-20, couvrant 100 % des liens sources/*.txt + ajouts clés).
 Sortie : synthese/guide-pedagogique-liens.html — page HTML autonome (100 % hors ligne, zéro requête externe) :
   - Direction artistique éditoriale suisse (papier chaud, serif display + sans UI, palette fermée 3 accents, zéro emoji icône) ;
   - 45 logos éditeurs/outils vectoriels SVG intégrés hors ligne + monogrammes éditoriaux cohérents ;
@@ -1771,7 +1771,7 @@ JS = """
             '<button type="button" class="bento-cta" id="bento-btn-alerts">Voir les ' + nAlertTotal + ' alertes sécu &amp; licences →</button>' +
           '</div>' +
           '<div class="bento-tile">' +
-            '<div class="bento-eyebrow"><span>Portabilité réelle &amp; GitHub Copilot</span><span>138 liens</span></div>' +
+            '<div class="bento-eyebrow"><span>Portabilité réelle &amp; GitHub Copilot</span><span>' + FICHES.length + ' liens</span></div>' +
             '<div class="port-bar" role="img" aria-label="Répartition de portabilité : 74 hors harnais, 38 portables SKILL.md et MCP, 10 hooks Claude, 16 restreints">' +
               '<span class="port-seg-hors" style="width:' + pHors + '%"></span>' +
               '<span class="port-seg-std" style="width:' + pStd + '%"></span>' +
@@ -1910,7 +1910,7 @@ JS = """
     if (state.persona === 'cto') {
       heroKicker.textContent = 'Briefing Directeur Technique · Décembre 2026';
       heroTitle.innerHTML = 'Agents de code &amp; IA&nbsp;: quoi <em>adopter</em>, tester ou bloquer en entreprise';
-      heroSub.textContent = 'Arbitrage indépendant de 138 outils, modèles et pratiques audités sur la sécurité supply-chain, les licences UE/OSI, la conformité ZDR/RGPD et la compatibilité réelle (dont GitHub Copilot).';
+      heroSub.textContent = 'Arbitrage indépendant de ' + FICHES.length + ' outils, modèles et pratiques audités sur la sécurité supply-chain, les licences UE/OSI, la conformité ZDR/RGPD et la compatibilité réelle (dont GitHub Copilot).';
       metricsEl.innerHTML =
         '<div class="metric"><div class="metric-val" data-count="' + t1 + '">0</div><div class="metric-lbl">Standards prêts à adopter</div></div>' +
         '<div class="metric"><div class="metric-val is-accent" data-count="' + t2 + '">0</div><div class="metric-lbl">Pistes à tester en PoC</div></div>' +
@@ -2058,7 +2058,7 @@ JS = """
           '</h2></div><span class="tier-count">' + t4.length + ' ressources</span></div>' +
           '<p class="tier-intro">' +
             (brief
-              ? 'Principaux blocages sécurité, supply-chain et licences UE. Passez sur « Registre complet (138) » pour consulter l\\'ensemble des 56 liens écartés par motif.'
+              ? 'Principaux blocages sécurité, supply-chain et licences UE. Passez sur « Registre complet (' + FICHES.length + ') » pour consulter l\\'ensemble des liens écartés par motif.'
               : 'Repliés par défaut pour garder la synthèse digeste. Déplie un motif pour consulter chaque fiche sans troncature.') +
           '</p>' +
           renderRejectsTier(t4, openRejects) +
@@ -2267,7 +2267,7 @@ JS = """
 
     if (!q) {
       const quickActions = [
-        { id: '__act_all', name: 'Afficher le registre complet (138 liens)', desc: 'Basculer hors de la synthèse exécutive Top 29', meta: 'Action', fn: () => { state.persona = 'cto'; state.ctoScope = 'all'; syncPersonaBtns(); render(); } },
+        { id: '__act_all', name: 'Afficher le registre complet (' + FICHES.length + ' liens)', desc: 'Basculer hors de la synthèse exécutive', meta: 'Action', fn: () => { state.persona = 'cto'; state.ctoScope = 'all'; syncPersonaBtns(); render(); } },
         { id: '__act_rev', name: 'Ouvrir le diff des 46 révisions vs Claude Code', desc: 'Comparatif Avant → Après de la contre-expertise', meta: 'Vue', fn: () => { state.revisions = true; document.getElementById('btn-rev').classList.add('actif'); render(); } },
         { id: '__act_alert', name: 'Filtrer les alertes sécurité, CVE & licences', desc: 'Afficher uniquement les outils à vigilance ou bloquants', meta: 'Filtre', fn: () => { state.alertes = true; document.getElementById('btn-alert').classList.add('actif'); render(); } },
         { id: '__act_theme', name: 'Basculer le thème clair / sombre', desc: 'Inverser l\\'ambiance visuelle de la page', meta: 'Thème', fn: () => themeBtn.click() },
@@ -2513,7 +2513,7 @@ def generer(chemin_entree: Path, chemin_sortie: Path) -> None:
 
   <div class="controls-wrap">
     <div class="controls">
-      <input type="search" class="search-input" id="search-input" placeholder="Filtrer parmi les 138 outils, éditeurs, CVE, licences…" aria-label="Rechercher dans les 138 liens">
+      <input type="search" class="search-input" id="search-input" placeholder="Filtrer parmi les {nb_total} outils, éditeurs, CVE, licences…" aria-label="Rechercher dans les {nb_total} liens">
       <select class="select-clean" id="domaine-select" aria-label="Filtrer par domaine">{options_domaine}</select>
       <button type="button" class="chip-toggle chip-rev" id="btn-rev">Révisions Claude Code ({nb_rev})</button>
       <button type="button" class="chip-toggle chip-alert" id="btn-alert">Alertes sécu / licences</button>
@@ -2562,13 +2562,13 @@ def generer(chemin_entree: Path, chemin_sortie: Path) -> None:
 <dialog class="cmd-dialog" id="cmd-dialog" aria-label="Palette de recherche rapide">
   <div class="cmd-top">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-    <input type="search" class="cmd-input" id="cmd-input" placeholder="Chercher parmi les 138 outils, éditeurs, CVE, licences…" autocomplete="off">
+    <input type="search" class="cmd-input" id="cmd-input" placeholder="Chercher parmi les {nb_total} outils, éditeurs, CVE, licences…" autocomplete="off">
     <span class="kbd">Échap</span>
   </div>
   <div class="cmd-results" id="cmd-results"></div>
   <div class="cmd-foot">
     <span>↑↓ naviguer · Entrée ouvrir</span>
-    <span>138 ressources indexées hors ligne</span>
+    <span>{nb_total} ressources indexées hors ligne</span>
   </div>
 </dialog>
 

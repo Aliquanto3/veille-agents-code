@@ -97,7 +97,7 @@ Liste : `sources/2026-11-03-liste.txt`. Décisions selon l'échelle de `synthese
 ### emanuele-em/kanzo — Écarter
 
 - Kanban et serveur MCP dans un binaire Rust de 4,5 Mo, AGPL-3.0, créé le 2026-10-25. Installation par `irm … | iex`. Partage sur le réseau local sans authentification. D'après son README, le MCP ajoute ~900 tokens par session.
-- Tes runs suivent déjà leur état dans des fichiers commités, relisibles après `/clear` et lus par `/avancement-run` (`run-autonome.md`, sprint status). Un tableau à côté créerait une seconde source de vérité. La synchronisation multi-PC passe déjà par git (`claude-config`).
+- Tes runs suivent déjà leur état dans des fichiers commités, relisibles après `/clear` et lus par `/avancement-run` (`run-autonome.md`, sprint status). Un tableau à côté créerait une seconde source de vérité. La synchronisation multi-PC passe déjà par git (dépôt privé de configuration multi-PC).
 
 ### trymirai/uzu — Écarter pour l'instant
 

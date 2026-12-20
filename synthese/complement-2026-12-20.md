@@ -165,5 +165,5 @@ Rapport : `synthese/contre-expertise-2026-12-20-antigravity.md`. Chaque écart r
 | hve-core v4 : PowerShell 7.4 | **Confirmé** : 95 fichiers `#Requires -Version 7.4`. | Note de conformité complétée. |
 | AutoFA : détecteurs sans isolation | Accepté sur la description du README. | Risque `vigilance`. |
 | Qwen-SVG : XSS par SVG | Accepté (un SVG peut contenir du JavaScript). | Note complétée. |
-| CVE ncnn et onnxruntime | **Non revérifié** (CVE-2026-50144 citée pour ncnn). | Rien changé ; à contrôler au prochain audit de fraîcheur. |
+| CVE ncnn et onnxruntime | **Confirmé le 2026-12-20 (contre-expertise intégrale, puis NVD/GHSA)** : ncnn CVE-2026-50144, 112073, 112074 ; les CVE-2026-14647, 28500 et 115919 visent le paquet Python `onnx` (corrigées en 1.22.0), pas onnxruntime. | Notes de conformité de h3-ncnn-vulkan et neudecide complétées. |
 | Incohérences internes du complément | Confirmé (ligne OCRia-nano, section « non appliquées »). | Corrigé. |
