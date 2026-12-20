@@ -17,6 +17,7 @@ Veille technologique outillée **double harnais** (Claude Code + Antigravity) su
 | `scripts/audit_fraicheur.py` | Audite la parité `bilan.json` ↔ `donnees.json`, le schéma 3 axes, les alertes sécu/licences, les outils actifs `>45j` et (avec `--gh`) les gels `>60j` / dérives de licence |
 | `scripts/generer_html.py` | Génère la page HTML autonome [`synthese/veille-agents-code.html`](synthese/veille-agents-code.html) (alertes sécu/licences, tableau filtrable 3 axes, radar, matrice, problème par problème et rapport complet) |
 | `scripts/numeroter_citations.py` | Numérote les citations d'un rapport de recherche et construit l'annexe des sources |
+| `scripts/suivre_doc_claude_code.py` | Compare `llms.txt` et le changelog de Claude Code à l'état précédent (`data/claude-code-docs/etat.json`) et liste les verdicts positifs à réexaminer (jamais d'écriture dans `bilan.json`) |
 | `synthese/` | `bilan.json` & `donnees.json` (163 outils, 16 problèmes), page HTML, compléments par vague et contre-expertises multi-harnais |
 | `tests-pratiques/` | Protocoles, données et résultats des tests pratiques empiriques (T1 à T20) |
 | `recherche/<run>/` | Run initial du 2026-10-24 (digests par dimension, vérifications et rapport `research.md`) |
@@ -42,6 +43,9 @@ uv run --no-project python -I scripts/collecter_depots.py --fusionner sources/<l
 # Auditer la parité JSON, le schéma 3 axes, les alertes et la fraîcheur (>45j)
 uv run --no-project python -I scripts/audit_fraicheur.py
 uv run --no-project python -I scripts/audit_fraicheur.py --gh
+
+# Suivre la doc et le changelog de Claude Code
+uv run --no-project python -I scripts/suivre_doc_claude_code.py --enregistrer
 
 # Régénérer la page HTML autonome
 uv run --no-project --with markdown python -I scripts/generer_html.py recherche/technical-outils-et-pratiques-des-agents-de-code-2026-10-24 synthese/veille-agents-code.html
