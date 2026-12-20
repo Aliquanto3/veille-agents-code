@@ -12,6 +12,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from datetime import date
 from pathlib import Path
 
@@ -171,6 +172,63 @@ def badge_conformite(entree: dict) -> str:
         return '<span class="badge hors" title="Risque non renseigné">—</span>'
     cls, lib = RISQUES[r]
     return f'<span class="badge {cls}" title="Risque de conformité : {e(r)} (checklist 5 niveaux)">{e(lib)}</span>'
+
+
+# Badge « Implémenté » par test : liste d'autorisation versionnée, jamais déduite de `preuve`.
+# Revue du 2026-12-20 : sur 16 outils dont la preuve cite un test, 3 seulement ont un test qui montre l'outil fonctionner.
+# id -> (test, justification). Une fiche `demos/<id>/` donne le badge sans figurer ici.
+DEMOS_PAR_TEST = {
+    "frontend-design": ("T7", "gardé à la note en aveugle (4,17 contre 4,00)"),
+    "diff-cover": ("T4", "porte rapide ramenée de 4 à 22 s"),
+    "compaction-brief": ("T16", "format de brief validé, 4 reprises sans perte"),
+}
+COLLEGUES_IMPLEMENTE = "Adopter/Intégrer"
+RISQUE_SANS_BADGE = "bloquant"
+SUFFIXES_TEST = {"bis": "bis", "ter": "ter", "élargi": "-elargi", "elargi": "-elargi"}
+IDENT_TEST = re.compile(r"\bT(\d+)(?:\s?(bis|ter|élargi|elargi)\b)?")
+
+
+def idents_tests(preuve: str) -> list[str]:
+    """Identifiants de test cités : « T7, T12 » -> T7, T12 ; « T13 bis » -> T13bis ; « T8 élargi » -> T8-elargi."""
+    return [f"T{n}{SUFFIXES_TEST.get(suffixe, '')}" for n, suffixe in IDENT_TEST.findall(unicodedata.normalize("NFC", preuve or ""))]
+
+
+def fiches_demos(racine: Path = RACINE) -> set[str]:
+    """Identifiants d'outil qui ont une fiche `demos/<id>/README.md`."""
+    demos = racine / "demos"
+    return {d.name for d in demos.iterdir() if (d / "README.md").is_file()} if demos.is_dir() else set()
+
+
+def dossiers_tests(racine: Path = RACINE) -> list[str]:
+    tp = racine / "tests-pratiques"
+    return sorted(d.name for d in tp.iterdir() if d.is_dir()) if tp.is_dir() else []
+
+
+def demo_implemente(outil_id: str, entree: dict, dossiers: list[str], demos: set[str]) -> tuple[str, str] | None:
+    """(lien relatif depuis synthese/, origine) de la démo d'un outil collègues « Adopter/Intégrer », sinon None.
+
+    Jamais de badge si `conformite.risque` vaut « bloquant ». La fiche `demos/<id>/README.md` est prioritaire ;
+    à défaut, le test de `DEMOS_PAR_TEST` si son dossier existe.
+    """
+    if (entree.get("axes") or {}).get("collegues") != COLLEGUES_IMPLEMENTE:
+        return None
+    if (entree.get("conformite") or {}).get("risque") == RISQUE_SANS_BADGE:
+        return None
+    if outil_id in demos:
+        return f"../demos/{outil_id}/README.md", f"fiche de démonstration demos/{outil_id}/README.md"
+    if outil_id in DEMOS_PAR_TEST:
+        test, justification = DEMOS_PAR_TEST[outil_id]
+        dossier = trouver_dossier(test, dossiers)
+        if dossier:
+            return f"../tests-pratiques/{dossier}/", f"test pratique tests-pratiques/{dossier}/ ({justification})"
+    return None
+
+
+def badge_implemente(demo: tuple[str, str] | None) -> str:
+    if not demo:
+        return ""
+    lien, origine = demo
+    return f'<div class="badges"><a class="badge implemente" href="{e(lien)}" title="Implémenté : {e(origine)}">Implémenté</a></div>'
 
 
 def cellule_badges(entree: dict) -> str:
@@ -569,6 +627,7 @@ h2.partie{font-size:1.5rem;margin:56px 0 8px;padding-top:8px;border-top:2px soli
 .badge.evaluer{background:var(--evaluer-f);color:var(--evaluer)}
 .badge.ecarter{background:var(--ecarter-f);color:var(--ecarter)}
 .badge.hors{background:var(--hors-f);color:var(--hors)}
+.badge.implemente{background:var(--adopter-f);color:var(--adopter);border:1px solid var(--adopter);text-decoration:none}
 .badge.type{background:var(--surface2);color:var(--texte);border:1px solid var(--trait)}
 .badge.spdx{background:var(--surface);color:var(--texte);border:1px solid var(--texte);font-family:ui-monospace,Consolas,monospace;font-size:11.5px}
 .badge.spdx.permissive{border-color:var(--adopter);color:var(--adopter)}
@@ -750,11 +809,16 @@ def differences(config: dict, pp: dict, version_ref: str | None) -> str:
     return ", ".join(ecarts) or "différence non établie"
 
 
+def trouver_dossier(ident: str, dossiers: list[str]) -> str | None:
+    """Dossier de `tests-pratiques/` d'un test : nom exact ou `<ident>-…` (T1 ne prend pas T10, T13 ne prend pas T13bis)."""
+    return next((d for d in dossiers if d == ident or d.startswith(ident + "-")), None)
+
+
 def liens_tests(config: dict, dossiers: list[str]) -> str:
     liens = []
     for t in config["tests_maison"]:
         for ident in t["test"].split("/"):
-            dossier = next((d for d in dossiers if d == ident or d.startswith(ident + "-")), None)
+            dossier = trouver_dossier(ident, dossiers)
             liens.append(f'<a href="../tests-pratiques/{e(dossier)}/">{e(ident)}</a>' if dossier else e(ident))
     return ", ".join(liens)
 
@@ -819,8 +883,18 @@ def section_reperes(classements: dict | None, dossiers: list[str]) -> str:
 <ul class="avertissements-reperes">{avert}</ul>"""
 
 
-def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date, historique: dict | None = None) -> str:
+def partie_bilan(
+    bilan: dict,
+    donnees: dict,
+    outils: dict,
+    aujourd_hui: date,
+    historique: dict | None = None,
+    dossiers: list[str] | None = None,
+    demos: set[str] | None = None,
+) -> str:
     """Partie « Après les tests & Contre-expertise 3 axes »."""
+    dossiers = dossiers_tests() if dossiers is None else dossiers
+    demos = fiches_demos() if demos is None else demos
     setup = "".join(
         f'<tr><th scope="row">{e(s["domaine"])}</th><td>{e(s["garder"])}</td><td>{e(s["changer"])}</td><td>{e(s["ne_pas"])}</td></tr>'
         for s in bilan["setup"]
@@ -853,6 +927,9 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date, hi
                 tags.append("alerte")
             if est_a_rafraichir(b, aujourd_hui):
                 tags.append("a-rafraichir")
+            demo = demo_implemente(o["id"], b, dossiers, demos)
+            if demo:
+                tags.append("implemente")
             fiche = fiches.get(o["id"])
             if fiche and (hv.est_nouveau(fiche, aujourd_hui, debut) or o["id"] in ont_bouge):
                 tags.append("nouveau-bouge")
@@ -875,7 +952,7 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date, hi
                 f'<td>{e(noms_pb[p["id"]])}</td>'
                 f'<td>{badge_decision(o)}{marque_tendance(hv.AXE_PERSO, fiche, aujourd_hui, debut)}</td>'
                 f'<td>{badge_axe(axes.get("clients_gc"))}{marque_tendance("clients_gc", fiche, aujourd_hui, debut)}</td>'
-                f'<td>{badge_axe(axes.get("collegues"))}{marque_tendance("collegues", fiche, aujourd_hui, debut)}</td>'
+                f'<td>{badge_axe(axes.get("collegues"))}{badge_implemente(demo)}{marque_tendance("collegues", fiche, aujourd_hui, debut)}</td>'
                 f'<td>{cellule_badges(b)}</td>'
                 f'<td>{e(b["preuve"])}<div class="petit">{e(verifie)}</div>{fige}</td>'
                 f'<td class="note">{e(b["note"])}{conf_note}{alerte_html}</td></tr>'
@@ -886,6 +963,7 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date, hi
         '<button data-filtre="garder">Poste : intégrer / en place</button>'
         '<button data-filtre="gc-top">Clients GC : adopter / tester</button>'
         '<button data-filtre="collegues-top">Collègues : à transmettre</button>'
+        '<button data-filtre="implemente" title="Collègues Adopter/Intégrer avec une démo reproductible">Implémenté</button>'
         '<button data-filtre="alerte">Alertes sécu / licences</button>'
         '<button data-filtre="inspirer">S\'en inspirer</button>'
         '<button data-filtre="trancher">À trancher</button>'
@@ -903,8 +981,6 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date, hi
     ouverts = "".join(
         f'<tr><th scope="row">{e(t["test"])}</th><td>{e(t["manque"])}</td><td>{e(t["elargir"])}</td></tr>' for t in bilan["tests_ouverts"]
     )
-    tp = RACINE / "tests-pratiques"
-    dossiers = sorted(d.name for d in tp.iterdir() if d.is_dir()) if tp.is_dir() else []
     reperes = section_reperes(charger_classements(), dossiers)
     return f"""
 <p class="intro">Bilan actualisé le {e(bilan["date"])} (tests pratiques T1–T20 + contre-expertise multi-harnais sur 3 axes : poste/projets, clients Grands Comptes contraints, collègues). {conclus} décisions sur {total} sont conclues côté poste ; les filtres ci-dessous permettent d'isoler directement les recommandations Clients Grands Comptes, Collègues et les alertes sécurité/licences.</p>
