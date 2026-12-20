@@ -231,3 +231,12 @@ En cas de doute entre deux types, retenir ce que l'on installe ou invoque (un d�
 ### 9.4 Badge « conformité »
 
 C'est `conformite.risque` (`ok`, `vigilance`, `bloquant`). Les filtres de la page permettent d'isoler un type ou un risque. `scripts/audit_fraicheur.py` rejette un `type` absent ou hors liste et un `conformite.spdx` absent ou invalide (erreurs structurelles).
+
+## 10. Recaler un test sur les classements publics (Terminal-Bench)
+
+- Les scores publics sont dans `data/classements-publics.json` ; la page les affiche dans « Repères publics (Terminal-Bench) », à côté des résultats maison.
+- Correspondance stricte : même harnais et même version de modèle ; sinon la configuration est « non classée », et un « plus proche » n'est donné qu'à titre d'information (autre harnais ou autre version).
+- Avant de citer un score, vérifier l'effort (les entrées tbench.ai sont en `max`, nos mesures surtout en `medium`) et le sens de la date (date de sortie du modèle, pas de soumission).
+- Règle des 3 points : deux scores à moins de 3 points d'écart sont à égalité ; la page le calcule à partir des données.
+- Fraîcheur : `collecte_le` de plus de 45 jours donne un avertissement de `audit_fraicheur.py` ; un JSON invalide ou une configuration « classe » sans score ni version est une erreur.
+- Ne rien inventer : une valeur lue au navigateur est notée dans `sources`, et une donnée douteuse se signale sans être corrigée.

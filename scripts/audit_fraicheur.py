@@ -82,6 +82,27 @@ def est_actif(entree: dict) -> bool:
     )
 
 
+def auditer_classements(racine: Path, aujourd_hui: date, seuil_jours: int, erreurs: list[str], avertissements: list[str]) -> None:
+    """data/classements-publics.json (facultatif) : JSON valide, configurations classées complètes, collecte récente."""
+    chemin = racine / "data" / "classements-publics.json"
+    if not chemin.exists():
+        return
+    try:
+        classements = json.loads(chemin.read_text(encoding="utf-8"))
+        configs = classements["configurations"]
+        collecte = date.fromisoformat(classements["collecte_le"])
+    except (ValueError, KeyError, TypeError) as exc:
+        erreurs.append(f"classements-publics.json invalide : {exc!r}")
+        return
+    age = (aujourd_hui - collecte).days
+    if age > seuil_jours:
+        avertissements.append(f"classements-publics.json : collecte du {collecte} vieille de {age} jours (> {seuil_jours}), à refaire")
+    for c in configs:
+        tb = c.get("terminal_bench") or {}
+        if tb.get("statut") == "classe" and (not isinstance(tb.get("score"), (int, float)) or not tb.get("version")):
+            erreurs.append(f"classements-publics.json : {c.get('harnais')} + {c.get('modele')} est « classe » sans score ou sans version")
+
+
 def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool, racine: Path = RACINE) -> dict:
     donnees = json.loads((racine / "synthese" / "donnees.json").read_text(encoding="utf-8"))
     bilan = json.loads((racine / "synthese" / "bilan.json").read_text(encoding="utf-8"))
@@ -293,6 +314,7 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool, racine: Path = 
                     }
                 )
 
+    auditer_classements(racine, aujourd_hui, seuil_jours, erreurs, avertissements)
     return {
         "date_audit": aujourd_hui.isoformat(),
         "date_bilan": date_defaut,
