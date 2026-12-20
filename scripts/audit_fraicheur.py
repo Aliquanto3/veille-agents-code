@@ -6,6 +6,10 @@ Usage :
 Mode hors ligne (défaut) :
   - vérifie la parité exacte entre synthese/bilan.json et synthese/donnees.json ;
   - valide le schéma 3 axes v0.3 de chaque outil ;
+  - impose `type` (liste fermée, méthode §9) et `conformite.spdx` (expression SPDX dont chaque identifiant est
+    dans la liste fermée de scripts/licences_spdx.py, ou LicenseRef-*, NOASSERTION, NONE) : une valeur absente
+    ou invalide est une erreur structurelle ; avertit quand le texte de licence cite une licence restrictive
+    alors que le SPDX ne contient que des licences permissives (badge trompeur) ;
   - recense les alertes sécurité/licences et les risques bloquants ou en vigilance ;
   - liste les outils actifs à rafraîchir (verifie_le > --jours) ;
   - impose une `alerte` sur tout risque `bloquant` et l'existence dans bilan.json des outils
@@ -34,6 +38,9 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I ne met pas le dossier du script dans sys.path
+from licences_spdx import MOTIF_TEXTE_RESTRICTIF, PERMISSIVE, analyser, erreur_spdx  # noqa: E402
+
 RACINE = Path(__file__).resolve().parent.parent
 MOTIF_URL = re.compile(r"https?://[^\s<>\"')\]]+")
 MOTIF_GH = re.compile(r"https?://github\.com/([\w.-]+)/([\w.-]+)")
@@ -46,6 +53,8 @@ RISQUES = {"ok", "vigilance", "bloquant"}
 MOTIF_LICENCE_RESTRICTIVE = re.compile(
     r"AGPL|BUSL|SSPL|Commons Clause|Rider|\baucune\b|CC BY-NC|ELv2|Elastic License|non.OSI", re.IGNORECASE
 )
+# Liste fermée des types (méthode §9) ; doit rester alignée sur TYPES de scripts/generer_html.py.
+TYPES = {"outil", "plugin-skill", "serveur-mcp", "bibliotheque", "modele", "methode", "natif", "ressource"}
 
 
 def canon(url: str) -> str:
@@ -73,9 +82,9 @@ def est_actif(entree: dict) -> bool:
     )
 
 
-def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
-    donnees = json.loads((RACINE / "synthese" / "donnees.json").read_text(encoding="utf-8"))
-    bilan = json.loads((RACINE / "synthese" / "bilan.json").read_text(encoding="utf-8"))
+def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool, racine: Path = RACINE) -> dict:
+    donnees = json.loads((racine / "synthese" / "donnees.json").read_text(encoding="utf-8"))
+    bilan = json.loads((racine / "synthese" / "bilan.json").read_text(encoding="utf-8"))
 
     outils_donnees = {o["id"]: o for o in donnees["outils"]}
     outils_bilan = bilan["outils"]
@@ -156,6 +165,11 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
             stats_gc[gc_dec or "?"] += 1
             stats_collegues[col_dec or "?"] += 1
 
+        if b.get("type") is None:
+            erreurs.append(f"{oid} : champ requis « type » manquant")
+        elif b["type"] not in TYPES:
+            erreurs.append(f"{oid} : type hors liste « {b['type']} » (attendu : {sorted(TYPES)})")
+
         if "projets_cibles" not in b or not isinstance(b["projets_cibles"], list):
             erreurs.append(f"{oid} : champ requis « projets_cibles » doit être une liste")
 
@@ -168,6 +182,18 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
                 erreurs.append(f"{oid} : conformite.risque invalide « {risque} »")
             else:
                 stats_risque[risque] += 1
+            err_spdx = erreur_spdx(conf.get("spdx"))
+            if err_spdx == "absent":
+                erreurs.append(f"{oid} : champ requis « conformite.spdx » manquant")
+            elif err_spdx:
+                erreurs.append(f"{oid} : conformite.spdx {err_spdx}")
+            else:
+                terme = MOTIF_TEXTE_RESTRICTIF.search(conf.get("licence") or "")
+                if terme and analyser(conf["spdx"])[0] == PERMISSIVE:
+                    avertissements.append(
+                        f"{oid} : le texte de licence cite « {terme.group(0)} » mais conformite.spdx "
+                        f"« {conf['spdx']} » est permissif (ajouter la partie restrictive avec AND, méthode §9.3)"
+                    )
             if not conf.get("licence") or not conf.get("note"):
                 erreurs.append(f"{oid} : conformite.licence et conformite.note requis")
             if risque == "bloquant" and not b.get("alerte"):
@@ -207,7 +233,7 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
 
     # 3. Couverture des listes sources/*.txt
     urls_sources: set[str] = set()
-    for f in sorted((RACINE / "sources").glob("*.txt")):
+    for f in sorted((racine / "sources").glob("*.txt")):
         for u in MOTIF_URL.findall(f.read_text(encoding="utf-8", errors="replace")):
             urls_sources.add(canon(u.rstrip(".,;")))
     urls_donnees = {canon(o["url"]) for o in donnees["outils"] if o.get("url")}
@@ -217,7 +243,7 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
     urls_non_couvertes = sorted(urls_sources - urls_donnees)
 
     # 3 bis. Capsules : chaque outil cité doit exister dans bilan.json
-    plan_capsules = RACINE / "synthese" / "capsules-plan.json"
+    plan_capsules = racine / "synthese" / "capsules-plan.json"
     if plan_capsules.exists():
         plan = json.loads(plan_capsules.read_text(encoding="utf-8"))
         for cap in plan.get("capsules", []):

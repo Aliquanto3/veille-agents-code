@@ -153,6 +153,7 @@ Chaque entrée de `bilan["outils"][id]` suit ce schéma rétrocompatible :
 {
   "decision": "Écarter",
   "statut": "conclu",
+  "type": "outil",
   "preuve": "analyse",
   "note": "Synthèse factuelle concise (mesures, limites, point de comparaison).",
   "verifie_le": "2026-12-05",
@@ -164,6 +165,7 @@ Chaque entrée de `bilan["outils"][id]` suit ce schéma rétrocompatible :
   "projets_cibles": ["devsecops-dojo"],
   "conformite": {
     "licence": "Apache-2.0",
+    "spdx": "Apache-2.0",
     "risque": "ok",
     "note": "Binaire local, pas de télémétrie sortante.",
     "derogation": "Optionnel : arbitrage écrit qui accepte une licence restrictive en risque non bloquant."
@@ -175,5 +177,57 @@ Chaque entrée de `bilan["outils"][id]` suit ce schéma rétrocompatible :
 - `decision` = copie exacte de `axes.perso_projets` (échelle historique : `Déjà en place`, `Intégrer`, `S'inspirer`, `À trancher`, `Écarter`, `Hors périmètre`).
 - `statut` ∈ `{"conclu", "ouvert"}`.
 - `conformite.risque` ∈ `{"ok", "vigilance", "bloquant"}`.
+- `type` ∈ `{"outil", "plugin-skill", "serveur-mcp", "bibliotheque", "modele", "methode", "natif", "ressource"}` (§9) ; obligatoire.
+- `conformite.spdx` : expression SPDX des licences de ce que l'on installe (`MIT`, `AGPL-3.0-only`, `MIT AND Elastic-2.0`, `MIT OR Apache-2.0`, `GPL-2.0-only WITH Classpath-exception-2.0`), dont chaque identifiant figure dans la liste fermée de `scripts/licences_spdx.py` ou est un `LicenseRef-<nom>` ; `NOASSERTION` (licence inconnue) et `NONE` (aucune licence) ne valent que seuls ; obligatoire (§9.3).
 - `conformite.derogation` (optionnel) : justification écrite et datée d'un arbitrage d'Anaël qui accepte une licence restrictive (AGPL, BUSL, SSPL, ELv2, non OSI, aucune) sans passer le risque en `bloquant` ; sans elle, `scripts/audit_fraicheur.py` le signale.
 - `alerte` : présent uniquement lorsqu'une alerte sécurité, supply-chain ou licence doit remonter en bandeau dans la page HTML et dans `scripts/audit_fraicheur.py`. Un risque `bloquant` sans `alerte` est une erreur structurelle de l'audit.
+
+---
+
+## 9. Barre d'inclusion et badges (page HTML)
+
+Un lecteur doit comprendre en 10 secondes pourquoi un outil figure dans la veille et s'il est utilisable en contexte contraint. La page `synthese/veille-agents-code.html` affiche donc, en tête, la barre d'inclusion (générée depuis la constante `BARRE_INCLUSION` de `scripts/generer_html.py`) et, sur chaque ligne du tableau principal et de la matrice, trois badges dans l'ordre **type, licence SPDX, risque de conformité**. Modèles : la barre d'inclusion publiée de best-sdd-tools et les badges par entrée d'awesome-ai-tokenomics.
+
+### 9.1 Barre d'inclusion
+
+**Critères d'entrée** (au moins un) :
+- un lien reçu dans une vague `veille-liens` (liste `sources/*.txt`, analysée avec `scripts/deja_vu.py`) ;
+- un des 8 thèmes top-down permanents (§6) ;
+- le balayage mensuel de couverture (`scripts/balayer_couverture.py`) : dépôts d'un topic à 200 étoiles minimum ou d'un mot-clé à 50 étoiles minimum, jamais examinés ;
+- une source publique lisible, sans compte ni accès privé (les contenus de `contexte/` n'entrent jamais).
+
+**Critères de sortie et de signalement** :
+- « Écarter » sur les 3 axes : l'entrée reste dans le bilan avec sa raison, pour la trace et pour ne pas la réexaminer ;
+- « Hors périmètre » : même traitement, hors agents de code, RAG/SLM et DevSecOps IA ;
+- risque `bloquant` : champ `alerte` obligatoire et bandeau « Alertes sécurité » ;
+- non revérifié depuis plus de 45 jours (§7.2) : marqué « à rafraîchir » ;
+- dépôt gelé depuis plus de 60 jours (`audit_fraicheur.py --gh`) : vigilance.
+
+### 9.2 Badge « type » (liste fermée)
+
+| Valeur | Contenu |
+|---|---|
+| `outil` | CLI, application, extension, service |
+| `plugin-skill` | plugin, skill, agent ou commande pour un harnais |
+| `serveur-mcp` | serveur MCP |
+| `bibliotheque` | bibliothèque ou framework |
+| `modele` | modèle (poids) de langage, d'embedding ou de voix |
+| `methode` | méthode, pratique, workflow, spécification de méthode |
+| `natif` | fonction native d'un harnais (par exemple Claude Code) |
+| `ressource` | liste, guide, cours, article, papier, benchmark |
+
+En cas de doute entre deux types, retenir ce que l'on installe ou invoque (un dépôt livrant un skill est `plugin-skill`, même s'il est aussi documenté comme méthode).
+
+### 9.3 Badge « licence SPDX »
+
+`conformite.spdx` est une expression SPDX : elle se dérive d'abord du texte libre `conformite.licence`, puis, si ce texte n'est pas une licence reconnue, de la licence relevée dans `data/depots.json` (champ `licence`) lorsqu'elle existe et n'est pas `NOASSERTION`. Si les deux se contredisent, on relit la source (`gh api repos/<propriétaire>/<dépôt>/license`, ou le fichier LICENSE du sous-dossier) et on date le texte.
+
+- Chaque composant distribué sous une autre licence et nécessaire à l'usage (module `enterprise/`, bibliothèque appelée par un skill, poids de modèle, règles, contenus) s'ajoute avec `AND` : `MIT AND LicenseRef-proprietaire`, `Apache-2.0 AND CC-BY-NC-4.0`. Une vraie double licence au choix s'écrit avec `OR`.
+- Un service SaaS requis n'est pas une licence de code : il relève du badge conformité (§9.4) et du texte libre.
+- Identifiants : liste fermée versionnée dans `scripts/licences_spdx.py` (un vrai SPDX absent s'y ajoute avec son rang) ; une licence non OSI propre à l'outil prend un `LicenseRef-<nom>` (par exemple `LicenseRef-Commons-Clause`), un composant propriétaire `LicenseRef-proprietaire`.
+- Le badge affiche la licence décisive (suivie de « + » si l'expression en compte plusieurs) et prend la couleur de son rang : permissive, copyleft faible, copyleft fort, inconnue, restrictive (copyleft réseau, non OSI, `LicenseRef-*`, `NONE`). `AND` retient la partie la plus restrictive, `OR` la plus permissive. Le badge ne doit jamais paraître plus permissif que la réalité.
+- `scripts/audit_fraicheur.py` avertit quand le texte libre cite une licence restrictive (AGPL, GPL, SSPL, BUSL, Business Source, Server Side Public, Elastic, PolyForm, NC, non commercial, non OSI, propriétaire, Commons Clause, Rider, OpenRAIL, Community License, custom, aucune) alors que l'expression n'est que permissive. L'historique d'une licence va dans `conformite.note`, pas dans le texte de licence.
+
+### 9.4 Badge « conformité »
+
+C'est `conformite.risque` (`ok`, `vigilance`, `bloquant`). Les filtres de la page permettent d'isoler un type ou un risque. `scripts/audit_fraicheur.py` rejette un `type` absent ou hors liste et un `conformite.spdx` absent ou invalide (erreurs structurelles).

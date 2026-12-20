@@ -15,7 +15,8 @@ import sys
 from datetime import date
 from pathlib import Path
 
-import markdown
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I ne met pas le dossier du script dans sys.path
+from licences_spdx import CLASSE_RANG, SPDX_SPECIAUX, ErreurSpdx, analyser  # noqa: E402
 
 RACINE = Path(__file__).resolve().parent.parent
 ANNEAUX = ["Adopter", "Essayer", "Évaluer", "Écarter"]
@@ -47,6 +48,35 @@ RISQUES = {
     "ok": ("adopter", "OK"),
     "vigilance": ("evaluer", "Vigilance"),
     "bloquant": ("ecarter", "Bloquant"),
+}
+# Badge « type » : liste fermée (docs/methode-veille-sota.md §9), validée par scripts/audit_fraicheur.py.
+TYPES = {
+    "outil": ("Outil", "Outil : CLI, application ou extension"),
+    "plugin-skill": ("Plugin / skill", "Plugin, skill, agent ou commande pour un harnais d'agent de code"),
+    "serveur-mcp": ("Serveur MCP", "Serveur MCP (Model Context Protocol)"),
+    "bibliotheque": ("Bibliothèque", "Bibliothèque ou framework à intégrer dans du code"),
+    "modele": ("Modèle", "Modèle de langage ou d'embedding (poids)"),
+    "methode": ("Méthode", "Méthode, pratique ou workflow"),
+    "natif": ("Natif", "Fonction native d'un harnais (par exemple Claude Code)"),
+    "ressource": ("Ressource", "Liste, guide, cours, article, papier ou benchmark"),
+}
+# Barre d'inclusion : source unique du texte de l'encart de la page (la version détaillée est dans
+# docs/methode-veille-sota.md §9). Chaque entrée : (texte court, précision en infobulle).
+BARRE_INCLUSION = {
+    "titre": "Barre d'inclusion : pourquoi un outil figure ici",
+    "entree": [
+        ("Lien reçu dans une vague de veille-liens", "Vague d'analyse d'une liste de liens reçus"),
+        ("Thème top-down permanent (8 thèmes)", "Radar proactif des briques critiques d'entreprise, méthode §6"),
+        ("Balayage mensuel de couverture", "scripts/balayer_couverture.py : topics à 200 étoiles minimum, mots-clés à 50"),
+        ("Source publique lisible", "Dépôt ou page lisible sans compte ni accès privé"),
+    ],
+    "sortie": [
+        ("« Écarter » sur les 3 axes : gardé avec sa raison", "Trace conservée pour ne pas réexaminer deux fois"),
+        ("« Hors périmètre » : gardé pour la trace", "Hors agents de code, RAG, SLM et DevSecOps IA"),
+        ("Risque « bloquant » : alerte en bandeau", "conformite.risque = bloquant, avec le champ alerte"),
+        ("Non revérifié depuis plus de 45 jours : à rafraîchir", "Seuil de fraîcheur de la revue mensuelle"),
+        ("Dépôt gelé depuis plus de 60 jours : vigilance", "Aucun push depuis plus de 60 jours (audit --gh)"),
+    ],
 }
 ORIGINE = {
     "liste": "liste veille",
@@ -100,6 +130,82 @@ def badge_risque(conformite: dict | None) -> str:
     lic = conformite.get("licence", "")
     lic_html = f'<div class="petit">{e(lic)}</div>' if lic else ""
     return f'<span class="badge {cls}">{e(lib)}</span>{lic_html}'
+
+
+def badge_type(entree: dict) -> str:
+    """Badge du type d'entrée (liste fermée TYPES) ; tiret si absent ou inconnu."""
+    cle = entree.get("type")
+    if cle not in TYPES:
+        return '<span class="badge hors" title="Type non renseigné">—</span>'
+    libelle, aide = TYPES[cle]
+    return f'<span class="badge type" title="{e(aide)}">{e(libelle)}</span>'
+
+
+def badge_spdx(entree: dict) -> str:
+    """Badge de licence SPDX, coloré selon la partie la plus restrictive de l'expression.
+
+    Une expression à plusieurs licences affiche la licence décisive suivie de « + » ; l'expression complète et
+    le texte libre restent dans l'infobulle. Une expression invalide ne s'affiche jamais comme permissive.
+    """
+    conf = entree.get("conformite") or {}
+    spdx = conf.get("spdx")
+    if not spdx:
+        return '<span class="badge hors" title="Licence SPDX non renseignée">—</span>'
+    try:
+        rang, decisif, idents = analyser(spdx)
+    except ErreurSpdx:
+        return f'<span class="badge spdx inconnue" title="Expression SPDX invalide : {e(spdx)}">?</span>'
+    classe, qualif = CLASSE_RANG[rang]
+    libelle = decisif + (" +" if len(idents) > 1 else "")
+    aide = SPDX_SPECIAUX.get(spdx, f"Licence SPDX : {spdx}") + f" ; partie la plus restrictive : {qualif}"
+    if conf.get("licence"):
+        aide += f" (texte relevé : {conf['licence']})"
+    return f'<span class="badge spdx {classe}" title="{e(aide)}">{e(libelle)}</span>'
+
+
+def badge_conformite(entree: dict) -> str:
+    """Badge du risque de conformité (ok, vigilance, bloquant), sans le texte de licence."""
+    r = (entree.get("conformite") or {}).get("risque")
+    if r not in RISQUES:
+        return '<span class="badge hors" title="Risque non renseigné">—</span>'
+    cls, lib = RISQUES[r]
+    return f'<span class="badge {cls}" title="Risque de conformité : {e(r)} (checklist 5 niveaux)">{e(lib)}</span>'
+
+
+def cellule_badges(entree: dict) -> str:
+    """Les trois badges d'une ligne, dans l'ordre type, licence SPDX, risque."""
+    return f'<div class="badges">{badge_type(entree)} {badge_spdx(entree)} {badge_conformite(entree)}</div>'
+
+
+def etiquettes_filtre(entree: dict) -> list[str]:
+    """Étiquettes de filtre `type-…` et `risque-…` d'une entrée."""
+    return [f"type-{entree.get('type', 'inconnu')}", f"risque-{(entree.get('conformite') or {}).get('risque', 'inconnu')}"]
+
+
+def boutons_type_risque() -> str:
+    """Boutons de filtre par type et par risque, à joindre au groupe de filtres d'un tableau."""
+    types = "".join(f'<button data-filtre="type-{k}" title="{e(a)}">Type : {e(l)}</button>' for k, (l, a) in TYPES.items())
+    risques = "".join(f'<button data-filtre="risque-{k}">Risque : {e(l)}</button>' for k, (_, l) in RISQUES.items())
+    return types + risques
+
+
+def barre_inclusion() -> str:
+    """Encart de tête de page, généré depuis BARRE_INCLUSION."""
+
+    def liste(titre: str, items: list[tuple[str, str]]) -> str:
+        lis = "".join(f'<li title="{e(aide)}">{e(texte)}</li>' for texte, aide in items)
+        return f"<div><h4>{e(titre)}</h4><ul>{lis}</ul></div>"
+
+    b = BARRE_INCLUSION
+    entree = liste("Critères d'entrée", b["entree"])
+    sortie = liste("Sortie et signalement", b["sortie"])
+    return (
+        f'<aside class="barre-inclusion" id="inclusion" aria-label="{e(b["titre"])}">'
+        f'<h2>{e(b["titre"])}</h2><div class="deux">'
+        f'{entree}{sortie}'
+        f'</div><p class="petit">Chaque ligne du bilan porte trois badges : type, licence SPDX, risque de conformité. '
+        f'Méthode détaillée : docs/methode-veille-sota.md §9.</p></aside>'
+    )
 
 
 def lien_outil(outil: dict) -> str:
@@ -223,7 +329,7 @@ def matrice(donnees: dict, outils: dict) -> str:
                 else:
                     cellules.append('<td class="c"></td>')
             axes = o["bilan"].get("axes") or {}
-            tags = [o["origine"].replace("liste-doc", "liste")]
+            tags = [o["origine"].replace("liste-doc", "liste"), *etiquettes_filtre(o["bilan"])]
             if axes.get("clients_gc") in ("Adopter/Intégrer", "Tester"):
                 tags.append("gc-top")
             if axes.get("collegues") in ("Adopter/Intégrer", "Tester"):
@@ -232,7 +338,7 @@ def matrice(donnees: dict, outils: dict) -> str:
                 tags.append("alerte")
             lignes.append(
                 f'<tr data-tags="{" ".join(tags)}"><th scope="row">{lien_outil(o)} {etiquette_origine(o)}</th>'
-                f'<td>{badge_decision(o)}</td><td>{badge_axe(axes.get("clients_gc"))}</td>{"".join(cellules)}</tr>'
+                f'<td>{badge_decision(o)}</td><td>{badge_axe(axes.get("clients_gc"))}</td><td>{cellule_badges(o["bilan"])}</td>{"".join(cellules)}</tr>'
             )
     filtres = (
         '<div class="filtres" data-cible="matrice" role="group" aria-label="Filtrer les outils">'
@@ -243,11 +349,13 @@ def matrice(donnees: dict, outils: dict) -> str:
         '<button data-filtre="balayage">Balayage</button>'
         '<button data-filtre="gc-top">Clients GC (Adopter/Tester)</button>'
         '<button data-filtre="collegues-top">Collègues (Adopter/Tester)</button>'
-        '<button data-filtre="alerte">Alertes sécu/licences</button></div>'
+        '<button data-filtre="alerte">Alertes sécu/licences</button>'
+        + boutons_type_risque()
+        + "</div>"
     )
     return (
         filtres
-        + '<div class="defile"><table class="matrice" id="matrice"><thead><tr><th scope="col">Outil</th><th scope="col">Poste</th><th scope="col">Clients GC</th>'
+        + '<div class="defile"><table class="matrice" id="matrice"><thead><tr><th scope="col">Outil</th><th scope="col">Poste</th><th scope="col">Clients GC</th><th scope="col">Type · SPDX · Risque</th>'
         + entete
         + "</tr></thead><tbody>"
         + "".join(lignes)
@@ -350,6 +458,8 @@ def rapport_complet(chemin: Path) -> str:
     if texte.startswith("---"):
         texte = texte.split("---", 2)[2]
     texte = re.sub(r"^# .*\n", "", texte, count=1, flags=re.M)
+    import markdown  # import tardif : les tests des badges n'ont pas besoin de la dépendance
+
     corps = markdown.markdown(texte, extensions=["tables", "sane_lists", "toc"])
     corps = re.sub(r"<tr>\s*<td>(\d+)</td>", r'<tr id="src-\1"><td>\1</td>', corps)
     corps = re.sub(r"\[(\d+)\]", r'<a class="cite" href="#src-\1">[\1]</a>', corps)
@@ -409,6 +519,20 @@ h2.partie{font-size:1.5rem;margin:56px 0 8px;padding-top:8px;border-top:2px soli
 .badge.evaluer{background:var(--evaluer-f);color:var(--evaluer)}
 .badge.ecarter{background:var(--ecarter-f);color:var(--ecarter)}
 .badge.hors{background:var(--hors-f);color:var(--hors)}
+.badge.type{background:var(--surface2);color:var(--texte);border:1px solid var(--trait)}
+.badge.spdx{background:var(--surface);color:var(--texte);border:1px solid var(--texte);font-family:ui-monospace,Consolas,monospace;font-size:11.5px}
+.badge.spdx.permissive{border-color:var(--adopter);color:var(--adopter)}
+.badge.spdx.copyleft-faible{border-color:var(--essayer);color:var(--essayer)}
+.badge.spdx.copyleft-fort{border-color:var(--evaluer);color:var(--evaluer)}
+.badge.spdx.inconnue{border-color:var(--hors);color:var(--hors)}
+.badge.spdx.restrictive{background:var(--ecarter-f);border-color:var(--ecarter);color:var(--ecarter)}
+.badges{display:flex;gap:4px;flex-wrap:wrap;min-width:170px}
+.barre-inclusion{background:var(--surface);border:1px solid var(--trait);border-left:4px solid var(--accent);border-radius:10px;padding:12px 18px;margin:16px 0}
+.barre-inclusion h2{font-size:1.05rem;margin:0 0 6px}
+.barre-inclusion h4{margin:0 0 2px;font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--doux)}
+.barre-inclusion .deux{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 24px;font-size:14px}
+.barre-inclusion ul{margin:0;padding-left:18px}
+.barre-inclusion p{margin:6px 0 0}
 .origine{display:inline-block;font-size:11px;padding:0 6px;border:1px solid var(--trait);border-radius:4px;color:var(--doux);white-space:nowrap}
 .origine.nouveau{border-color:var(--accent);color:var(--accent)}
 .origine.natif{border-color:var(--essayer);color:var(--essayer)}
@@ -532,7 +656,7 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) ->
             axes = b.get("axes") or {}
             conf = b.get("conformite") or {}
             projets = b.get("projets_cibles") or []
-            tags = [DECISIONS[b["decision"]][1], b["statut"]]
+            tags = [DECISIONS[b["decision"]][1], b["statut"], *etiquettes_filtre(b)]
             if b["decision"] in ("Déjà en place", "Intégrer"):
                 tags.append("garder")
             if axes.get("clients_gc") in ("Adopter/Intégrer", "Tester"):
@@ -550,6 +674,8 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) ->
             verifie = b.get("verifie_le") or bilan.get("date", "")
             alerte_html = f'<div class="alerte-inline"><strong>Alerte :</strong> {e(b["alerte"])}</div>' if b.get("alerte") else ""
             conf_note = f'<div class="petit">Conformité : {e(conf["note"])}</div>' if conf.get("note") else ""
+            if conf.get("licence"):
+                conf_note = f'<div class="petit">Licence : {e(conf["licence"])}</div>' + conf_note
 
             lignes.append(
                 f'<tr data-tags="{" ".join(tags)}">'
@@ -558,7 +684,7 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) ->
                 f'<td>{badge_decision(o)}</td>'
                 f'<td>{badge_axe(axes.get("clients_gc"))}</td>'
                 f'<td>{badge_axe(axes.get("collegues"))}</td>'
-                f'<td>{badge_risque(conf)}</td>'
+                f'<td>{cellule_badges(b)}</td>'
                 f'<td>{e(b["preuve"])}<div class="petit">{e(verifie)}</div></td>'
                 f'<td class="note">{e(b["note"])}{conf_note}{alerte_html}</td></tr>'
             )
@@ -573,7 +699,9 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) ->
         '<button data-filtre="trancher">À trancher</button>'
         '<button data-filtre="ecarter">Écartés (poste)</button>'
         '<button data-filtre="ouvert">Encore ouverts</button>'
-        '<button data-filtre="a-rafraichir">À rafraîchir (&gt;45j)</button></div>'
+        '<button data-filtre="a-rafraichir">À rafraîchir (&gt;45j)</button>'
+        + boutons_type_risque()
+        + "</div>"
     )
     total = len(outils)
     conclus = sum(1 for o in outils.values() if o["bilan"]["statut"] == "conclu")
@@ -592,7 +720,7 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) ->
 <div class="defile"><table class="tableau-bilan"><thead><tr><th scope="col">Besoin</th><th scope="col">Candidats</th><th scope="col">Meilleur</th><th scope="col">Strict ?</th><th scope="col">Pourquoi</th><th scope="col">Preuve</th></tr></thead><tbody>{duels}</tbody></table></div>
 <h3 class="sous-partie" id="outil-par-outil">Outil par outil — Grille 3 axes &amp; Conformité ({total} outils)</h3>
 {filtres}
-<div class="defile"><table class="tableau-bilan" id="tableau-outils"><thead><tr><th scope="col">Outil &amp; Projets</th><th scope="col">Problème</th><th scope="col">Poste / Projets</th><th scope="col">Clients GC</th><th scope="col">Collègues</th><th scope="col">Sécu / Licence</th><th scope="col">Preuve &amp; Date</th><th scope="col">Synthèse &amp; Conformité</th></tr></thead><tbody>{"".join(lignes)}</tbody></table></div>
+<div class="defile"><table class="tableau-bilan" id="tableau-outils"><thead><tr><th scope="col">Outil &amp; Projets</th><th scope="col">Problème</th><th scope="col">Poste / Projets</th><th scope="col">Clients GC</th><th scope="col">Collègues</th><th scope="col">Type · SPDX · Risque</th><th scope="col">Preuve &amp; Date</th><th scope="col">Synthèse &amp; Conformité</th></tr></thead><tbody>{"".join(lignes)}</tbody></table></div>
 <h3 class="sous-partie" id="tests-ouverts">Tests encore peu concluants</h3>
 <div class="defile"><table class="tableau-bilan"><thead><tr><th scope="col">Test</th><th scope="col">Ce qui manque</th><th scope="col">Pour l'élargir</th></tr></thead><tbody>{ouverts}</tbody></table></div>"""
 
@@ -711,6 +839,8 @@ def main() -> None:
 </header>
 <div class="chiffres">{bloc_chiffres}</div>
 
+{barre_inclusion()}
+
 <h2 class="partie" id="essentiel">L'essentiel</h2>
 <div class="essentiel">{essentiel}</div>
 
@@ -752,7 +882,7 @@ def main() -> None:
 <script>{JS}</script>
 </body>
 </html>"""
-    sortie.write_text(page, encoding="utf-8")
+    sortie.write_text(page, encoding="utf-8", newline="\n")
     print(f"{sortie} : {len(page) // 1024} Ko, {len(numeros)} points au radar", file=sys.stderr)
 
 
