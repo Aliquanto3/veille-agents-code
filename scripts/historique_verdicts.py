@@ -9,6 +9,7 @@ import argparse
 import json
 import subprocess
 import sys
+import unicodedata
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -22,6 +23,29 @@ JOURS_RECENT = 45
 # Rang pour dire « monté » ou « descendu » ; une valeur absente de l'échelle ou un rang égal = « reclassé ».
 RANG_PERSO = {"Écarter": 0, "S'inspirer": 1, "À trancher": 1, "Intégrer": 2, "Déjà en place": 3}
 RANG_AXES = {"Écarter": 0, "Veille": 1, "S'inspirer": 1, "Tester": 2, "Adopter/Intégrer": 3}
+HORS_PERIMETRE = "Hors périmètre"
+
+
+def normaliser(valeur: str) -> str:
+    """Forme de comparaison : Unicode NFC, apostrophes typographiques en droites, espaces de bord retirés, minuscules."""
+    texte = unicodedata.normalize("NFC", valeur).replace("\u2019", "'").replace("\u2018", "'").strip()
+    return texte.casefold()
+
+
+_RANGS = {
+    echelle_id: {normaliser(k): r for k, r in echelle.items()}
+    for echelle_id, echelle in (("perso", RANG_PERSO), ("axes", RANG_AXES))
+}
+
+
+def rang(axe: str, valeur: str) -> int | None:
+    """Rang d'une valeur sur l'échelle de l'axe (après normalisation), None hors échelle ou « Hors périmètre »."""
+    return _RANGS["perso" if axe == AXE_PERSO else "axes"].get(normaliser(valeur))
+
+
+def hors_echelle(axe: str, valeur: str) -> bool:
+    """Valeur inconnue de l'échelle de l'axe (« Hors périmètre » est connu : il donne « reclassé »)."""
+    return rang(axe, valeur) is None and normaliser(valeur) != normaliser(HORS_PERIMETRE)
 
 
 def _git(depot: Path, *args: str) -> str:
@@ -36,7 +60,8 @@ def lire_versions(depot: Path, ref: str = "HEAD") -> tuple[list[tuple[str, dict]
 
     Les versions illisibles (JSON invalide) et les doublons consécutifs de contenu sont ignorés.
     """
-    journal = _git(depot, "log", "--reverse", "--format=%H %cs", ref, "--", CHEMIN_BILAN)
+    # --first-parent : une version par commit de la branche lue (fusions comprises), pas les commits intermédiaires des branches.
+    journal = _git(depot, "log", "--first-parent", "--reverse", "--format=%H %cs", ref, "--", CHEMIN_BILAN)
     versions: list[tuple[str, dict]] = []
     ignorees = {"illisibles": 0, "doublons": 0}
     for ligne in journal.splitlines():
@@ -91,12 +116,28 @@ def construire(versions: list[tuple[str, dict]]) -> dict[str, dict]:
 
 def generer(depot: Path = RACINE, ref: str = "HEAD", aujourd_hui: date | None = None) -> tuple[dict, dict]:
     versions, ignorees = lire_versions(depot, ref)
+    outils = construire(versions)
     historique = {
         "genere_le": (aujourd_hui or date.today()).isoformat(),
         "versions": len(versions),
-        "outils": construire(versions),
+        "debut": versions[0][0] if versions else None,
+        "hors_echelle": valeurs_hors_echelle(outils),
+        "outils": outils,
     }
     return historique, ignorees
+
+
+def valeurs_hors_echelle(outils: dict[str, dict]) -> list[str]:
+    """« outil · axe · valeur » pour chaque valeur d'historique absente de l'échelle de son axe (triées, sans doublon)."""
+    return sorted(
+        {
+            f"{ident} · {axe} · {m['valeur']}"
+            for ident, fiche in outils.items()
+            for axe, suite in fiche["axes"].items()
+            for m in suite
+            if hors_echelle(axe, m["valeur"])
+        }
+    )
 
 
 def ecrire(historique: dict, chemin: Path) -> None:
@@ -111,15 +152,24 @@ def charger(racine: Path = RACINE) -> dict | None:
     chemin = racine / CHEMIN_SORTIE
     if not chemin.exists():
         return None
-    return json.loads(chemin.read_text(encoding="utf-8"))
+    try:
+        historique = json.loads(chemin.read_text(encoding="utf-8"))
+        if not isinstance(historique.get("outils"), dict):
+            raise ValueError("pas de table d'outils")
+    except (ValueError, AttributeError) as exc:
+        print(f"Avertissement : {chemin} illisible ({exc}), page générée sans historique.", file=sys.stderr)
+        return None
+    return historique
 
 
 def sens(axe: str, avant: str, apres: str) -> str:
-    """« haut », « bas » ou « reclasse » entre deux valeurs d'un axe."""
-    echelle = RANG_PERSO if axe == AXE_PERSO else RANG_AXES
-    if avant not in echelle or apres not in echelle or echelle[avant] == echelle[apres]:
+    """« haut », « bas », « reclasse » (même rang, ou « Hors périmètre ») ou « hors_echelle » (valeur inconnue)."""
+    if hors_echelle(axe, avant) or hors_echelle(axe, apres):
+        return "hors_echelle"
+    r_avant, r_apres = rang(axe, avant), rang(axe, apres)
+    if r_avant is None or r_apres is None or r_avant == r_apres:
         return "reclasse"
-    return "haut" if echelle[apres] > echelle[avant] else "bas"
+    return "haut" if r_apres > r_avant else "bas"
 
 
 def marque(axe: str, suite: list[dict]) -> tuple[str, str] | None:
@@ -128,6 +178,8 @@ def marque(axe: str, suite: list[dict]) -> tuple[str, str] | None:
         return None
     avant, apres = suite[-2], suite[-1]
     s = sens(axe, avant["valeur"], apres["valeur"])
+    if s == "hors_echelle":
+        return s, f"valeur hors échelle depuis {avant['valeur']} · {apres['date']}"
     fleche = {"haut": "▲ depuis", "bas": "▼ depuis", "reclasse": "↔ reclassé depuis"}[s]
     return s, f"{fleche} {avant['valeur']} · {apres['date']}"
 
@@ -143,8 +195,10 @@ def _jours(depuis: str, aujourd_hui: date) -> int | None:
         return None
 
 
-def est_nouveau(fiche: dict, aujourd_hui: date) -> bool:
-    """Apparu depuis 31 jours au plus."""
+def est_nouveau(fiche: dict, aujourd_hui: date, debut: str | None = None) -> bool:
+    """Apparu depuis 31 jours au plus ; jamais pour un outil présent dès la première version lue (`debut`)."""
+    if debut and fiche.get("apparu_le") == debut:
+        return False
     jours = _jours(fiche.get("apparu_le", ""), aujourd_hui)
     return jours is not None and 0 <= jours <= JOURS_NOUVEAU
 
@@ -176,6 +230,18 @@ def mouvements_recents(historique: dict, aujourd_hui: date) -> list[dict]:
     return lignes
 
 
+def ecarts_avec_bilan(historique: dict, outils_bilan: dict[str, dict]) -> list[str]:
+    """« outil · axe » dont la valeur actuelle du bilan diffère de la dernière valeur de l'historique (ou y manque)."""
+    ecarts = []
+    for ident, entree in sorted(outils_bilan.items()):
+        fiche = historique.get("outils", {}).get(ident) or {}
+        for axe, valeur in sorted(valeurs_axes(entree if isinstance(entree, dict) else {}).items()):
+            suite = (fiche.get("axes") or {}).get(axe) or []
+            if not suite or suite[-1].get("valeur") != valeur:
+                ecarts.append(f"{ident} · {axe}")
+    return ecarts
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--depot", type=Path, default=RACINE, help="dossier du dépôt git (défaut : ce dépôt)")
@@ -188,6 +254,9 @@ def main() -> None:
         sys.exit(f"Lecture de l'historique git impossible : {exc}")
     sortie = args.sortie or args.depot / CHEMIN_SORTIE
     ecrire(historique, sortie)
+    if historique["hors_echelle"]:
+        print(f"Avertissement : {len(historique['hors_echelle'])} valeur(s) hors échelle : "
+              + " ; ".join(historique["hors_echelle"][:5]), file=sys.stderr)
     if ignorees["illisibles"]:
         print(f"Avertissement : {ignorees['illisibles']} version(s) illisible(s) ignorée(s).", file=sys.stderr)
     print(

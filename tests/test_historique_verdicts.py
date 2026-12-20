@@ -261,14 +261,117 @@ def test_partie_bilan_avec_historique_marques_filtre_et_section():
     assert 'id="tableau-outils"' in page
 
 
-def test_partie_bilan_sans_historique_ne_change_rien():
+def test_partie_bilan_sans_historique_aucun_element_propre_a_l_historique():
+    """Sans fichier d'historique, la page est celle d'avant la story : aucune marque, section, filtre ni « non réévalué »."""
     donnees, bilan, outils = donnees_minimales()
     page = gh.partie_bilan(bilan, donnees, outils, date(2026, 12, 20))
-    assert "tendance" not in page.replace(".tendance", "")
-    assert "mouvements-recents" not in page
-    assert "nouveau-bouge" not in page
-    assert "non réévalué" not in page
-    assert page == gh.partie_bilan(bilan, donnees, outils, date(2026, 12, 20), None)
+    for absent in ('class="tendance', "mouvements-recents", "nouveau-bouge", "non réévalué", "Historique à régénérer", "▲", "▼", "↔"):
+        assert absent not in page, absent
+    tags = page.split('<tr data-tags="')[1].split('"')[0].split()
+    assert "a-rafraichir" in tags and "nouveau-bouge" not in tags  # filtre d'avant la story intact, pas de tag d'historique
+
+
+def test_non_reevalue_sans_verifie_le_ou_avec_date_invalide():
+    donnees, bilan, outils = donnees_minimales()
+    hist = {"genere_le": "2026-12-20", "versions": 1, "debut": "2026-10-01", "hors_echelle": [], "outils": {}}
+    del outils["x"]["bilan"]["verifie_le"]
+    assert "non réévalué" not in gh.partie_bilan(bilan, donnees, outils, date(2026, 12, 20), hist)
+    outils["x"]["bilan"]["verifie_le"] = "pas-une-date"
+    assert "non réévalué depuis la vague du pas-une-date" in gh.partie_bilan(bilan, donnees, outils, date(2026, 12, 20), hist)
+    outils["x"]["bilan"]["verifie_le"] = "2026-12-01"
+    assert "non réévalué" not in gh.partie_bilan(bilan, donnees, outils, date(2026, 12, 20), hist)
+
+
+def test_section_sans_mouvement_et_historique_a_jour():
+    donnees, bilan, outils = donnees_minimales()
+    hist = {
+        "genere_le": "2026-12-20", "versions": 1, "debut": "2026-10-01", "hors_echelle": [],
+        "outils": {"x": {"apparu_le": "2026-10-01", "axes": {
+            "perso_projets": [{"date": "2026-10-01", "valeur": "Intégrer"}],
+            "clients_gc": [{"date": "2026-10-01", "valeur": "Tester"}],
+            "collegues": [{"date": "2026-10-01", "valeur": "Veille"}]}}},
+    }
+    page = gh.partie_bilan(bilan, donnees, outils, date(2026, 12, 20), hist)
+    assert "Aucun déplacement de verdict sur la période." in page
+    assert "Historique à régénérer" not in page
+    assert 'class="tendance' not in page.replace('class="tendance fige"', "")
+
+
+def test_historique_en_retard_sur_le_bilan_signale_sans_planter():
+    donnees, bilan, outils = donnees_minimales()
+    hist = {
+        "genere_le": "2026-12-20", "versions": 1, "debut": "2026-10-01", "hors_echelle": [],
+        "outils": {"x": {"apparu_le": "2026-10-01", "axes": {"perso_projets": [{"date": "2026-10-01", "valeur": "S'inspirer"}]}}},
+    }
+    page = gh.partie_bilan(bilan, donnees, outils, date(2026, 12, 20), hist)
+    assert "Historique à régénérer : 3 verdict(s)" in page
+    assert "x · clients_gc ; x · collegues ; x · perso_projets" in page
+
+
+def test_title_echappe_dans_l_attribut():
+    suite = [{"date": "2026-10-01", "valeur": 'A"><script>x</script>'}, {"date": "2026-11-01", "valeur": "Écarter"}]
+    html = gh.marque_tendance("perso_projets", {"apparu_le": "2026-10-01", "axes": {"perso_projets": suite}}, date(2026, 12, 20))
+    titre = html.split('title="')[1].split('"')[0]
+    assert titre == "A&quot;&gt;&lt;script&gt;x&lt;/script&gt; (2026-10-01) → Écarter (2026-11-01)"
+    assert "<script>" not in html
+
+
+@pytest.mark.parametrize(
+    ("avant", "apres", "attendu"),
+    [
+        ("S'inspirer", "intégrer", "haut"),
+        ("s’inspirer", "Intégrer", "haut"),
+        ("Écarter", "S'inspirer", "haut"),  # « Écarter » décomposé (NFD)
+        ("Intégrer", " DÉJÀ EN PLACE ", "haut"),
+        ("Integrer", "Écarter", "hors_echelle"),
+        ("Écarter", "Hors périmètre", "reclasse"),
+    ],
+)
+def test_sens_normalise_ou_hors_echelle(avant, apres, attendu):
+    assert hv.sens("perso_projets", avant, apres) == attendu
+
+
+def test_valeur_hors_echelle_marque_neutre_et_avertissement(depot):
+    commiter(depot, ancien(x="S'inspirer", y="Écarter"), "2026-10-24")
+    commiter(depot, ancien(x="Integrer", y="intégrer"), "2026-11-14")
+    historique, _ = hv.generer(depot, aujourd_hui=date(2026, 12, 20))
+    assert historique["hors_echelle"] == ["x · perso_projets · Integrer"]
+    suite = historique["outils"]["x"]["axes"]["perso_projets"]
+    assert hv.marque("perso_projets", suite) == ("hors_echelle", "valeur hors échelle depuis S'inspirer · 2026-11-14")
+    html = gh.marque_tendance("perso_projets", historique["outils"]["x"], date(2026, 12, 20))
+    assert 'class="tendance hors-echelle"' in html and "▲" not in html and "↔" not in html
+    assert hv.marque("perso_projets", historique["outils"]["y"]["axes"]["perso_projets"])[0] == "haut"
+
+
+def test_jamais_nouveau_pour_un_outil_de_la_premiere_version(depot):
+    commiter(depot, ancien(x="Écarter"), "2026-12-01")
+    commiter(depot, ancien(x="Écarter", y="Intégrer"), "2026-12-10")
+    historique, _ = hv.generer(depot, aujourd_hui=date(2026, 12, 20))
+    assert historique["debut"] == "2026-12-01"
+    assert hv.est_nouveau(historique["outils"]["x"], date(2026, 12, 20), historique["debut"]) is False
+    assert hv.est_nouveau(historique["outils"]["y"], date(2026, 12, 20), historique["debut"]) is True
+    assert gh.marque_tendance("perso_projets", historique["outils"]["x"], date(2026, 12, 20), historique["debut"]) == ""
+
+
+def test_first_parent_ignore_les_commits_intermediaires_d_une_branche_fusionnee(depot):
+    commiter(depot, ancien(x="Écarter"), "2026-10-01")
+    git(depot, "branch", "-M", "main")
+    git(depot, "checkout", "-q", "-b", "br")
+    commiter(depot, ancien(x="Intégrer"), "2026-10-05")  # état transitoire de branche
+    commiter(depot, ancien(x="S'inspirer"), "2026-10-06")
+    git(depot, "checkout", "-q", "main")
+    git(depot, "merge", "-q", "--no-ff", "br", "-m", "fusion", jour="2026-10-10")
+    historique, _ = hv.generer(depot, aujourd_hui=date(2026, 12, 20))
+    assert historique["versions"] == 2
+    assert historique["outils"]["x"]["axes"]["perso_projets"] == [
+        {"date": "2026-10-01", "valeur": "Écarter"}, {"date": "2026-10-10", "valeur": "S'inspirer"}]
+
+
+def test_charger_historique_illisible_donne_none(tmp_path, capsys):
+    (tmp_path / "synthese").mkdir()
+    (tmp_path / "synthese" / "historique-verdicts.json").write_text("{pas du json", encoding="utf-8")
+    assert hv.charger(tmp_path) is None
+    assert "illisible" in capsys.readouterr().err
 
 
 def test_charger_historique_absent_ou_present(tmp_path):
