@@ -6,6 +6,8 @@ Usage :
 Mode hors ligne (défaut) :
   - vérifie la parité exacte entre synthese/bilan.json et synthese/donnees.json ;
   - valide le schéma 3 axes v0.3 de chaque outil ;
+  - impose `type` (liste fermée, méthode §9) et `conformite.spdx` (identifiant SPDX ou NOASSERTION, NONE,
+    LicenseRef-proprietaire) : une valeur absente ou invalide est une erreur structurelle ;
   - recense les alertes sécurité/licences et les risques bloquants ou en vigilance ;
   - liste les outils actifs à rafraîchir (verifie_le > --jours) ;
   - impose une `alerte` sur tout risque `bloquant` et l'existence dans bilan.json des outils
@@ -46,6 +48,20 @@ RISQUES = {"ok", "vigilance", "bloquant"}
 MOTIF_LICENCE_RESTRICTIVE = re.compile(
     r"AGPL|BUSL|SSPL|Commons Clause|Rider|\baucune\b|CC BY-NC|ELv2|Elastic License|non.OSI", re.IGNORECASE
 )
+# Liste fermée des types (méthode §9) ; doit rester alignée sur TYPES de scripts/generer_html.py.
+TYPES = {"outil", "plugin-skill", "serveur-mcp", "bibliotheque", "modele", "methode", "natif", "ressource"}
+SPDX_SPECIAUX = {"LicenseRef-proprietaire", "NOASSERTION", "NONE"}
+# Identifiant SPDX plausible : MIT, Apache-2.0, AGPL-3.0-only, PolyForm-Noncommercial-1.0.0, LicenseRef-xxx…
+MOTIF_SPDX = re.compile(r"^[A-Z0-9][A-Za-z0-9.+-]*$")
+
+
+def erreur_spdx(spdx: object) -> str | None:
+    """Message d'erreur si `spdx` n'est ni un identifiant SPDX plausible ni une valeur spéciale, sinon None."""
+    if not isinstance(spdx, str) or not spdx:
+        return "absent"
+    if spdx in SPDX_SPECIAUX or MOTIF_SPDX.match(spdx):
+        return None
+    return f"format invalide « {spdx} »"
 
 
 def canon(url: str) -> str:
@@ -73,9 +89,9 @@ def est_actif(entree: dict) -> bool:
     )
 
 
-def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
-    donnees = json.loads((RACINE / "synthese" / "donnees.json").read_text(encoding="utf-8"))
-    bilan = json.loads((RACINE / "synthese" / "bilan.json").read_text(encoding="utf-8"))
+def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool, racine: Path = RACINE) -> dict:
+    donnees = json.loads((racine / "synthese" / "donnees.json").read_text(encoding="utf-8"))
+    bilan = json.loads((racine / "synthese" / "bilan.json").read_text(encoding="utf-8"))
 
     outils_donnees = {o["id"]: o for o in donnees["outils"]}
     outils_bilan = bilan["outils"]
@@ -156,6 +172,11 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
             stats_gc[gc_dec or "?"] += 1
             stats_collegues[col_dec or "?"] += 1
 
+        if b.get("type") is None:
+            erreurs.append(f"{oid} : champ requis « type » manquant")
+        elif b["type"] not in TYPES:
+            erreurs.append(f"{oid} : type hors liste « {b['type']} » (attendu : {sorted(TYPES)})")
+
         if "projets_cibles" not in b or not isinstance(b["projets_cibles"], list):
             erreurs.append(f"{oid} : champ requis « projets_cibles » doit être une liste")
 
@@ -168,6 +189,11 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
                 erreurs.append(f"{oid} : conformite.risque invalide « {risque} »")
             else:
                 stats_risque[risque] += 1
+            err_spdx = erreur_spdx(conf.get("spdx"))
+            if err_spdx == "absent":
+                erreurs.append(f"{oid} : champ requis « conformite.spdx » manquant")
+            elif err_spdx:
+                erreurs.append(f"{oid} : conformite.spdx {err_spdx}")
             if not conf.get("licence") or not conf.get("note"):
                 erreurs.append(f"{oid} : conformite.licence et conformite.note requis")
             if risque == "bloquant" and not b.get("alerte"):
@@ -207,7 +233,7 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
 
     # 3. Couverture des listes sources/*.txt
     urls_sources: set[str] = set()
-    for f in sorted((RACINE / "sources").glob("*.txt")):
+    for f in sorted((racine / "sources").glob("*.txt")):
         for u in MOTIF_URL.findall(f.read_text(encoding="utf-8", errors="replace")):
             urls_sources.add(canon(u.rstrip(".,;")))
     urls_donnees = {canon(o["url"]) for o in donnees["outils"] if o.get("url")}
@@ -217,7 +243,7 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool) -> dict:
     urls_non_couvertes = sorted(urls_sources - urls_donnees)
 
     # 3 bis. Capsules : chaque outil cité doit exister dans bilan.json
-    plan_capsules = RACINE / "synthese" / "capsules-plan.json"
+    plan_capsules = racine / "synthese" / "capsules-plan.json"
     if plan_capsules.exists():
         plan = json.loads(plan_capsules.read_text(encoding="utf-8"))
         for cap in plan.get("capsules", []):
