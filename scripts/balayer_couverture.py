@@ -53,6 +53,15 @@ PREFIXES_GESTION = ("status-",)
 STATUTS_GARDES = ("nouveau", "indice")
 MOTIF_DEPOT = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
 DELAI_GH = 60
+PAUSE_LIMITE = 60  # attente avant l'unique nouvel essai sur une limite secondaire (403)
+# Premiers segments d'URL réservés par GitHub : ce ne sont pas des propriétaires de dépôt.
+PREFIXES_RESERVES = frozenset(
+    {
+        "topics", "sponsors", "orgs", "users", "features", "marketplace", "collections", "settings", "apps", "about",
+        "enterprise", "pricing", "login", "join", "explore", "trending", "search", "notifications", "issues", "pulls",
+        "codespaces", "readme", "customer-stories", "security", "site", "resources", "solutions", "team", "contact",
+    }
+)
 
 
 class ErreurGh(Exception):
@@ -65,12 +74,18 @@ GhFn = Callable[[list[str]], str]
 def appeler_gh(args: list[str]) -> str:
     if args[:1] == ["search"] or args[1:2] == ["search/repositories"]:
         time.sleep(2.2)  # l'API de recherche est limitée à 30 requêtes par minute
-    try:
-        r = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8", timeout=DELAI_GH, check=False)
-    except FileNotFoundError as e:
-        raise ErreurGh("gh introuvable") from e
-    except subprocess.TimeoutExpired as e:
-        raise ErreurGh(f"gh : délai de {DELAI_GH} s dépassé") from e
+    for essai in range(2):
+        try:
+            r = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8", timeout=DELAI_GH, check=False)
+        except FileNotFoundError as e:
+            raise ErreurGh("gh introuvable") from e
+        except subprocess.TimeoutExpired as e:
+            raise ErreurGh(f"gh : délai de {DELAI_GH} s dépassé") from e
+        erreur = (r.stderr or "").lower()
+        if r.returncode != 0 and essai == 0 and "403" in erreur and "secondary rate limit" in erreur:
+            time.sleep(PAUSE_LIMITE)  # un seul nouvel essai
+            continue
+        break
     if r.returncode != 0:
         raise ErreurGh(f"gh a échoué (code {r.returncode}) : {(r.stderr or '').strip()[:200]}")
     return r.stdout
@@ -116,6 +131,25 @@ def requetes_projet(topics: list[str], max_paires: int = MAX_PAIRES) -> list[tup
     return [(topics[i], topics[j]) for i, j in paires[:max_paires]]
 
 
+def controler_dates_csv(texte_csv: str) -> str | None:
+    """Avertissement si la colonne « Date Added » manque ou si plus de la moitié des lignes n'ont pas de date lisible."""
+    lecteur = csv.DictReader(io.StringIO(texte_csv))
+    if lecteur.fieldnames is None:
+        return None
+    if "Date Added" not in lecteur.fieldnames:
+        return f"colonne « Date Added » absente de {CSV_AWESOME} : aucune entrée ne peut être datée"
+    total = illisibles = 0
+    for ligne in lecteur:
+        total += 1
+        try:
+            date.fromisoformat((ligne.get("Date Added") or "")[:10])
+        except ValueError:
+            illisibles += 1
+    if total and illisibles * 2 > total:
+        return f"{illisibles} lignes sur {total} sans date lisible dans {CSV_AWESOME} (format changé ?)"
+    return None
+
+
 def extraire_csv_recent(texte_csv: str, aujourd_hui: date, jours: int = 31) -> list[str]:
     """URL GitHub (propriétaire/dépôt) des entrées dont « Date Added » date d'au plus `jours` jours ; sans date : ignorées."""
     depuis = aujourd_hui - timedelta(days=jours)
@@ -128,6 +162,8 @@ def extraire_csv_recent(texte_csv: str, aujourd_hui: date, jours: int = 31) -> l
         if not depuis <= ajoute <= aujourd_hui:
             continue
         for proprietaire, nom in MOTIF_DEPOT.findall(ligne.get("Link") or ""):
+            if proprietaire.lower() in PREFIXES_RESERVES:
+                continue
             nom = re.sub(r"\.git$", "", nom).rstrip(".")
             url = f"https://github.com/{proprietaire}/{nom}"
             if url not in urls:
@@ -150,9 +186,8 @@ def filtrer_deja_vu(urls: list[str], corpus: dict, aujourd_hui: date, jours: int
 
 
 def charger_corpus() -> dict:
-    """Corpus de la veille, sans les listes `balayage-*.txt` (produites par ce script, pas encore examinées)."""
-    exclues = {f.resolve() for f in (RACINE / "sources").glob("balayage-*.txt")}
-    return deja_vu.charger_corpus(exclues)
+    """Corpus de la veille ; `deja_vu.charger_corpus` écarte déjà les listes `balayage-*.txt` (pas encore examinées)."""
+    return deja_vu.charger_corpus()
 
 
 def tronquer(texte: str | None, n: int = 120) -> str:
@@ -207,7 +242,10 @@ def charger_config(chemin: Path, explicite: bool = False) -> dict:
 def requetes_configurees(topics: list[str], conf: dict, max_paires: int) -> list[tuple[str, tuple[str, ...]]]:
     """Requêtes d'un projet, dans l'ordre : mots-clés, paires explicites, puis paires automatiques (limite restante)."""
     requetes: list[tuple[str, tuple[str, ...]]] = [("mots", (m,)) for m in conf.get("mots_cles", [])]
-    explicites = list(dict.fromkeys(conf.get("paires", [])))
+    explicites: list[tuple[str, ...]] = []
+    for q in conf.get("paires", []):
+        if tuple(q) not in explicites and tuple(reversed(q)) not in explicites:  # (a, b) et (b, a) : même recherche
+            explicites.append(tuple(q))
     requetes += [("topics", q) for q in explicites]
     reste = max(0, max_paires - len(explicites))
     if reste and topics and conf.get("paires_auto", True):
@@ -274,8 +312,11 @@ def balayer_awesome(gh: GhFn, corpus: dict, aujourd_hui: date, vus: set[str], jo
         source["erreur"] = str(e)
         return source
     urls = extraire_csv_recent(readme, aujourd_hui, jours)
+    notes = [n for n in (controler_dates_csv(readme),) if n]
     if not urls:
-        source["note"] = f"aucune entrée datée des {jours} derniers jours dans {CSV_AWESOME}"
+        notes.append(f"aucune entrée datée des {jours} derniers jours dans {CSV_AWESOME}")
+    if notes:
+        source["note"] = " ; ".join(notes)
     statuts = filtrer_deja_vu(urls, corpus, aujourd_hui)
     depots = []
     for url in urls:

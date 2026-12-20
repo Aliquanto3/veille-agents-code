@@ -197,7 +197,7 @@ def test_cli_deja_vu_inchangee():
 
 
 def test_section_vide_signalee():
-    res = bc.balayer(faux_gh(DEPOTS, RECHERCHE, "ID,Link,Date Added\\n"), JOUR)
+    res = bc.balayer(faux_gh(DEPOTS, RECHERCHE, "ID,Link,Date Added\n"), JOUR)
     assert res["sources"][1]["note"] == "aucune entrée datée des 31 derniers jours dans THE_RESOURCES_TABLE_NEW.csv"
     assert "Note : aucune entrée datée" in bc.rapport_markdown(res)
 
@@ -280,3 +280,80 @@ def test_main_config_invalide_avertit_sans_planter(tmp_path, capsys):
 def test_config_du_depot_est_valide():
     conf = bc.charger_config(RACINE / "data" / "balayage.json", explicite=True)
     assert "agent-cost-kit" in conf and conf["agent-cost-kit"]["mots_cles"]
+
+
+def test_corpus_ignore_les_listes_de_balayage(tmp_path):
+    import deja_vu
+
+    (tmp_path / "sources").mkdir()
+    (tmp_path / "sources" / "balayage-2026-12-20.txt").write_text("https://github.com/zzqx-o/zzqx-r\n", encoding="utf-8")
+    (tmp_path / "sources" / "2026-12-01-liste.txt").write_text("https://github.com/zzqx-vu/zzqx-examine\n", encoding="utf-8")
+    corpus = deja_vu.charger_corpus(racine=tmp_path)
+    assert list(corpus["sources"]) == ["2026-12-01-liste.txt"]
+    assert deja_vu.examiner("https://github.com/zzqx-o/zzqx-r", corpus, 45, JOUR)["statut"] == "nouveau"
+    assert deja_vu.examiner("https://github.com/zzqx-vu/zzqx-examine", corpus, 45, JOUR)["statut"] == "connu"
+
+
+def test_cli_deja_vu_ignore_la_liste_de_balayage_du_depot():
+    listes = sorted((RACINE / "sources").glob("balayage-*.txt"))
+    if not listes:
+        pytest.skip("aucune liste de balayage commitée")
+    url = next(u for u in listes[-1].read_text(encoding="utf-8").split() if u.startswith("https://"))
+    r = subprocess.run([sys.executable, "-I", str(RACINE / "scripts" / "deja_vu.py"), url], capture_output=True, text=True, encoding="utf-8", check=True)
+    traces = json.loads(r.stdout)["liens"][0]["traces"]
+    assert not any("balayage-" in json.dumps(t, ensure_ascii=False) for t in traces)
+
+
+def test_prefixes_reserves_de_github_ecartes():
+    csv_texte = (
+        "ID,Link,Date Added\n"
+        "a,https://github.com/topics/claude-code,2026-12-10:00-00-00\n"
+        "b,https://github.com/sponsors/someone,2026-12-10:00-00-00\n"
+        "c,https://github.com/orgs/acme/repositories,2026-12-10:00-00-00\n"
+        "d,https://github.com/o1/r1,2026-12-10:00-00-00\n"
+    )
+    assert bc.extraire_csv_recent(csv_texte, JOUR) == ["https://github.com/o1/r1"]
+
+
+def test_controle_des_dates_du_csv():
+    assert bc.controler_dates_csv(CSV) is None
+    assert "absente" in bc.controler_dates_csv("ID,Link,Added On\na,https://github.com/o/r,2026-12-10\n")
+    assert bc.controler_dates_csv("ID,Link,Date Added\na,x,10/12/2026\nb,y,11/12/2026\nc,z,2026-12-10:00-00-00\n") == (
+        "2 lignes sur 3 sans date lisible dans THE_RESOURCES_TABLE_NEW.csv (format changé ?)"
+    )
+
+
+def test_paires_inversees_dedoublonnees():
+    conf = {"mots_cles": [], "paires": [("a", "b"), ("b", "a")], "paires_auto": False}
+    assert bc.requetes_configurees(["a", "b"], conf, 6) == [("topics", ("a", "b"))]
+
+
+class _Resultat:
+    def __init__(self, code, stderr="", stdout=""):
+        self.returncode, self.stderr, self.stdout = code, stderr, stdout
+
+
+def test_appeler_gh_reessaie_une_fois_sur_limite_secondaire(monkeypatch):
+    reponses = [_Resultat(1, "HTTP 403: You have exceeded a secondary rate limit"), _Resultat(0, stdout="ok")]
+    pauses = []
+    monkeypatch.setattr(bc.subprocess, "run", lambda *a, **k: reponses.pop(0))
+    monkeypatch.setattr(bc.time, "sleep", pauses.append)
+    assert bc.appeler_gh(["api", "x"]) == "ok"
+    assert pauses == [60]
+
+
+def test_appeler_gh_un_seul_nouvel_essai(monkeypatch):
+    appels = []
+    def refus(*a, **k):
+        appels.append(1)
+        return _Resultat(1, "HTTP 403: You have exceeded a secondary rate limit")
+    monkeypatch.setattr(bc.subprocess, "run", refus)
+    monkeypatch.setattr(bc.time, "sleep", lambda s: None)
+    with pytest.raises(bc.ErreurGh, match="code 1"):
+        bc.appeler_gh(["api", "x"])
+    assert len(appels) == 2
+    appels.clear()
+    monkeypatch.setattr(bc.subprocess, "run", lambda *a, **k: appels.append(1) or _Resultat(1, "HTTP 404: Not Found"))
+    with pytest.raises(bc.ErreurGh):
+        bc.appeler_gh(["api", "x"])
+    assert len(appels) == 1
