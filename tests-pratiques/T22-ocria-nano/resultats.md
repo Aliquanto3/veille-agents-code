@@ -31,3 +31,8 @@ Erreurs relevées sur `tarifs-passeurs` en OCR : un marqueur « page 1 » ajout�
 
 ## Décision
 Phase 0 concluante sur la sécurité et l'installation ; **phase 1 suspendue**. Elle demande une story de librarian-bench (parsers Docling et LiteParse, plus quelques scans réels et tableaux ajoutés au corpus), à arbitrer par Anaël avec la feuille de route du banc (expérience « Formats » de `docs/cadrage.md`).
+
+**Arbitrage d'Anaël (2026-12-20)** : phase 1 retenue, sous forme d'un epic de librarian-bench.
+1. Trois stories : lecteur OCRia-nano/LiteParse (extra optionnel), lecteur Docling (extra déjà déclaré), corpus de scans et mesure réelle avec le critère ci-dessus.
+2. Scans fabriqués à partir du mini-corpus (rendu en image puis dégradation : bruit, inclinaison, compression, variante avec tableaux) ; vrais scans du domaine public plus tard, si OCRia-nano passe le critère.
+3. Stories écrites tout de suite ; code après la recette et la publication de la v0.4.0 de librarian-bench (en attente depuis le 2026-11-15).
