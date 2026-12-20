@@ -31,6 +31,9 @@ uv run --no-project python -I scripts/generer_guide_liens.py
 # 5. Suivre et générer les capsules de veille (parcours 20 capsules, HTML compatible Gmail)
 uv run --no-project python -I scripts/generer_capsules.py --statut
 uv run --no-project python -I scripts/generer_capsules.py --prochaine --nb 1 --check-gh
+
+# 7. Suivre la doc Claude Code (à chaque vague) : pages ajoutées, nouvelles versions, verdicts à réexaminer (liste à relire, bilan.json jamais modifié)
+uv run --no-project python -I scripts/suivre_doc_claude_code.py --enregistrer
 ```
 
 ## Skills disponibles (double harnais)
