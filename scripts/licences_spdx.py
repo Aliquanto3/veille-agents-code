@@ -157,7 +157,8 @@ def erreur_spdx(expr: object) -> str | None:
 
 # Termes d'une licence non permissive dans le texte libre `conformite.licence`.
 MOTIF_TEXTE_RESTRICTIF = re.compile(
-    r"AGPL|\bGPL|SSPL|BUSL|Elastic License|ELv2|PolyForm|\bNC\b|BY-NC|non.OSI|propri[ée]taire|Commons Clause|"
+    r"AGPL|\bGPL|SSPL|Server Side Public|BUSL|Business Source|Elastic License|ELv2|PolyForm|\bNC\b|BY-NC|"
+    r"non[\s-]?commerci|non.OSI|propri[ée]taire|Commons Clause|"
     r"\bRider\b|OpenRAIL|Community License|\bcustom\b|\baucune\b",
     re.IGNORECASE,
 )

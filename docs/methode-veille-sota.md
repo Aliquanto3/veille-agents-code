@@ -226,7 +226,7 @@ En cas de doute entre deux types, retenir ce que l'on installe ou invoque (un d�
 - Un service SaaS requis n'est pas une licence de code : il relève du badge conformité (§9.4) et du texte libre.
 - Identifiants : liste fermée versionnée dans `scripts/licences_spdx.py` (un vrai SPDX absent s'y ajoute avec son rang) ; une licence non OSI propre à l'outil prend un `LicenseRef-<nom>` (par exemple `LicenseRef-Commons-Clause`), un composant propriétaire `LicenseRef-proprietaire`.
 - Le badge affiche la licence décisive (suivie de « + » si l'expression en compte plusieurs) et prend la couleur de son rang : permissive, copyleft faible, copyleft fort, inconnue, restrictive (copyleft réseau, non OSI, `LicenseRef-*`, `NONE`). `AND` retient la partie la plus restrictive, `OR` la plus permissive. Le badge ne doit jamais paraître plus permissif que la réalité.
-- `scripts/audit_fraicheur.py` avertit quand le texte libre cite une licence restrictive (AGPL, GPL, SSPL, BUSL, Elastic, PolyForm, NC, non OSI, propriétaire, Commons Clause, Rider, OpenRAIL, Community License, custom, aucune) alors que l'expression n'est que permissive. L'historique d'une licence va dans `conformite.note`, pas dans le texte de licence.
+- `scripts/audit_fraicheur.py` avertit quand le texte libre cite une licence restrictive (AGPL, GPL, SSPL, BUSL, Business Source, Server Side Public, Elastic, PolyForm, NC, non commercial, non OSI, propriétaire, Commons Clause, Rider, OpenRAIL, Community License, custom, aucune) alors que l'expression n'est que permissive. L'historique d'une licence va dans `conformite.note`, pas dans le texte de licence.
 
 ### 9.4 Badge « conformité »
 

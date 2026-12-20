@@ -172,6 +172,11 @@ def test_badge_spdx_invalide_jamais_permissif():
         ("MIT (Langfuse Core) / Elastic License 2.0 (Phoenix)", "Elastic License"),
         ("Apache-2.0 (code) / CC BY-NC 4.0 (poids)", "BY-NC"),
         ("MIT + Qwen Community License 1.0", "Community License"),
+        ("MIT (code) / poids sous licence non commerciale", "non commerci"),
+        ("MIT / Non-Commercial (modèle)", "Non-Commerci"),
+        ("MIT / Business Source License 1.1", "Business Source"),
+        ("MIT / Server Side Public License", "Server Side Public"),
+        ("MIT / module propriétaire", "propriétaire"),
     ],
 )
 def test_audit_avertit_si_texte_restrictif_et_spdx_permissif(tmp_path, licence, terme):
@@ -196,3 +201,39 @@ def test_liste_fermee_couvre_les_identifiants_courants():
     assert spdx.analyser("Apache-2.0 AND LicenseRef-proprietaire")[:2] == (spdx.RESTRICTIVE, "LicenseRef-proprietaire")
     assert spdx.analyser("MIT OR AGPL-3.0-only")[:2] == (spdx.PERMISSIVE, "MIT")
     assert spdx.analyser("(MIT OR GPL-2.0-only) AND LGPL-2.1-only")[:2] == (spdx.COPYLEFT_FAIBLE, "LGPL-2.1-only")
+
+
+@pytest.mark.parametrize(
+    ("expr", "rang", "decisif"),
+    [
+        ("MIT OR Apache-2.0 AND AGPL-3.0-only", 0, "MIT"),  # AND lie plus fort que OR
+        ("(MIT OR Apache-2.0) AND AGPL-3.0-only", 4, "AGPL-3.0-only"),
+        ("((MIT) AND (GPL-3.0-only OR (LGPL-3.0-only)))", 1, "LGPL-3.0-only"),
+        ("GPL-2.0-only WITH Classpath-exception-2.0 AND MIT", 2, "GPL-2.0-only"),
+        ("MIT  AND\tApache-2.0", 0, "MIT"),
+        ("MIT AND LicenseRef-Rider-anti-IA", 4, "LicenseRef-Rider-anti-IA"),
+    ],
+)
+def test_precedence_parentheses_with(expr, rang, decisif):
+    assert spdx.analyser(expr)[:2] == (rang, decisif)
+
+
+@pytest.mark.parametrize(
+    "ident",
+    ["LicenseRef-proprietaire", "LicenseRef-Commons-Clause", "NONE", "CC-BY-NC-4.0", "Elastic-2.0", "BUSL-1.1",
+     "SSPL-1.0", "PolyForm-Noncommercial-1.0.0", "AGPL-3.0-only"],
+)
+def test_licences_restrictives_au_rang_le_plus_haut(ident):
+    assert spdx.analyser(ident)[0] == 4
+
+
+def test_rangs_gpl_et_noassertion():
+    assert spdx.analyser("GPL-3.0-only")[0] == 2
+    assert spdx.analyser("LGPL-2.1-only")[0] == 1
+    assert spdx.analyser("NOASSERTION")[0] == 3  # inconnue : au-dessus de permissive, sous restrictive
+
+
+@pytest.mark.parametrize("expr", ["MIT AND", "MIT and Apache-2.0", "LicenseRef-a_b", "LicenseRef-proprié", "()", "MIT OR NONE"])
+def test_badge_spdx_expression_invalide_affiche_point_d_interrogation(expr):
+    html = gh.badge_spdx(entree(conformite_spdx=expr))
+    assert 'class="badge spdx inconnue"' in html and ">?<" in html and "permissive" not in html
