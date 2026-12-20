@@ -113,6 +113,17 @@ Les verdicts « Écarter » (clients GC) et « S'inspirer » (collègues) ne bou
 - Données : `ccr.db`, `cache-warm-gaps.json` et les journaux du proxy restent dans `donnees/maison-proxy/` (scratchpad, hors dépôt). Seuls des compteurs agrégés sont versionnés. Tout est supprimé à la fin, avec le binaire et le paquet.
 - Fin de test : on vérifie que plus rien n'écoute sur le port 8787 et qu'aucune trace ne reste dans `~/.claude`, le profil, les variables, les tâches planifiées et les services.
 
+## Adaptation après la phase 0 (2026-12-20, avant la phase 1)
+Détail et mesures : `resultats.md`.
+- **Binaires** : le paquet npm ne contient que la CLI. Le proxy et le MCP viennent de la release `bin-v5.1.0`, avec empreintes et signature vérifiées. Aucun Go compilé.
+- **Le bras B charge le serveur `caveman-mcp`**, passé au run par `--mcp-config` (avec `--strict-mcp-config`) : sans l'outil `caveman_retrieve`, le proxy laisse passer l'abonnement sans compresser. L'outil est ajouté aux outils de l'agent et à `--allowedTools`. Variables de `caveman wrap` reproduites :
+  - côté Claude Code : `ENABLE_TOOL_SEARCH=true`, `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL=1` ;
+  - côté proxy : `CAVEMAN_RECOVERY=mcp`, `CAVE_ENGINE_TOON=best-of`.
+- **Hooks de la CLI exclus** : 10 hooks de cycle de vie et `shrink-hook`, qui relancent la CLI Node. La réécriture des commandes Bash bruyantes n'est donc pas mesurée.
+- **Maintien du cache au chaud non compté** : la seule requête planifiée est celle de fin de session, et le proxy est arrêté avant qu'elle parte. Son coût en usage réel est une limite du banc.
+- **Journal des blocages** : le pare-feu bloque, mais on ne l'a pas fait journaliser, pour ne pas changer un réglage global de Windows. Une tentative bloquée apparaîtrait dans l'échantillonneur (état `SYN_SENT`) ou dans les erreurs du proxy.
+- Phase 1 inchangée : 4 stories × 4 répétitions × 2 bras (`scripts/plan_t24.json`), critère et plafond identiques. Les runs de la phase 0 (rep 0, bras `r`) sont exclus de l'analyse.
+
 ## Arbitrages pour Anaël
 1. ~~**Valider le test et son budget (≤ 20 $).**~~ **Validé par Anaël le 2026-12-20.** C'est la seule ressource du bilan qui annonce un gain de cette taille sur un mécanisme qu'aucun test n'a mesuré, et le seuil de −15 % tranche dans les deux sens.
 2. ~~**Abonnement ou clé API.**~~ **Tranché par Anaël le 2026-12-20 : abonnement (Ultra selon Anaël), plus proche de son usage ; zone grise des conditions acceptée.** Pas de clé API. Les deux leviers réservés à l'usage facturé ne jouent pas, comme dans l'usage réel. À vérifier en phase 0 : `claude auth status` affichait `max_20x` le 2026-12-20 ; on relève le forfait effectif avant le premier run. Éléments de la décision : le poste est connecté par l'abonnement Max 20x, sans clé API (`claude auth status`, 2026-12-20) ; les bancs T13 bis à T21 tournaient dessus. Faits lus le 2026-12-20 :
