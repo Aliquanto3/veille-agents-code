@@ -37,6 +37,9 @@ uv run --no-project python -I scripts/balayer_couverture.py --liste sources/bala
 
 # 7. Suivre la doc Claude Code (à chaque vague) : pages ajoutées, nouvelles versions, verdicts à réexaminer (liste à relire, bilan.json jamais modifié)
 uv run --no-project python -I scripts/suivre_doc_claude_code.py --enregistrer
+
+# 8. Reconstruire l'historique des déplacements de verdict (git de synthese/bilan.json), avant de régénérer la page
+uv run --no-project python -I scripts/historique_verdicts.py
 ```
 
 ## Tests et contrôle rapide

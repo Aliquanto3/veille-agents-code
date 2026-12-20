@@ -16,6 +16,7 @@ from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I ne met pas le dossier du script dans sys.path
+import historique_verdicts as hv  # noqa: E402
 from licences_spdx import CLASSE_RANG, SPDX_SPECIAUX, ErreurSpdx, analyser  # noqa: E402
 
 RACINE = Path(__file__).resolve().parent.parent
@@ -241,6 +242,55 @@ def est_a_rafraichir(b: dict, aujourd_hui: date) -> bool:
         return (aujourd_hui - date.fromisoformat(v)).days > SEUIL_FRAICHEUR_JOURS
     except ValueError:
         return True
+
+FLECHES = {"haut": ("▲", "haut"), "bas": ("▼", "bas"), "reclasse": ("↔", "reclasse"), "hors_echelle": ("?", "hors-echelle")}
+
+
+def marque_tendance(axe: str, fiche: dict | None, aujourd_hui: date, debut: str | None = None) -> str:
+    """Marque courte sous un verdict d'axe : déplacement, sinon « nouveau » ; vide sans historique."""
+    if not fiche:
+        return ""
+    suite = fiche["axes"].get(axe) or []
+    m = hv.marque(axe, suite)
+    if m:
+        classe = FLECHES[m[0]][1]
+        return f'<div class="tendance {classe}" title="{e(hv.parcours(suite))}">{e(m[1])}</div>'
+    if hv.est_nouveau(fiche, aujourd_hui, debut):
+        titre = hv.parcours(suite) or "première apparition"
+        return f'<div class="tendance nouveau" title="{e(titre)}">nouveau · {e(fiche["apparu_le"])}</div>'
+    return ""
+
+
+def section_mouvements(historique: dict | None, outils: dict, aujourd_hui: date) -> str:
+    """Section « Mouvements récents » (45 derniers jours) ; vide sans historique."""
+    if not historique:
+        return ""
+    lignes = []
+    for m in hv.mouvements_recents(historique, aujourd_hui):
+        if m["outil"] not in outils:
+            continue
+        symbole, classe = FLECHES[m["sens"]]
+        lignes.append(
+            f'<tr><th scope="row">{lien_outil(outils[m["outil"]])}</th><td>{e(m["axe"])}</td>'
+            f'<td>{e(m["avant"])} → {e(m["apres"])}</td><td><span class="tendance {classe}">{symbole}</span></td>'
+            f'<td>{e(m["date"])}</td></tr>'
+        )
+    corps = "".join(lignes) or '<tr><td colspan="5">Aucun déplacement de verdict sur la période.</td></tr>'
+    avert = []
+    ecarts = hv.ecarts_avec_bilan(historique, {i: o["bilan"] for i, o in outils.items()})
+    if ecarts:
+        exemples = " ; ".join(ecarts[:5]) + (" …" if len(ecarts) > 5 else "")
+        avert.append(
+            f"Historique à régénérer : {len(ecarts)} verdict(s) du bilan actuel absents de la dernière photo "
+            f"({e(exemples)}). Lancer <code>scripts/historique_verdicts.py</code> après le commit du bilan."
+        )
+    if historique.get("hors_echelle"):
+        avert.append(f"{len(historique['hors_echelle'])} valeur(s) hors échelle dans l'historique : {e(' ; '.join(historique['hors_echelle'][:5]))}.")
+    avert_html = "".join(f'<p class="petit avertissement-historique">{a}</p>' for a in avert)
+    return f"""
+<h3 class="sous-partie" id="mouvements-recents">Mouvements récents (45 derniers jours)</h3>
+<p class="intro">Déplacements de verdict relevés dans l'historique du bilan (version {e(historique["genere_le"])}, {historique["versions"]} versions lues).</p>{avert_html}
+<div class="defile"><table class="tableau-bilan" id="tableau-mouvements"><thead><tr><th scope="col">Outil</th><th scope="col">Axe</th><th scope="col">Avant → après</th><th scope="col">Sens</th><th scope="col">Date</th></tr></thead><tbody>{corps}</tbody></table></div>"""
 
 
 def radar(donnees: dict, outils: dict, quadrant_de: dict) -> tuple[str, dict]:
@@ -580,6 +630,9 @@ thead th{background:var(--surface2);position:sticky;top:0}
 .carte ul{margin:0;padding-left:18px}
 .carte.toi{border-left:3px solid var(--accent)}
 .petit{font-size:12px;color:var(--doux)}
+.tendance{font-size:12px;color:var(--doux);margin-top:2px}
+.tendance.haut{color:var(--adopter)}.tendance.bas{color:var(--ecarter)}.tendance.reclasse{color:var(--evaluer)}
+.tendance.nouveau{color:var(--accent);font-weight:600}.tendance.fige{color:var(--evaluer)}.tendance.hors-echelle{color:var(--doux);font-style:italic}
 .verdicts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:14px}
 .col{border-radius:8px;padding:12px 14px;font-size:15px}
 .col ul{margin:0;padding-left:18px}.col li{margin:0 0 10px}
@@ -766,7 +819,7 @@ def section_reperes(classements: dict | None, dossiers: list[str]) -> str:
 <ul class="avertissements-reperes">{avert}</ul>"""
 
 
-def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) -> str:
+def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date, historique: dict | None = None) -> str:
     """Partie « Après les tests & Contre-expertise 3 axes »."""
     setup = "".join(
         f'<tr><th scope="row">{e(s["domaine"])}</th><td>{e(s["garder"])}</td><td>{e(s["changer"])}</td><td>{e(s["ne_pas"])}</td></tr>'
@@ -779,6 +832,9 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) ->
         for d in bilan["duels"]
     )
     noms_pb = {p["id"]: COURT[p["id"]] for p in donnees["problemes"]}
+    fiches = (historique or {}).get("outils", {})
+    debut = (historique or {}).get("debut")
+    ont_bouge = {m["outil"] for m in hv.mouvements_recents(historique, aujourd_hui)} if historique else set()
     lignes = []
     for p in donnees["problemes"]:
         for o in (o for o in outils.values() if o["problemes"][0] == p["id"]):
@@ -797,12 +853,18 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) ->
                 tags.append("alerte")
             if est_a_rafraichir(b, aujourd_hui):
                 tags.append("a-rafraichir")
+            fiche = fiches.get(o["id"])
+            if fiche and (hv.est_nouveau(fiche, aujourd_hui, debut) or o["id"] in ont_bouge):
+                tags.append("nouveau-bouge")
 
             projets_html = ""
             if projets:
                 projets_html = '<div class="projets-pills">' + "".join(f'<span class="pill-projet">{e(pr)}</span>' for pr in projets) + "</div>"
             verifie = b.get("verifie_le") or bilan.get("date", "")
             alerte_html = f'<div class="alerte-inline"><strong>Alerte :</strong> {e(b["alerte"])}</div>' if b.get("alerte") else ""
+            fige = ""
+            if historique and est_a_rafraichir(b, aujourd_hui) and b.get("verifie_le"):
+                fige = f'<div class="tendance fige">non réévalué depuis la vague du {e(b["verifie_le"])}</div>'
             conf_note = f'<div class="petit">Conformité : {e(conf["note"])}</div>' if conf.get("note") else ""
             if conf.get("licence"):
                 conf_note = f'<div class="petit">Licence : {e(conf["licence"])}</div>' + conf_note
@@ -811,11 +873,11 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) ->
                 f'<tr data-tags="{" ".join(tags)}">'
                 f'<td>{lien_outil(o)} {etiquette_origine(o)}{projets_html}</td>'
                 f'<td>{e(noms_pb[p["id"]])}</td>'
-                f'<td>{badge_decision(o)}</td>'
-                f'<td>{badge_axe(axes.get("clients_gc"))}</td>'
-                f'<td>{badge_axe(axes.get("collegues"))}</td>'
+                f'<td>{badge_decision(o)}{marque_tendance(hv.AXE_PERSO, fiche, aujourd_hui, debut)}</td>'
+                f'<td>{badge_axe(axes.get("clients_gc"))}{marque_tendance("clients_gc", fiche, aujourd_hui, debut)}</td>'
+                f'<td>{badge_axe(axes.get("collegues"))}{marque_tendance("collegues", fiche, aujourd_hui, debut)}</td>'
                 f'<td>{cellule_badges(b)}</td>'
-                f'<td>{e(b["preuve"])}<div class="petit">{e(verifie)}</div></td>'
+                f'<td>{e(b["preuve"])}<div class="petit">{e(verifie)}</div>{fige}</td>'
                 f'<td class="note">{e(b["note"])}{conf_note}{alerte_html}</td></tr>'
             )
     filtres = (
@@ -830,6 +892,7 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) ->
         '<button data-filtre="ecarter">Écartés (poste)</button>'
         '<button data-filtre="ouvert">Encore ouverts</button>'
         '<button data-filtre="a-rafraichir">À rafraîchir (&gt;45j)</button>'
+        + ('<button data-filtre="nouveau-bouge">Nouveau / a bougé</button>' if historique else "")
         + boutons_type_risque()
         + "</div>"
     )
@@ -854,6 +917,7 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) ->
 <h3 class="sous-partie" id="outil-par-outil">Outil par outil — Grille 3 axes &amp; Conformité ({total} outils)</h3>
 {filtres}
 <div class="defile"><table class="tableau-bilan" id="tableau-outils"><thead><tr><th scope="col">Outil &amp; Projets</th><th scope="col">Problème</th><th scope="col">Poste / Projets</th><th scope="col">Clients GC</th><th scope="col">Collègues</th><th scope="col">Type · SPDX · Risque</th><th scope="col">Preuve &amp; Date</th><th scope="col">Synthèse &amp; Conformité</th></tr></thead><tbody>{"".join(lignes)}</tbody></table></div>
+{section_mouvements(historique, outils, aujourd_hui)}
 {reperes}
 <h3 class="sous-partie" id="tests-ouverts">Tests encore peu concluants</h3>
 <div class="defile"><table class="tableau-bilan"><thead><tr><th scope="col">Test</th><th scope="col">Ce qui manque</th><th scope="col">Pour l'élargir</th></tr></thead><tbody>{ouverts}</tbody></table></div>"""
@@ -876,6 +940,7 @@ def main() -> None:
     svg, numeros = radar(donnees, au_radar, quadrant_de)
 
     aujourd_hui = date.today()
+    historique = hv.charger(RACINE)
     nb_gc_top = sum(1 for o in outils.values() if (o["bilan"].get("axes") or {}).get("clients_gc") in ("Adopter/Intégrer", "Tester"))
     nb_col_top = sum(1 for o in outils.values() if (o["bilan"].get("axes") or {}).get("collegues") in ("Adopter/Intégrer", "Tester"))
     nb_alertes = sum(
@@ -955,6 +1020,7 @@ def main() -> None:
   <a class="niv2" href="#setup">Configuration poste</a>
   <a class="niv2" href="#duels">Concurrents</a>
   <a class="niv2" href="#outil-par-outil">Outil par outil (3 axes)</a>
+  {('<a class="niv2" href="#mouvements-recents">Mouvements récents</a>' if historique else '')}
   <a class="niv2" href="#tests-ouverts">Tests peu concluants</a>
   <a href="#categories">1. Catégories de problèmes</a>
   <a href="#radar">2. Le radar</a>
@@ -981,7 +1047,7 @@ def main() -> None:
 {section_alertes}
 
 <h2 class="partie" id="apres-tests">0. Bilan 3 axes &amp; Après les tests</h2>
-{partie_bilan(bilan, donnees, outils, aujourd_hui)}
+{partie_bilan(bilan, donnees, outils, aujourd_hui, historique)}
 
 <h2 class="partie" id="categories">1. Les catégories de problèmes</h2>
 <p class="intro">{len(donnees["problemes"])} problèmes couvrant les agents de code, le RAG/données, les évaluations/red teaming et les SLM locaux, regroupés en quatre familles. Chaque carte mène au détail.</p>

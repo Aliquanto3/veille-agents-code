@@ -19,6 +19,7 @@ Veille technologique outillée **double harnais** (Claude Code + Antigravity) su
 | `scripts/collecter_depots.py` | Collecte via `gh api` les faits publics d'une liste GitHub (mode `--fusionner` pour préserver les vagues précédentes + marqueurs conformité/agents) |
 | `scripts/audit_fraicheur.py` | Audite la parité `bilan.json` ↔ `donnees.json`, le schéma 3 axes, les alertes sécu/licences, les outils actifs `>45j` et (avec `--gh`) les gels `>60j` / dérives de licence |
 | `scripts/generer_html.py` | Génère la page HTML autonome [`synthese/veille-agents-code.html`](synthese/veille-agents-code.html) (alertes sécu/licences, tableau filtrable 3 axes, radar, matrice, problème par problème et rapport complet) |
+| `scripts/historique_verdicts.py` | Reconstruit `synthese/historique-verdicts.json` (tendance de chaque verdict d'axe : monté, descendu, reclassé, nouveau) depuis l'historique git de `bilan.json` ; la page l'affiche |
 | `scripts/numeroter_citations.py` | Numérote les citations d'un rapport de recherche et construit l'annexe des sources |
 | `scripts/suivre_doc_claude_code.py` | Compare `llms.txt` et le changelog de Claude Code à l'état précédent (`data/claude-code-docs/etat.json`) et liste les verdicts positifs à réexaminer (jamais d'écriture dans `bilan.json`) |
 | `synthese/` | `bilan.json` & `donnees.json` (163 outils, 16 problèmes), page HTML, compléments par vague et contre-expertises multi-harnais |
@@ -53,6 +54,9 @@ uv run --no-project python -I scripts/balayer_couverture.py --liste sources/bala
 
 # Suivre la doc et le changelog de Claude Code
 uv run --no-project python -I scripts/suivre_doc_claude_code.py --enregistrer
+
+# Reconstruire l'historique des déplacements de verdict (avant de régénérer la page)
+uv run --no-project python -I scripts/historique_verdicts.py
 
 # Régénérer la page HTML autonome
 uv run --no-project --with markdown python -I scripts/generer_html.py recherche/technical-outils-et-pratiques-des-agents-de-code-2026-10-24 synthese/veille-agents-code.html
