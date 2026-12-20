@@ -1,6 +1,6 @@
-# Complément de veille du 2026-12-20 : 22 liens, 11 nouveaux
+# Complément de veille du 2026-12-20 : 23 liens, 12 nouveaux
 
-Liste : `sources/2026-12-20-liste.txt` (21 liens, plus OCRia-nano ajouté en cours de vague). Grille : `docs/methode-veille-sota.md` v0.3, trois axes (Poste/Projets, Clients GC, Collègues) et contrôle de conformité en cinq niveaux.
+Liste : `sources/2026-12-20-liste.txt` (21 liens, plus OCRia-nano ajouté en cours de vague et cube-js/cube ajouté après la contre-expertise, voir la dernière section). Grille : `docs/methode-veille-sota.md` v0.3, trois axes (Poste/Projets, Clients GC, Collègues) et contrôle de conformité en cinq niveaux.
 
 **Méthode.**
 - `scripts/deja_vu.py` a classé les liens : 10 connus et frais (vus le 2026-12-05), 1 sous-page d'une ressource connue (sdlc.edebost) et 11 nouveaux.
@@ -167,3 +167,72 @@ Rapport : `synthese/contre-expertise-2026-12-20-antigravity.md`. Chaque écart r
 | Qwen-SVG : XSS par SVG | Accepté (un SVG peut contenir du JavaScript). | Note complétée. |
 | CVE ncnn et onnxruntime | **Confirmé le 2026-12-20 (contre-expertise intégrale, puis NVD/GHSA)** : ncnn CVE-2026-50144, 112073, 112074 ; les CVE-2026-14647, 28500 et 115919 visent le paquet Python `onnx` (corrigées en 1.22.0), pas onnxruntime. | Notes de conformité de h3-ncnn-vulkan et neudecide complétées. |
 | Incohérences internes du complément | Confirmé (ligne OCRia-nano, section « non appliquées »). | Corrigé. |
+
+## Ajout après la contre-expertise : cube-js/cube (2026-12-20)
+
+Lien ajouté par Anaël en fin de journée. `scripts/deja_vu.py` : jamais examiné (aucune trace dans le dépôt). `scripts/collecter_depots.py --fusionner` : métadonnées relevées le 2026-12-20. Relevés `gh api` en session principale (LICENSE, SECURITY.md, avis de sécurité, `.claude/`, workflows, docs du dépôt) ; vérification web par un sous-agent frontier (Opus). Rien d'installé, aucun test. **Cette ressource n'est pas passée par la contre-expertise Antigravity.**
+
+### Alerte
+
+| Niveau | Ressource | Alerte |
+|---|---|---|
+| 🟠 | cube-js/cube | **10 avis de sécurité publiés le 2026-12-18**, dont 3 « high » à 8,8 : exécution de code à distance dans l'API par un utilisateur authentifié (GHSA-q52x-4825-g48q), injection SQL par les alias de requête (GHSA-x7mc-9p3j-686m) et écriture ou lecture de fichiers arbitraires dans Cube Store, qui n'authentifie pas ses clients (GHSA-chv4-x3v7-hwgx). Les autres sont des contournements des règles d'accès et du masquage, des fuites entre utilisateurs de l'API SQL et des dénis de service. **Seules 1.8.38+ ou 1.6.79+ corrigent les dix** ; les lignes 1.5.x et 1.7.x ne reçoivent aucun correctif. Trois avis « high » de plus le 2026-09-21 (injection SQL, déni de service sans authentification). Pas encore indexés par OSV ni NVD le 2026-12-20 : la recherche web ne les a pas trouvés. |
+
+### Table des trois axes
+
+| Ressource | Problème visé | Poste/Projets | Clients GC | Collègues | Conformité | Raison clé |
+|---|---|---|---|---|---|---|
+| cube-js/cube (Cube Core v1.8.45, 2026-12-18) | Couche sémantique entre les données et la BI ou les agents (texte vers SQL fiable) | S'inspirer (chaîne de revue `.claude/`, pas le produit) | Veille | S'inspirer | vigilance | Core Apache-2.0, 21,7 k étoiles, actif. Agents, serveur MCP et skills réservés à Cube Cloud. 13 avis de sécurité en 2026. Son intérêt immédiat est sa revue de PR par trois sous-agents Claude Code, avec le coût par agent publié dans la CI. |
+
+### Fiche
+
+**Faits vérifiés.**
+- `gh api`, 2026-12-20 : créé en 2018 ; 21 660 étoiles ; 1 508 issues ouvertes ; dernier push le 2026-12-20. Deux lignes maintenues : 1.8.45 et 1.6.79 (LTS), toutes deux du 2026-12-18. Monorepo Node (`packages/`, une quarantaine de pilotes) et Rust (`cubesql`, `cubestore`, planificateur « Tesseract » par défaut depuis v1.7, `cube-cli`).
+- `LICENSE` réel (le champ SPDX dit `NOASSERTION`) : Apache-2.0 par défaut, MIT quand l'en-tête ou le `LICENSE` du paquet le dit (clients front, d'après npm). Aucun changement de licence trouvé.
+- `SECURITY.md` : signalement privé, accusé de réception sous 3 jours ouvrés, correctifs livrés seulement dans la dernière version (et les LTS citées dans chaque avis).
+- Fonctions IA (docs du dépôt et cube.dev, affirmé par l'éditeur) :
+  - Le serveur MCP distant est disponible sur toutes les offres Cloud, y compris l'offre gratuite. Il demande une connexion OAuth, chaque requête passe avec les droits de l'utilisateur et la sécurité par ligne s'applique, et des endpoints régionaux existent. Ses outils vont jusqu'à **écrire et commiter le modèle de données** et fusionner une branche (outils désactivables par un administrateur).
+  - Les « Cube agent skills » sont publiées en Apache-2.0 (`cube-js/cube-agent-skills`) et se distribuent comme plugin Claude Code (`/plugin install cube@cube`). Elles passent par l'endpoint `cubecloud.dev/mcp` ou par la CLI Cube (`install-cli.ps1`).
+  - Aucune preuve que le MCP ou les agents tournent sur un Core auto-hébergé. L'ancien `cubedevinc/cube-mcp-server` est déprécié.
+- Télémétrie : `CUBEJS_TELEMETRY=true` par défaut. Elle envoie la version, un identifiant machine haché, le nombre de requêtes et les erreurs de l'API SQL avec la requête « nettoyée » (docs de l'éditeur).
+- Cloud (selon l'éditeur) : SOC 2 Type II, HIPAA et RGPD affichés. AWS, GCP et Azure ; BYOC, SSO SAML/SCIM et BYOLLM seulement en Enterprise. Free à 0 $, Starter à 40 $ et Premium à 80 $ par développeur et par mois, Enterprise sur devis.
+- Entreprise : dernière levée confirmée de 25 M$ en juin 2024 (menée par Databricks Ventures). Partenaire de lancement d'Open Semantic Interchange, entré à l'incubateur Apache sous le nom Apache Ossie le 2026-07-10, avec MetricFlow (dbt) comme implémentation de référence.
+
+**Conformité, cinq niveaux.**
+1. Licences : Core sous Apache-2.0 et MIT, sans piège. Le piège est l'open-core : tout ce qui touche aux agents (agents, MCP, Semantic Layer Sync, SSO) est en Cloud payant ou en SaaS.
+2. Réseau et télémétrie : télémétrie active par défaut, à couper par `CUBEJS_TELEMETRY=false`. Le MCP et les skills envoient les questions et les résultats vers Cube Cloud. `CUBEJS_DEV_MODE=true` désactive l'authentification.
+3. Déploiement contraint : Core sous Docker ou Kubernetes, sans binaire Windows pour Cube Store (Docker ou WSL2). Cloud : liste des régions UE et DPA non vérifiés.
+4. Sécurité agentique : un client MCP qui peut écrire et commiter le modèle sémantique est un chemin de *memory poisoning* pour toutes les requêtes en aval. Il faut couper ces outils pour les utilisateurs qui ne sont pas modélisateurs.
+5. Supply-chain et maturité : projet mûr et réactif (13 avis publiés avec CVE ou GHSA en 2026). Mais beaucoup de failles graves en un an, et les lignes non LTS sont abandonnées. Aucune compromission npm trouvée (absence de résultat, pas une preuve).
+
+**Mécanisme différenciant.**
+- Pour les clients : une couche sémantique gouvernée entre le LLM et l'entrepôt. Le modèle interroge des mesures et des dimensions nommées, sous les règles d'accès, au lieu d'écrire du SQL libre.
+  - Seul chiffre disponible : dbt Labs, un concurrent, mesure de 84 à 90 % de réponses justes en texte vers SQL contre 98 à 100 % avec une couche sémantique. Le jeu ne compte que 11 questions et le score ne vaut que pour celles que le modèle couvre.
+  - Aucun benchmark indépendant sur Cube.
+- Pour le poste : la commande `/cube-review` du dépôt (`.claude/commands/cube-review.md`, `.claude/agents/cube-review-{general,security,docs}.md`, workflow `claude-code-review.yml`, Opus 5.5).
+  - L'orchestrateur ne lit pas le diff avant les relecteurs : selon eux, un relecteur à qui l'on passe son hypothèse la confirme. Il route les relecteurs selon les fichiers touchés et les lance en parallèle.
+  - Les constats en double sont fusionnés. Un constat « high » n'est gardé qu'après relecture du code cité, et ceux qui sont écartés sont dits.
+  - Les fils de discussion périmés sont résolus.
+  - Le résumé de CI publie un tableau du coût par sous-agent (tours, tokens, lectures et écritures du cache, coût en dollars).
+  - Le correctif du 2026-12-18 (#14070) empêche le relecteur de docs de tourner en boucle sur ses propres suggestions.
+  - Les outils Bash `docker` et `psql` ne sont donnés qu'aux PR des membres. Le workflow tourne sur `pull_request` (pas `pull_request_target`), mais ses actions sont épinglées par tag (`@v1`, `@v7`), pas par SHA.
+
+**Décisions sur les trois axes.**
+- Poste/Projets : **S'inspirer**, pour `agent-cost-kit`. Il y a trois idées à comparer à la chaîne `second-avis` → `reviewer` : un relecteur sécurité séparé avec des critères à slug (`injection`, `auth`, `tenant-isolation`…), la vérification d'un constat « high » sur le code avant de le garder, et un tableau de coût par agent dans la CI (proche de `mesurer-couts`). Le produit Cube est hors périmètre : aucun projet local ne porte de BI ni d'entrepôt.
+- Clients GC : **Veille**. À ressortir seulement pour un besoin d'analytique agentique ou d'accès gouverné des agents aux données.
+  - Core auto-hébergé en 1.8.38+ ou 1.6.79+, télémétrie coupée, Cube Store isolé du réseau.
+  - Le MCP Cloud exige une revue DPA et région, et la coupure des outils d'écriture du modèle.
+  - Côté Copilot ou M365 Copilot, le connecteur MCP est annoncé, mais rien n'a été vérifié.
+- Collègues : **S'inspirer**, sous deux angles :
+  1. Pilier 5 (RAG et données) : la couche sémantique comme garde-fou du texte vers SQL, en la comparant à dbt MetricFlow et à Apache Ossie.
+  2. Pilier 3 ou 4 : `/cube-review`, exemple réel et lisible d'une revue de PR multi-agents en open source, avec son coût publié. Bon support d'atelier.
+  - Les 10 avis du 2026-12-18 sont aussi un bon cas pour un flash sécurité : « LTS ou rien ».
+
+**Projets cibles.** `agent-cost-kit` (revue) ; `harness-lab` en option, comme exemple de serveur MCP qui écrit dans un référentiel partagé.
+
+**Réserves.**
+- Toutes les fonctions IA et tous les chiffres de précision viennent de l'éditeur ou d'un concurrent.
+- Non vérifiés : la liste des régions UE de Cube Cloud et le DPA, les commandes de `cube-agent-skills` et de `install-cli.ps1` (non lues, pas de SkillSpector), et le coût réel par PR de `/cube-review` (le tableau existe, mais aucun run n'a été lu).
+- Le blog de l'éditeur et OSV donnent des versions corrigées différentes pour les CVE de février (1.6.0 et 1.5.15 contre 1.5.13 et 1.4.2).
+
+**Mises à jour proposées (non appliquées).** Ajouter `cube` dans `synthese/bilan.json` et `synthese/donnees.json` : type `plateforme`, `decision` « S'inspirer », axes `S'inspirer` / `Veille` / `S'inspirer`, `projets_cibles` [`agent-cost-kit`], `conformite.risque` `vigilance`, et une `alerte` sur les 10 avis du 2026-12-18 (versions sûres 1.8.38+ ou 1.6.79+).
