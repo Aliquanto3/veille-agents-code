@@ -74,20 +74,21 @@ Tout outil évalué (hors articles purement conceptuels) passe cette grille. Le 
    - Historique **CVE / GHSA / CISA KEV** et compromissions PyPI/npm/Docker/GitHub Actions.
    - Épinglage par SHA des actions CI, binaires signés, fréquence de maintenance (gel > 60 jours = signal de vigilance).
 
-### 4.1 Mémo revue client — 6 pièges licences & ZDR 2026
+### 4.1 Mémo revue client — 7 pièges licences & ZDR 2026
 
-> Cas réels relevés par la veille, état au 05/12/2026 (source : `synthese/bilan.json`).
+> Cas réels relevés par la veille, état au 20/12/2026 (source : `synthese/bilan.json`).
 > Faits datés : revérifier avec `scripts/audit_fraicheur.py --gh` avant toute
 > recommandation de plus de 45 jours.
 
 | # | Piège | Cas 2026 | Grille | Question à poser en revue | Parade |
 |---|---|---|---|---|---|
-| 1 | **Poids ≠ code** : exclusion territoriale | MiniMax-H3 : moteur Apache-2.0, poids en *Excluded Territories* (UE) sans dérogation écrite | 1 · territoires | « Qui publie les poids, sous quelle licence, et l'UE est-elle exclue ? » | 🔴 Bloquant en UE sans dérogation écrite. Lire la licence des poids à part. |
+| 1 | **Poids ≠ code** : exclusion territoriale | MiniMax-H3 : moteur Apache-2.0, poids en *Excluded Territories* (UE) sans dérogation écrite. Variante : harness2 (Apache-2.0) embarque un runner tiers, WorkBuddy Bench, « not intended for use within the European Union » | 1 · territoires | « Qui publie les poids, sous quelle licence, et l'UE est-elle exclue ? » | 🔴 Bloquant en UE sans dérogation écrite. Lire la licence des poids à part. |
 | 2 | **Licence qui bascule** à la version majeure | rtk v1.0+ : moteur et proxy en BUSL-1.1 (non-OSI) ; seul `rtk-oss` reste Apache-2.0 | 1 · code / 5 · maturité | « Quelle version est épinglée ? La licence a-t-elle changé depuis ? » | 🔴 Épingler `rtk-oss` ou une version d'avant v1.0. Gain mesuré d'environ 2,7 % (T1), ce qui ne justifie pas le risque. |
 | 3 | **Preview hors ZDR** | API Responses de Mistral : le ZDR exclut explicitement les endpoints en Public Preview (préavis de dépréciation d'un mois) | 3 · ZDR | « L'endpoint est-il GA ? Le contrat ZDR couvre-t-il les fonctions Preview ? » | 🔴 Attendre la GA chez un grand compte. Le mode stateless ne remplace pas le ZDR. |
 | 4 | **Copyleft réseau et appels sortants cachés** | TruffleHog : AGPL-3.0, plus un risque d'egress ou de SSRF aveugle via la *live verification* | 1 · code + 2 · réseau | « L'outil appelle-t-il des services tiers pendant le scan ? Est-il redistribué ? » | 🟠 Poser `--no-verification` en air-gap. Alternative sous MIT : Betterleaks. |
 | 5 | **Licence mixte dans une même famille** | Octen : Embedding sous Apache-2.0, WebGR sous CC BY-NC 4.0 ; l'API Search SaaS n'a ni SOC 2, ni ZDR, ni hébergement UE | 1 · clauses non-OSI | « Quel modèle exact, et sous quelle licence ? Où tourne l'API ? » | 🔴 WebGR exclu en usage commercial. Octen-Embedding reste possible on-prem. |
 | 6 | **Taxe sur le BYOK** (open-core) | Openbot, via CopilotKit Intelligence : composant propriétaire en prod, 5 % du spend LLM BYOK au-delà de 5 000 USD/mois, en plus du prix MAU | 1 · open-core | « Quels modules sont payants en prod ? Le prix dépend-il du spend LLM ? » | 🔴 Chiffrer le coût total de possession avec la redevance avant le POC. |
+| 7 | **Gratuit sous un seuil de taille** (poids « open » non OSI) | OCRia-nano (LlamaIndex) : poids OpenRAIL-M modifiée, gratuits seulement sous 2 M$ de CA **et** 2 M$ de levée, interdits pour un service concurrent de LlamaParse ; le moteur LiteParse reste Apache-2.0 | 1 · poids / clauses non-OSI | « Le client dépasse-t-il les seuils ? L'usage concurrence-t-il l'offre de l'éditeur ? » | 🔴 Licence commerciale écrite avant tout usage en grand compte ; évaluation interne seulement. |
 
 **Règle d'usage** : un 🔴 sur une ligne vaut `conformite.risque = "bloquant"` jusqu'à preuve écrite du contraire (dérogation, GA, licence épinglée).
 
