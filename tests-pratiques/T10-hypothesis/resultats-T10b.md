@@ -36,7 +36,7 @@ Sur les 150 cibles brutes : A 79 (52,7 %), B 67 (44,7 %), C 134 (89,3 %). Coût 
 
 Union des essais (cibles distinctes tuées sur 75) : A 47, B 39, **C 67**. 14 cibles sont tuées par C seul. Jamais tuées par A, B ni C : 8 (les équivalents).
 
-Les deux essais de C tuent exactement les mêmes cibles dans chaque story. La variance entre essais, forte en A (us-7-14 : 16 puis 6), est nulle ici.
+Les deux essais de C tuent exactement les mêmes cibles dans chaque story. La variance entre essais, forte en A (us-7-14 : 16 puis 6), est nulle ici. *(Précision du 2026-12-20 : sur les cibles montrées seulement ; les mutants non montrés de la section suivante ne sont pas tués de façon identique d'un essai à l'autre.)*
 
 ## Équivalents : déclarés et vérifiés
 Les agents ont déclaré 8 mutations équivalentes (les mêmes dans les deux essais de la story), sans écrire de test. Ce sont exactement les 8 cibles qui survivent. Je les ai vérifiées toutes (8 sur 8, pas un échantillon).
@@ -78,7 +78,7 @@ Un test écrit pour tuer un mutant précis peut ne tuer que celui-là. Pour le m
 | us-7-16 | 11 | 6/22 | 8/22 |
 | **Total** | 74 | **84/148 (56,8 %)** | **105/148 (70,9 %)** |
 
-C tue 14 points de plus que A sur des mutants qu'il n'a pas vus, 6 mutants distincts que A ne tue pas, et aucun que A tue et que C rate. L'écart est moindre que sur les mutants montrés (41 points), et c'est normal. Les tests de C ne sont donc pas calqués sur les diffs montrés. 19 de ces 74 mutants ne sont tués ni par A ni par C : le jeu contient des équivalents non triés (variantes `<=` sur des énumérations par exemple), je ne les ai pas vérifiés un par un.
+C tue 14 points de plus que A sur des mutants qu'il n'a pas vus, 6 mutants distincts que A ne tue pas, et aucun que A tue et que C rate (en réunissant les deux essais ; en cumul des essais, C tue un mutant de moins que A sur wd-5-9 et sur wd-8-4, précision du 2026-12-20). Le gain qui généralise est donc de +14 points, pas de +41. L'écart est moindre que sur les mutants montrés (41 points), et c'est normal. Les tests de C ne sont donc pas calqués sur les diffs montrés. 19 de ces 74 mutants ne sont tués ni par A ni par C : le jeu contient des équivalents non triés (variantes `<=` sur des énumérations par exemple), je ne les ai pas vérifiés un par un.
 
 ## Coût et délai de l'étape
 Coût de l'agent : 0,22 $ par story en moyenne (maximum 0,34 $), soit 2,21 $ pour les 10 exécutions. L'étape de mutation ne coûte pas de jeton.

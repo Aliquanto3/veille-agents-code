@@ -18,10 +18,11 @@ Protocole : `protocole.md`. Lot : stories 2.1 à 2.4 d'usine, base `0714669`, ki
 
 ## Ce que le test montre
 - Une orchestration headless par sous-agents reste petite : 43 k pour 4 stories et 15 agents. Les contextes de 180 à 800 k des sessions réelles d'usine ne viennent pas de la chaîne d'agents mais du reste (échanges avec Anaël, lectures et CI suivies par la session principale, runs parallèles). T16 n'a donc pas testé la zone où l'article et la règle des 68 $ s'appliquent.
-- Seuil de rentabilité estimé (Opus 5.5 : lecture du cache 0,40 $/Mtok, écriture 1 h 8 $/Mtok) : une reprise coûte ~0,16 $ d'écriture + la rédaction du brief ; elle économise 0,40 $/Mtok × contexte retiré × appels restants. Avec ~10 appels par story, il faut retirer au moins ~40 à 50 k pour rentrer dans ses frais : **compacter au-delà de ~100 k, jamais par principe à chaque story.**
+- Seuil de rentabilité estimé (Opus 5.5 : lecture du cache 0,20 $/Mtok, écriture 1 h 8 $/Mtok) : une reprise coûte ~0,16 $ d'écriture + la rédaction du brief ; elle économise 0,20 $/Mtok × contexte retiré × appels restants. Avec ~10 appels par story, il faut retirer au moins ~80 à 100 k pour rentrer dans ses frais ; comme ~50 k de socle (contexte fixe, brief) restent après la reprise : **compacter au-delà de ~130 à 150 k, jamais par principe à chaque story.**
+- *Correction du 2026-12-20* : la première version de ce calcul prenait une lecture du cache à 0,40 $/Mtok et concluait à ~100 k. Le tarif est 0,20 $/Mtok (`tarifs.json` d'agent-cost-kit ; 0,1998 $/Mtok recalculé sur la session Opus de `donnees/mesures-A/agents.csv`) ; erreur relevée par la contre-expertise intégrale Antigravity du 2026-12-20.
 
 ## Décision
 - Garder la règle actuelle (`/clear` + fichier d'état entre cadrage et exécution, avant la recette, et quand le contexte devient grand) ; **ne pas** ajouter de `/clear` systématique entre stories.
-- Précision proposée pour `~/.claude/CLAUDE.md` et agent-cost-kit : « Au-delà de ~100 k de contexte dans la session principale, réécrire le brief du fichier d'état puis `/clear` ; en dessous, continuer » (à valider par Anaël).
+- Précision proposée pour `~/.claude/CLAUDE.md` et agent-cost-kit : « Au-delà de ~130 k de contexte dans la session principale (seuil corrigé le 2026-12-20, ~100 k auparavant), réécrire le brief du fichier d'état puis `/clear` ; en dessous, continuer » (à valider par Anaël).
 - Le format « brief » (tâche, intention, plan, artefacts, 40 lignes) a bien fonctionné : 4 sessions B reprises sans perte de story. Utilisable tel quel pour les reprises après `/clear`.
 - Non testé : la compaction au-delà de 150 k. Le tester demanderait de rejouer une session réelle longue, coûteux ; pas proposé.

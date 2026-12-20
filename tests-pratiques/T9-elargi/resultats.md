@@ -1,4 +1,4 @@
-# T9 élargi : la spec d'une story prédit-elle dérapage, coût ou défaut de revue ? (226 stories, 7 dépôts publics)
+# T9 élargi : la spec d'une story prédit-elle dérapage, coût ou défaut de revue ? (226 stories, puis 339 avec la relance, 7 dépôts publics)
 
 Test pratique de la veille sur les agents de code (2026-10-24), suite de T9 (`../T9/resultats.md`, 125 stories et 9 dérapages : aucun bras ne prédisait, mais le test manquait de puissance). Cette version prend **toutes les données disponibles** et la chaîne est **relançable** quand d'autres transcriptions arriveront. Tous les chiffres sont des agrégats ; aucun texte de spec n'est recopié ici ni écrit dans le dépôt (les specs restent dans le dossier de travail `--travail`, hors dépôt).
 

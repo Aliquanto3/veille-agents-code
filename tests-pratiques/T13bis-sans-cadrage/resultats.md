@@ -33,7 +33,7 @@ Le protocole complet est dans `protocole.md`, figé à 10 h 15 avant le premier 
 
 ## 4. Résultats par bras
 
-Toutes les exécutions, répétition 1 de T13 comprise (`donnees/analyse.md`, `donnees/agregats.json`).
+Toutes les exécutions, répétition 1 de T13 comprise (`donnees/analyse.md`, `donnees/agregats.json`). *Unité (précision du 2026-12-20)* : la section 1 moyenne par story (n = 22 : 51,9 % contre 52,4 %) ; ce tableau moyenne par run (n = 32 : 57,9 % contre 58,7 %), ce qui donne plus de poids aux 10 stories de T13, plus faciles et jouées deux fois.
 
 | Bras | Runs | Stories | Cadrage $ | Tours | Dév. $ | Tours | Durée dév. | **Total $** | **Tests cachés** | 100 % | ruff propre | Hors périmètre |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
