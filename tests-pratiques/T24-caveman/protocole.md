@@ -1,6 +1,6 @@
 # T24 caveman, repli des anciens résultats d'outils : protocole
 
-Proposé le 2026-12-20, **validé par Anaël le 2026-12-20** (budget ≤ 20 $ ; arbitrages 2 et 3 encore ouverts, en fin de fichier). Origine : `synthese/complement-2026-12-20-concurrents-cout.md` (fiche caveman et « Reports ») ; entrée `caveman` de `synthese/bilan.json`, axe poste et projets « À trancher ».
+Proposé le 2026-12-20, **validé par Anaël le 2026-12-20** (budget ≤ 20 $, runs sur l'abonnement ; arbitrage 3 encore ouvert, en fin de fichier). Origine : `synthese/complement-2026-12-20-concurrents-cout.md` (fiche caveman et « Reports ») ; entrée `caveman` de `synthese/bilan.json`, axe poste et projets « À trancher ».
 
 ## Question
 caveman (JuliusBrussee/caveman, v5.1.0, Apache-2.0) annonce −42,9 % de coût sur des sessions Claude Code entières. La mesure est de l'auteur : 32 tâches, Sonnet 5.5, une exécution par tâche, IC 95 % de −5,1 à −26,6 % sur les tokens d'entrée. Sur les stories réelles d'agent-cost-kit, le proxy local de caveman, télémétrie coupée et sans `Auto`, baisse-t-il le coût de `dev-story` sans baisser la réussite ?
@@ -55,7 +55,7 @@ Huit pages lues (sept chargées ; la page de JetBrains a répondu 403, ses chiff
 ## Phase 0 : faisabilité et conformité (≤ 1,50 $)
 1. **Obtenir le binaire sans installateur.** Interdits : `npx @caveman-ai/cli@latest`, qui détecte les agents et réécrit leur configuration ; `irm … | iex` ; `install.ps1`. Voie retenue : `npm pack @caveman-ai/cli@5.1.0` dans un dossier vide du scratchpad, extraction sans lancer de script, puis recherche de l'endroit d'où vient `caveman-proxy`. Si le paquet le télécharge à l'exécution, on lit l'URL et la somme de contrôle dans le code. Sinon, on compile au commit épinglé avec une chaîne Go portable décompressée dans le scratchpad. On note le SHA-256 du binaire retenu.
 2. **Lire avant d'exécuter** : les fichiers qui fixent les envois réseau du binaire (télémétrie, routage, cloud, maintien au chaud, vérification de mise à jour s'il y en a), puis SkillSpector `--no-llm` sur le paquet. Arrêt si le binaire seul envoie quelque chose hors de l'API Anthropic, ou s'il écrit hors de son maison.
-3. **Sonde en mode `record`** sur une story : le proxy fait suivre sans transformer. On vérifie que Claude Code, avec l'authentification retenue (arbitrage 2), passe bien par `ANTHROPIC_BASE_URL`. On compare aussi les tokens du journal local du proxy à ceux de la transcription, requête par requête. L'écart doit rester sous 1 %, sinon la mesure n'est pas fiable.
+3. **Sonde en mode `record`** sur une story : le proxy fait suivre sans transformer. On vérifie que Claude Code, connecté par l'abonnement (arbitrage 2), passe bien par `ANTHROPIC_BASE_URL`. On compare aussi les tokens du journal local du proxy à ceux de la transcription, requête par requête. L'écart doit rester sous 1 %, sinon la mesure n'est pas fiable.
 4. **Sonde en mode `compress`** sur la même story. On relève la configuration effective (dump de `caveman.yaml` ou du statut), les couches qui ont agi, les replis, les rappels d'originaux (`caveman_retrieve`), les ruptures de cache et les requêtes du maintien au chaud.
 5. **Contrôles de conformité après chaque sonde** :
    - connexions sortantes du proxy ;
@@ -102,7 +102,7 @@ Les verdicts « Écarter » (clients GC) et « S'inspirer » (collègues) ne bou
 ## Coût estimé
 - Phase 0 : environ 1 $ (deux sondes à environ 0,55 $, lecture gratuite).
 - Phase 1 : 16 runs A à environ 0,56 $ (coût moyen par run de T21), soit environ 9 $. 16 runs B entre 0,32 $ (si −43 %) et 0,56 $, soit 5 à 9 $. Total : 14 à 18 $.
-- **Plafond : 20 $.** Si les runs sont joués sur l'abonnement, c'est une estimation client (`total_cost_usd`), pas une facture ; avec une clé API, c'est une facture réelle (arbitrage 2).
+- **Plafond : 20 $** d'estimation client (`total_cost_usd`) : les runs passent par l'abonnement (arbitrage 2), ils consomment du quota mais rien n'est facturé.
 
 ## Garde-fous de conformité
 - Rien n'est installé avant la validation d'Anaël. Ensuite, tout reste dans le scratchpad : pas de `npm -g`, pas d'installateur, pas de plugin Claude Code, pas de skill, pas de modification de `~/.claude/settings.json`, du profil PowerShell, des variables utilisateur ni du registre.
@@ -115,7 +115,7 @@ Les verdicts « Écarter » (clients GC) et « S'inspirer » (collègues) ne bou
 
 ## Arbitrages pour Anaël
 1. ~~**Valider le test et son budget (≤ 20 $).**~~ **Validé par Anaël le 2026-12-20.** C'est la seule ressource du bilan qui annonce un gain de cette taille sur un mécanisme qu'aucun test n'a mesuré, et le seuil de −15 % tranche dans les deux sens.
-2. **Abonnement ou clé API.** Le poste est connecté par l'abonnement Max 20x, sans clé API (`claude auth status`, 2026-12-20) ; les bancs T13 bis à T21 tournaient dessus. Faits lus le 2026-12-20 :
+2. ~~**Abonnement ou clé API.**~~ **Tranché par Anaël le 2026-12-20 : abonnement (Ultra selon Anaël), plus proche de son usage ; zone grise des conditions acceptée.** Pas de clé API. Les deux leviers réservés à l'usage facturé ne jouent pas, comme dans l'usage réel. À vérifier en phase 0 : `claude auth status` affichait `max_20x` le 2026-12-20 ; on relève le forfait effectif avant le premier run. Éléments de la décision : le poste est connecté par l'abonnement Max 20x, sans clé API (`claude auth status`, 2026-12-20) ; les bancs T13 bis à T21 tournaient dessus. Faits lus le 2026-12-20 :
    - Technique : avec `ANTHROPIC_BASE_URL` seul, la connexion claude.ai reste le justificatif utilisé, avec ses limites d'usage (https://code.claude.com/docs/en/llm-gateway-other.md). Le banc marche donc sur l'abonnement, si le proxy fait suivre l'en-tête `Authorization` et l'option OAuth d'`anthropic-beta`.
    - Conditions : https://code.claude.com/docs/en/legal-and-compliance, section « Authentication and credential use ». La connexion OAuth sert à l'« ordinary use of Claude Code and other native Anthropic applications ». Les développeurs tiers ne doivent pas faire passer des requêtes par les justificatifs Free, Pro, Max ou Ultra. Le cas d'une personne qui met un proxy local devant sa propre connexion n'est pas tranché : zone grise, sur le compte qu'Anaël utilise tous les jours.
    - Sur un abonnement à prix fixe, une baisse de coût n'économise pas d'argent : elle laisse plus de marge avant les limites d'usage. Si le test réussit, l'usage réel sur Max posera de toute façon la question des conditions.
