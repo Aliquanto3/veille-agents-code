@@ -22,7 +22,7 @@ Veille technologique outillée **double harnais** (Claude Code + Antigravity) su
 | `scripts/numeroter_citations.py` | Numérote les citations d'un rapport de recherche et construit l'annexe des sources |
 | `scripts/suivre_doc_claude_code.py` | Compare `llms.txt` et le changelog de Claude Code à l'état précédent (`data/claude-code-docs/etat.json`) et liste les verdicts positifs à réexaminer (jamais d'écriture dans `bilan.json`) |
 | `synthese/` | `bilan.json` & `donnees.json` (163 outils, 16 problèmes), page HTML, compléments par vague et contre-expertises multi-harnais |
-| `demos/` | Fiches de démonstration reproductibles en atelier pour les collègues (`MODELE.md` et une fiche par outil : objectif, étapes PowerShell, résultat chiffré lié à son test pratique) |
+| `demos/` | Fiches de démonstration reproductibles en atelier pour les collègues (`MODELE.md` et une fiche par outil, par exemple `natif-memoire` : objectif, étapes PowerShell, résultat chiffré lié à son test pratique) |
 | `tests-pratiques/` | Protocoles, données et résultats des tests pratiques empiriques (T1 à T20) |
 | `recherche/<run>/` | Run initial du 2026-10-24 (digests par dimension, vérifications et rapport `research.md`) |
 | `contexte/` *(hors git)* | Contexte privé local (`projets-locaux.md` : état des dépôts locaux, profil clients Grands Comptes & collègues) |

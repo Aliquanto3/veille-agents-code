@@ -16,7 +16,7 @@ TITRES = [
     "Pièges connus",
     "Pour aller plus loin",
 ]
-IDS_PILOTES = {"skill-creator", "contexte-fixe", "otel", "mutation", "playwright-mcp"}
+IDS_PILOTES = {"natif-memoire", "contexte-fixe", "otel", "mutation", "playwright-mcp"}
 
 
 def test_les_cinq_fiches_pilotes_existent():
