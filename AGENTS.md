@@ -33,6 +33,13 @@ uv run --no-project python -I scripts/generer_capsules.py --statut
 uv run --no-project python -I scripts/generer_capsules.py --prochaine --nb 1 --check-gh
 ```
 
+## Tests et contrôle rapide
+```powershell
+uv run --no-project --with pytest python -I -m pytest -q --tb=short tests
+uv run --no-project python -I .claude/cost-kit/controle_rapide.py
+```
+Points de relecture : [`REVIEW.md`](REVIEW.md).
+
 ## Skills disponibles (double harnais)
 - **Claude Code** : `.claude/skills/veille-liens/`, `.claude/skills/contre-expertise/` et `.claude/skills/capsule-veille/`
 - **Antigravity / agents compatibles** : `.agents/skills/veille-liens/`, `.agents/skills/contre-expertise/` et `.agents/skills/capsule-veille/`
