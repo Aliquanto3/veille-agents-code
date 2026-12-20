@@ -95,12 +95,30 @@ def auditer_classements(racine: Path, aujourd_hui: date, seuil_jours: int, erreu
         erreurs.append(f"classements-publics.json invalide : {exc!r}")
         return
     age = (aujourd_hui - collecte).days
-    if age > seuil_jours:
+    if age < 0:
+        erreurs.append(f"classements-publics.json : collecte_le {collecte} est dans le futur")
+    elif age > seuil_jours:
         avertissements.append(f"classements-publics.json : collecte du {collecte} vieille de {age} jours (> {seuil_jours}), à refaire")
     for c in configs:
         tb = c.get("terminal_bench") or {}
-        if tb.get("statut") == "classe" and (not isinstance(tb.get("score"), (int, float)) or not tb.get("version")):
-            erreurs.append(f"classements-publics.json : {c.get('harnais')} + {c.get('modele')} est « classe » sans score ou sans version")
+        nom = f"{c.get('harnais')} + {c.get('modele')}"
+        if tb.get("statut") == "classe":
+            if not est_taux(tb.get("score")) or not tb.get("version"):
+                erreurs.append(f"classements-publics.json : {nom} est « classe » sans score ou sans version")
+            elif not ic95_valide(tb.get("ic95"), tb["score"]):
+                erreurs.append(f"classements-publics.json : {nom} a un IC95 invalide (2 taux entre 0 et 1 qui encadrent le score)")
+        pp = tb.get("plus_proche")
+        if pp is not None and (not isinstance(pp, dict) or not est_taux(pp.get("score")) or not pp.get("version")):
+            erreurs.append(f"classements-publics.json : {nom} a un « plus proche » sans score (taux entre 0 et 1) ou sans version")
+
+
+def est_taux(x: object) -> bool:
+    """Score de classement : taux entre 0 et 1 (0.658, pas 65.8)."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= 1
+
+
+def ic95_valide(ic: object, score: float) -> bool:
+    return isinstance(ic, list) and len(ic) == 2 and all(est_taux(v) for v in ic) and ic[0] <= score <= ic[1]
 
 
 def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool, racine: Path = RACINE) -> dict:

@@ -651,19 +651,50 @@ def charger_classements(racine: Path = RACINE) -> dict | None:
 
 
 def pct(score: float) -> str:
+    """Taux (0 à 1) en pourcentage ; une valeur hors bornes (ex. 65.8 au lieu de 0.658) n'est jamais affichée telle quelle."""
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 1:
+        return "valeur invalide"
     return f"{score * 100:.1f}".replace(".", ",") + " %"
 
 
+def points(ecart: float) -> str:
+    """Écart en points pour l'affichage : 1,9 ; 2,96 (jamais arrondi à 3,0)."""
+    return f"{ecart:.2f}".rstrip("0").rstrip(".").replace(".", ",")
+
+
 def egalites(configs: list[dict]) -> list[tuple[str, str, float]]:
-    """Paires de configurations classées à moins de 3 points d'écart : (a, b, écart en points)."""
+    """Paires de configurations classées de la même version du benchmark à moins de 3 points d'écart : (a, b, écart en points).
+
+    L'écart brut est comparé au seuil (marge de 1e-9 contre le bruit des flottants) ; l'arrondi ne sert qu'à l'affichage.
+    """
     classees = [c for c in configs if c["terminal_bench"].get("statut") == "classe"]
     paires = []
     for i, a in enumerate(classees):
         for b in classees[i + 1 :]:
-            ecart = round(abs(a["terminal_bench"]["score"] - b["terminal_bench"]["score"]) * 100, 1)
-            if ecart < SEUIL_EGALITE_POINTS:
-                paires.append((a["modele"], b["modele"], ecart))
+            if a["terminal_bench"].get("version") != b["terminal_bench"].get("version"):
+                continue
+            ecart = abs(a["terminal_bench"]["score"] - b["terminal_bench"]["score"]) * 100
+            if ecart < SEUIL_EGALITE_POINTS - 1e-9:
+                paires.append((a["modele"], b["modele"], round(ecart, 2)))
     return paires
+
+
+def normaliser(nom: str) -> str:
+    return "".join(ch for ch in nom.lower() if ch.isalnum())
+
+
+def differences(config: dict, pp: dict, version_ref: str | None) -> str:
+    """Ce qui distingue le « plus proche » de la configuration testée, d'après les champs harnais, modele et version."""
+    if not pp.get("harnais") or not pp.get("modele"):
+        return "différence non établie"
+    ecarts = []
+    if normaliser(pp["harnais"]) != normaliser(config["harnais"]):
+        ecarts.append("autre harnais")
+    if normaliser(pp["modele"]) != normaliser(config["modele"]):
+        ecarts.append("autre version du modèle")
+    if version_ref and pp.get("version") != version_ref:
+        ecarts.append("autre version du benchmark")
+    return ", ".join(ecarts) or "différence non établie"
 
 
 def liens_tests(config: dict, dossiers: list[str]) -> str:
@@ -675,7 +706,8 @@ def liens_tests(config: dict, dossiers: list[str]) -> str:
     return ", ".join(liens)
 
 
-def cellule_score(tb: dict, version_ref: str | None) -> str:
+def cellule_score(config: dict, version_ref: str | None) -> str:
+    tb = config["terminal_bench"]
     if tb.get("statut") == "classe":
         bas, haut = tb["ic95"]
         return (
@@ -685,7 +717,7 @@ def cellule_score(tb: dict, version_ref: str | None) -> str:
     pp = tb.get("plus_proche")
     if not pp:
         return '<span class="non-classe">aucun</span>'
-    marque = "autre version" if version_ref and pp["version"] != version_ref else "autre harnais"
+    marque = differences(config, pp, version_ref)
     return (
         f'<span class="plus-proche">({pct(pp["score"])}, {e(pp["libelle_page"])}, '
         f'version {e(pp["version"])} : {marque})</span>'
@@ -705,7 +737,7 @@ def ligne_repere(config: dict, dossiers: list[str], version_ref: str | None) -> 
     return (
         f'<tr><th scope="row">{e(config["harnais"])} + {e(config["modele"])}</th>'
         f'<td>{liens_tests(config, dossiers)}</td><td class="note">{e(resultat)}</td>'
-        f"<td>{cellule_score(tb, version_ref)}</td><td>{statut}</td></tr>"
+        f"<td>{cellule_score(config, version_ref)}</td><td>{statut}</td></tr>"
     )
 
 
@@ -720,7 +752,7 @@ def section_reperes(classements: dict | None, dossiers: list[str]) -> str:
     egal = egalites(configs)
     if egal:
         phrase = " ".join(
-            f"{e(a)} et {e(b)} sont à {str(ecart).replace('.', ',')} point{'s' if ecart >= 2 else ''} d'écart, donc à égalité."
+            f"{e(a)} et {e(b)} sont à {points(ecart)} point{'s' if ecart >= 2 else ''} d'écart, donc à égalité."
             for a, b, ecart in egal
         )
     else:
@@ -728,7 +760,7 @@ def section_reperes(classements: dict | None, dossiers: list[str]) -> str:
     avert = "".join(f"<li>{e(a)}</li>" for a in classements.get("avertissements", []))
     return f"""
 <h3 class="sous-partie" id="reperes-publics">Repères publics (Terminal-Bench)</h3>
-<p class="intro">Score public de chaque couple harnais + modèle mesuré dans les tests pratiques, relevé le {e(classements["collecte_le"])}, avec une correspondance stricte (même harnais, même version de modèle). Deux scores à moins de 3 points d'écart sont à égalité.</p>
+<p class="intro">Score public de chaque couple harnais + modèle mesuré dans les tests pratiques, relevé le {e(classements["collecte_le"])}, avec une correspondance stricte (même harnais, même version de modèle). Deux scores de la même version du benchmark à moins de 3 points d'écart sont à égalité.</p>
 <div class="defile"><table class="tableau-bilan"><thead><tr><th scope="col">Configuration</th><th scope="col">Tests maison</th><th scope="col">Résultat maison</th><th scope="col">Score public</th><th scope="col">Statut</th></tr></thead><tbody>{lignes}</tbody></table></div>
 <p><b>Égalités :</b> {phrase}</p>
 <ul class="avertissements-reperes">{avert}</ul>"""
