@@ -34,6 +34,9 @@ uv run --no-project python -I scripts/generer_capsules.py --prochaine --nb 1 --c
 
 # 6. Balayer la couverture (mensuel) : dépôts GitHub jamais examinés (topics publics, awesome-claude-code), liste pour veille-liens
 uv run --no-project python -I scripts/balayer_couverture.py --liste sources/balayage-AAAA-MM-JJ.txt
+
+# 7. Suivre la doc Claude Code (à chaque vague) : pages ajoutées, nouvelles versions, verdicts à réexaminer (liste à relire, bilan.json jamais modifié)
+uv run --no-project python -I scripts/suivre_doc_claude_code.py --enregistrer
 ```
 
 ## Tests et contrôle rapide

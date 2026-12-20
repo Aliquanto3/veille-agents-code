@@ -13,12 +13,13 @@ Veille technologique outillée **double harnais** (Claude Code + Antigravity) su
 | `.claude/skills/` & `.agents/skills/` | Skills double harnais : `veille-liens` (v2, 3 axes + conformité) et `contre-expertise` (audit croisé en aveugle + fraîcheur mensuelle) |
 | `sources/` | Listes brutes des ressources examinées, une par vague de veille |
 | `scripts/deja_vu.py` | Vérifie hors ligne si un lien a déjà été examiné, ses verdicts 3 axes, alertes actives et fraîcheur (`>45j`) |
-| `scripts/balayer_couverture.py` | Balayage mensuel : dépôts GitHub jamais examinés par la veille (topics des dépôts publics, section « Recently Added » d'awesome-claude-code), recoupés avec `deja_vu.py` ; `--liste` produit un fichier d'URL pour `veille-liens` |
+| `scripts/balayer_couverture.py` | Balayage mensuel : dépôts GitHub jamais examinés par la veille (topics et requêtes par dépôt public, ressources ajoutées depuis 31 jours à awesome-claude-code), recoupés avec `deja_vu.py` ; `--liste` produit un fichier d'URL pour `veille-liens` |
 | `data/balayage.json` | Configuration facultative de `balayer_couverture.py`, par dépôt public : `mots_cles` (recherches par mots-clés), `paires` de topics explicites, `paires_auto` (`false` coupe les paires automatiques) |
 | `scripts/collecter_depots.py` | Collecte via `gh api` les faits publics d'une liste GitHub (mode `--fusionner` pour préserver les vagues précédentes + marqueurs conformité/agents) |
 | `scripts/audit_fraicheur.py` | Audite la parité `bilan.json` ↔ `donnees.json`, le schéma 3 axes, les alertes sécu/licences, les outils actifs `>45j` et (avec `--gh`) les gels `>60j` / dérives de licence |
 | `scripts/generer_html.py` | Génère la page HTML autonome [`synthese/veille-agents-code.html`](synthese/veille-agents-code.html) (alertes sécu/licences, tableau filtrable 3 axes, radar, matrice, problème par problème et rapport complet) |
 | `scripts/numeroter_citations.py` | Numérote les citations d'un rapport de recherche et construit l'annexe des sources |
+| `scripts/suivre_doc_claude_code.py` | Compare `llms.txt` et le changelog de Claude Code à l'état précédent (`data/claude-code-docs/etat.json`) et liste les verdicts positifs à réexaminer (jamais d'écriture dans `bilan.json`) |
 | `synthese/` | `bilan.json` & `donnees.json` (163 outils, 16 problèmes), page HTML, compléments par vague et contre-expertises multi-harnais |
 | `tests-pratiques/` | Protocoles, données et résultats des tests pratiques empiriques (T1 à T20) |
 | `recherche/<run>/` | Run initial du 2026-10-24 (digests par dimension, vérifications et rapport `research.md`) |
@@ -47,6 +48,9 @@ uv run --no-project python -I scripts/audit_fraicheur.py --gh
 
 # Balayer la couverture (mensuel) et produire une liste pour veille-liens
 uv run --no-project python -I scripts/balayer_couverture.py --liste sources/balayage-AAAA-MM-JJ.txt
+
+# Suivre la doc et le changelog de Claude Code
+uv run --no-project python -I scripts/suivre_doc_claude_code.py --enregistrer
 
 # Régénérer la page HTML autonome
 uv run --no-project --with markdown python -I scripts/generer_html.py recherche/technical-outils-et-pratiques-des-agents-de-code-2026-10-24 synthese/veille-agents-code.html
