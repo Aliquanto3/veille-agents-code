@@ -252,3 +252,12 @@ C'est `conformite.risque` (`ok`, `vigilance`, `bloquant`). Les filtres de la pag
 - Lecture : ▲ monté, ▼ descendu, ↔ reclassé (même rang, ou « Hors périmètre »), « valeur hors échelle » sans flèche pour une valeur inconnue (comparaison insensible à la casse, NFC, apostrophes ; listée dans `hors_echelle` du JSON). Rangs perso : Écarter 0, S'inspirer et À trancher 1, Intégrer 2, Déjà en place 3 ; autres axes : Écarter 0, Veille et S'inspirer 1, Tester 2, Adopter/Intégrer 3.
 - Dans la page : marque sous chaque verdict d'axe (survol : parcours complet), « nouveau » si apparu depuis 31 jours au plus (jamais pour un outil présent dès la première version lue, `debut`), « non réévalué depuis la vague du … » si `verifie_le` a plus de 45 jours, section « Mouvements récents » (45 jours) et filtre « Nouveau / a bougé ». Sans fichier d'historique, la page ne change pas.
 - Les marques « nouveau », « non réévalué » et la section « Mouvements récents » dépendent de la date de génération de la page, comme la fraîcheur : régénérer la page les fait vieillir. Si le bilan actuel diffère de la dernière photo de l'historique, la section affiche « Historique à régénérer ».
+
+## 12. Badge « Implémenté » et fiches de démonstration
+
+- Un outil reçoit le badge « Implémenté » (colonne collègues, filtre du même nom) quand `axes.collegues` vaut « Adopter/Intégrer » **et** qu'une démo existe ; calcul à la génération par `generer_html.py`, rien n'est écrit dans `bilan.json`.
+- Démo = fiche `demos/<id>/README.md` (`<id>` = identifiant du bilan), prioritaire ; sinon le dossier de `tests-pratiques/` d'un test cité dans `preuve` (`T7`, `T13 bis` donne `T13bis-*`, `T10b` donne `T10-*`), trouvé comme dans « Repères publics » (T1 ne prend pas T10).
+- Le lien est relatif depuis `synthese/veille-agents-code.html` ; le `title` du badge dit s'il vient d'une fiche ou d'un test.
+- Exclusion : `PREUVES_NON_DEMO` (dans `generer_html.py`) retire le badge par test d'un outil dont la preuve cite un test qui ne le mesure pas (seul cas : `skill-creator`, T7 compare des skills de design).
+- `demos/MODELE.md` fixe les 7 rubriques obligatoires (Objectif, Public et durée, Prérequis et conformité, Étapes, Résultat attendu, Pièges connus, Pour aller plus loin) ; 60 lignes au plus, commandes PowerShell reprises des tests, « non vérifiée » sinon, résultat chiffré lié au test.
+- `tests/test_demos.py` vérifie les fiches ; `audit_fraicheur.py` avertit (sans erreur) si `demos/<id>/` n'a pas d'outil au bilan ou si l'axe collègues n'est pas « Adopter/Intégrer ».

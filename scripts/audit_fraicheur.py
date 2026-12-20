@@ -121,6 +121,20 @@ def ic95_valide(ic: object, score: float) -> bool:
     return isinstance(ic, list) and len(ic) == 2 and all(est_taux(v) for v in ic) and ic[0] <= score <= ic[1]
 
 
+def auditer_demos(racine: Path, outils_bilan: dict, avertissements: list[str]) -> None:
+    """Avertit (jamais d'erreur) pour une fiche `demos/<id>/` sans outil au bilan ou hors « Adopter/Intégrer » collègues."""
+    demos = racine / "demos"
+    if not demos.is_dir():
+        return
+    for dossier in sorted(d for d in demos.iterdir() if d.is_dir()):
+        if dossier.name not in outils_bilan:
+            avertissements.append(f"demos/{dossier.name}/ : aucun outil de ce nom dans bilan.json")
+            continue
+        collegues = (outils_bilan[dossier.name].get("axes") or {}).get("collegues")
+        if collegues != "Adopter/Intégrer":
+            avertissements.append(f"demos/{dossier.name}/ : axe collègues « {collegues} » au lieu de « Adopter/Intégrer » (pas de badge Implémenté)")
+
+
 def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool, racine: Path = RACINE) -> dict:
     donnees = json.loads((racine / "synthese" / "donnees.json").read_text(encoding="utf-8"))
     bilan = json.loads((racine / "synthese" / "bilan.json").read_text(encoding="utf-8"))
@@ -333,6 +347,7 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool, racine: Path = 
                 )
 
     auditer_classements(racine, aujourd_hui, seuil_jours, erreurs, avertissements)
+    auditer_demos(racine, outils_bilan, avertissements)
     return {
         "date_audit": aujourd_hui.isoformat(),
         "date_bilan": date_defaut,
