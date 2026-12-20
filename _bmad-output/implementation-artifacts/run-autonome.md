@@ -98,3 +98,6 @@ Dépendances : 1.2 ← 1.1 ; 2.1 ← 1.2 ; 5.1 ← 2.1 ; 3.1 ← 5.1 ; 4.1 ← 3
 - 2026-12-20 19:22 · 4.1 · review · passe 2 : 0 constat · d524369
 - 2026-12-20 19:22 · 4.1 · fusion · PR #7 MERGED ; suite complète finale sur main · 9dce958
 - 2026-12-20 19:23 · C1 · décision · version 0.4.0 (pyproject, uv.lock, README) et état du run dans la PR de release · 
+- 2026-12-20 · C1 · décision · tag v0.4.0 et release publiés · 25c53e9
+- 2026-12-20 · C1 · fusion · PR #9 MERGED (quatre notes du bilan corrigées, verdicts inchangés) · 5522624
+- 2026-12-20 20:24 · C1 · décision · branches de story fusionnées supprimées sur GitHub · 
