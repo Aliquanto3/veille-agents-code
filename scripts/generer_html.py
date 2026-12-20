@@ -591,6 +591,9 @@ thead th{background:var(--surface2);position:sticky;top:0}
 .statut-ouvert{font-size:11px;color:var(--evaluer);white-space:nowrap}
 .tableau-bilan td.note{min-width:290px}
 .tableau-bilan td:first-child{min-width:170px}
+.non-classe{color:var(--doux)}.plus-proche{font-size:12px;color:var(--doux)}
+.badge.non-classe{background:transparent;border:1px solid var(--doux)}
+.avertissements-reperes{font-size:14px;color:var(--doux)}
 .oui{color:var(--adopter);font-weight:700}.non{color:var(--doux)}
 h3.sous-partie{font-size:1.2rem;margin:32px 0 6px}
 details.hors-perimetre{margin-top:10px;font-size:15px}
@@ -634,6 +637,133 @@ JS = """
   });
 })();
 """
+
+
+CHEMIN_CLASSEMENTS = Path("data") / "classements-publics.json"
+SEUIL_EGALITE_POINTS = 3.0
+
+
+def charger_classements(racine: Path = RACINE) -> dict | None:
+    chemin = racine / CHEMIN_CLASSEMENTS
+    if not chemin.exists():
+        return None
+    return json.loads(chemin.read_text(encoding="utf-8"))
+
+
+def pct(score: float) -> str:
+    """Taux (0 à 1) en pourcentage ; une valeur hors bornes (ex. 65.8 au lieu de 0.658) n'est jamais affichée telle quelle."""
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 1:
+        return "valeur invalide"
+    return f"{score * 100:.1f}".replace(".", ",") + " %"
+
+
+def points(ecart: float) -> str:
+    """Écart en points pour l'affichage : 1,9 ; 2,96 (jamais arrondi à 3,0)."""
+    return f"{ecart:.2f}".rstrip("0").rstrip(".").replace(".", ",")
+
+
+def egalites(configs: list[dict]) -> list[tuple[str, str, float]]:
+    """Paires de configurations classées de la même version du benchmark à moins de 3 points d'écart : (a, b, écart en points).
+
+    L'écart brut est comparé au seuil (marge de 1e-9 contre le bruit des flottants) ; l'arrondi ne sert qu'à l'affichage.
+    """
+    classees = [c for c in configs if c["terminal_bench"].get("statut") == "classe"]
+    paires = []
+    for i, a in enumerate(classees):
+        for b in classees[i + 1 :]:
+            if a["terminal_bench"].get("version") != b["terminal_bench"].get("version"):
+                continue
+            ecart = abs(a["terminal_bench"]["score"] - b["terminal_bench"]["score"]) * 100
+            if ecart < SEUIL_EGALITE_POINTS - 1e-9:
+                paires.append((a["modele"], b["modele"], round(ecart, 2)))
+    return paires
+
+
+def normaliser(nom: str) -> str:
+    return "".join(ch for ch in nom.lower() if ch.isalnum())
+
+
+def differences(config: dict, pp: dict, version_ref: str | None) -> str:
+    """Ce qui distingue le « plus proche » de la configuration testée, d'après les champs harnais, modele et version."""
+    if not pp.get("harnais") or not pp.get("modele"):
+        return "différence non établie"
+    ecarts = []
+    if normaliser(pp["harnais"]) != normaliser(config["harnais"]):
+        ecarts.append("autre harnais")
+    if normaliser(pp["modele"]) != normaliser(config["modele"]):
+        ecarts.append("autre version du modèle")
+    if version_ref and pp.get("version") != version_ref:
+        ecarts.append("autre version du benchmark")
+    return ", ".join(ecarts) or "différence non établie"
+
+
+def liens_tests(config: dict, dossiers: list[str]) -> str:
+    liens = []
+    for t in config["tests_maison"]:
+        for ident in t["test"].split("/"):
+            dossier = next((d for d in dossiers if d == ident or d.startswith(ident + "-")), None)
+            liens.append(f'<a href="../tests-pratiques/{e(dossier)}/">{e(ident)}</a>' if dossier else e(ident))
+    return ", ".join(liens)
+
+
+def cellule_score(config: dict, version_ref: str | None) -> str:
+    tb = config["terminal_bench"]
+    if tb.get("statut") == "classe":
+        bas, haut = tb["ic95"]
+        return (
+            f'<b>{pct(tb["score"])}</b> <span class="plus-proche">IC95 {pct(bas)} à {pct(haut)} · '
+            f'version {e(tb["version"])}</span>'
+        )
+    pp = tb.get("plus_proche")
+    if not pp:
+        return '<span class="non-classe">aucun</span>'
+    marque = differences(config, pp, version_ref)
+    return (
+        f'<span class="plus-proche">({pct(pp["score"])}, {e(pp["libelle_page"])}, '
+        f'version {e(pp["version"])} : {marque})</span>'
+    )
+
+
+def ligne_repere(config: dict, dossiers: list[str], version_ref: str | None) -> str:
+    tb = config["terminal_bench"]
+    premier = config["tests_maison"][0]
+    reste = len(config["tests_maison"]) - 1
+    resultat = f'{premier["test"]} : {premier["resultat"]}' + (f" (+{reste} autres tests)" if reste else "")
+    statut = (
+        '<span class="badge adopter">classé</span>'
+        if tb.get("statut") == "classe"
+        else '<span class="badge non-classe">non classé</span>'
+    )
+    return (
+        f'<tr><th scope="row">{e(config["harnais"])} + {e(config["modele"])}</th>'
+        f'<td>{liens_tests(config, dossiers)}</td><td class="note">{e(resultat)}</td>'
+        f"<td>{cellule_score(config, version_ref)}</td><td>{statut}</td></tr>"
+    )
+
+
+def section_reperes(classements: dict | None, dossiers: list[str]) -> str:
+    """Section « Repères publics (Terminal-Bench) » ; vide si le fichier de données est absent."""
+    if not classements:
+        return ""
+    configs = classements["configurations"]
+    versions = [c["terminal_bench"]["version"] for c in configs if c["terminal_bench"].get("statut") == "classe"]
+    version_ref = max(set(versions), key=versions.count) if versions else None
+    lignes = "".join(ligne_repere(c, dossiers, version_ref) for c in configs)
+    egal = egalites(configs)
+    if egal:
+        phrase = " ".join(
+            f"{e(a)} et {e(b)} sont à {points(ecart)} point{'s' if ecart >= 2 else ''} d'écart, donc à égalité."
+            for a, b, ecart in egal
+        )
+    else:
+        phrase = "Aucune égalité entre configurations classées."
+    avert = "".join(f"<li>{e(a)}</li>" for a in classements.get("avertissements", []))
+    return f"""
+<h3 class="sous-partie" id="reperes-publics">Repères publics (Terminal-Bench)</h3>
+<p class="intro">Score public de chaque couple harnais + modèle mesuré dans les tests pratiques, relevé le {e(classements["collecte_le"])}, avec une correspondance stricte (même harnais, même version de modèle). Deux scores de la même version du benchmark à moins de 3 points d'écart sont à égalité.</p>
+<div class="defile"><table class="tableau-bilan"><thead><tr><th scope="col">Configuration</th><th scope="col">Tests maison</th><th scope="col">Résultat maison</th><th scope="col">Score public</th><th scope="col">Statut</th></tr></thead><tbody>{lignes}</tbody></table></div>
+<p><b>Égalités :</b> {phrase}</p>
+<ul class="avertissements-reperes">{avert}</ul>"""
 
 
 def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) -> str:
@@ -710,6 +840,9 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) ->
     ouverts = "".join(
         f'<tr><th scope="row">{e(t["test"])}</th><td>{e(t["manque"])}</td><td>{e(t["elargir"])}</td></tr>' for t in bilan["tests_ouverts"]
     )
+    tp = RACINE / "tests-pratiques"
+    dossiers = sorted(d.name for d in tp.iterdir() if d.is_dir()) if tp.is_dir() else []
+    reperes = section_reperes(charger_classements(), dossiers)
     return f"""
 <p class="intro">Bilan actualisé le {e(bilan["date"])} (tests pratiques T1–T20 + contre-expertise multi-harnais sur 3 axes : poste/projets, clients Grands Comptes contraints, collègues). {conclus} décisions sur {total} sont conclues côté poste ; les filtres ci-dessous permettent d'isoler directement les recommandations Clients Grands Comptes, Collègues et les alertes sécurité/licences.</p>
 <p>{puces}</p>
@@ -721,6 +854,7 @@ def partie_bilan(bilan: dict, donnees: dict, outils: dict, aujourd_hui: date) ->
 <h3 class="sous-partie" id="outil-par-outil">Outil par outil — Grille 3 axes &amp; Conformité ({total} outils)</h3>
 {filtres}
 <div class="defile"><table class="tableau-bilan" id="tableau-outils"><thead><tr><th scope="col">Outil &amp; Projets</th><th scope="col">Problème</th><th scope="col">Poste / Projets</th><th scope="col">Clients GC</th><th scope="col">Collègues</th><th scope="col">Type · SPDX · Risque</th><th scope="col">Preuve &amp; Date</th><th scope="col">Synthèse &amp; Conformité</th></tr></thead><tbody>{"".join(lignes)}</tbody></table></div>
+{reperes}
 <h3 class="sous-partie" id="tests-ouverts">Tests encore peu concluants</h3>
 <div class="defile"><table class="tableau-bilan"><thead><tr><th scope="col">Test</th><th scope="col">Ce qui manque</th><th scope="col">Pour l'élargir</th></tr></thead><tbody>{ouverts}</tbody></table></div>"""
 
