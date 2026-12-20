@@ -3,7 +3,7 @@
 Usage :
   uv run --no-project python -I scripts/deja_vu.py [--jours 45] <fichier de liens | lien> [<lien> ...]
 
-Cherche dans : sources/*.txt, synthese/donnees.json, synthese/bilan.json, data/depots.json,
+Cherche dans : sources/*.txt (hors balayage-*.txt, listes pas encore examinées), synthese/donnees.json, synthese/bilan.json, data/depots.json,
 synthese/complement-*.md, synthese/contre-expertise-*.md, synthese/synthese-globale-*.md,
 tests-pratiques/PLAN.md et recherche/*/research.md.
 Écrit un JSON sur la sortie standard. Statut par lien :
@@ -205,6 +205,36 @@ def examiner(url: str, corpus: dict, seuil_jours: int, aujourd_hui: date) -> dic
     return resultat
 
 
+def charger_corpus(exclues: set[Path] | None = None, racine: Path | None = None) -> dict:
+    """Charge le corpus de la veille ; les fichiers de `exclues` (chemins résolus) ne comptent pas comme traces.
+
+    Les listes `sources/balayage-*.txt` (produites par balayer_couverture.py, pas encore examinées) n'en sont jamais."""
+    racine = racine or RACINE
+    exclues = set(exclues or set()) | {f.resolve() for f in (racine / "sources").glob("balayage-*.txt")}
+    fichiers_textes = [
+        *sorted((racine / "synthese").glob("complement-*.md")),
+        *sorted((racine / "synthese").glob("contre-expertise-*.md")),
+        *sorted((racine / "synthese").glob("synthese-globale-*.md")),
+        racine / "tests-pratiques" / "PLAN.md",
+        *sorted((racine / "recherche").glob("*/research.md")),
+    ]
+    return {
+        "sources": {
+            f.name: {canon(u) for u in MOTIF_URL.findall(lire(f))}
+            for f in sorted((racine / "sources").glob("*.txt"))
+            if f.resolve() not in exclues
+        },
+        "donnees": charger_json(racine / "synthese" / "donnees.json"),
+        "bilan": charger_json(racine / "synthese" / "bilan.json"),
+        "depots": charger_json(racine / "data" / "depots.json"),
+        "textes": {
+            str(f.relative_to(racine)).replace("\\", "/"): lire(f)
+            for f in fichiers_textes
+            if f.is_file()
+        },
+    }
+
+
 def main() -> None:
     reconfigurer = getattr(sys.stdout, "reconfigure", None)
     if reconfigurer:
@@ -223,30 +253,8 @@ def main() -> None:
             sys.exit(f"Ni un lien ni un fichier lisible : {argument}")
         liens += [u.rstrip(".,;") for u in MOTIF_URL.findall(brut)]
 
-    # La liste passée en argument ne compte pas comme trace d'elle-même.
     exclues = {Path(a).resolve() for a in args.entrees if Path(a).is_file()}
-    fichiers_textes = [
-        *sorted((RACINE / "synthese").glob("complement-*.md")),
-        *sorted((RACINE / "synthese").glob("contre-expertise-*.md")),
-        *sorted((RACINE / "synthese").glob("synthese-globale-*.md")),
-        RACINE / "tests-pratiques" / "PLAN.md",
-        *sorted((RACINE / "recherche").glob("*/research.md")),
-    ]
-    corpus = {
-        "sources": {
-            f.name: {canon(u) for u in MOTIF_URL.findall(lire(f))}
-            for f in sorted((RACINE / "sources").glob("*.txt"))
-            if f.resolve() not in exclues
-        },
-        "donnees": charger_json(RACINE / "synthese" / "donnees.json"),
-        "bilan": charger_json(RACINE / "synthese" / "bilan.json"),
-        "depots": charger_json(RACINE / "data" / "depots.json"),
-        "textes": {
-            str(f.relative_to(RACINE)).replace("\\", "/"): lire(f)
-            for f in fichiers_textes
-            if f.is_file()
-        },
-    }
+    corpus = charger_corpus(exclues)
 
     aujourd_hui = date.today()
     vus, resultats, doublons = set(), [], []
