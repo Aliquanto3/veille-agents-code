@@ -9,6 +9,7 @@ sys.path.insert(0, str(RACINE / "scripts"))
 
 import audit_fraicheur as audit  # noqa: E402
 import generer_html as gh  # noqa: E402
+import licences_spdx as spdx  # noqa: E402
 
 
 def entree(**modifs) -> dict:
@@ -58,7 +59,7 @@ def test_cellule_badges_ordre_et_titres():
     assert html.count("<span") == 3
     assert html.count(' title="') == 3
     assert 'title="Outil : CLI, application ou extension"' in html
-    assert 'title="Licence SPDX : MIT (texte relevé : MIT)"' in html
+    assert 'title="Licence SPDX : MIT ; partie la plus restrictive : permissive (texte relevé : MIT)"' in html
     assert 'title="Risque de conformité : ok (checklist 5 niveaux)"' in html
 
 
@@ -75,7 +76,7 @@ def test_barre_inclusion_dans_la_page():
     assert "<h2>Barre d&#x27;inclusion : pourquoi un outil figure ici</h2>" in barre
     assert "Balayage mensuel de couverture" in barre
     assert "Dépôt gelé depuis plus de 60 jours" in barre
-    assert barre.count("<li") == 9
+    assert barre.count("<li ") == len(gh.BARRE_INCLUSION["entree"]) + len(gh.BARRE_INCLUSION["sortie"]) == 9
     page = (RACINE / "synthese" / "veille-agents-code.html").read_text(encoding="utf-8")
     assert barre in page
 
@@ -90,7 +91,7 @@ def test_filtres_type_et_risque():
 
 def test_listes_fermees_alignees_entre_page_et_audit():
     assert set(gh.TYPES) == audit.TYPES
-    assert set(gh.SPDX_SPECIAUX) == audit.SPDX_SPECIAUX
+    assert set(gh.SPDX_SPECIAUX) == {"LicenseRef-proprietaire", "NOASSERTION", "NONE"}
 
 
 def test_audit_entree_valide(tmp_path):
@@ -110,13 +111,23 @@ def test_audit_spdx_absent(tmp_path):
     assert erreurs(tmp_path, conformite_spdx=None) == ["outil-test : champ requis « conformite.spdx » manquant"]
 
 
-@pytest.mark.parametrize("valeur", ["mit licence", "mit", "MIT licence", "MIT;", ""])
+def test_audit_spdx_chaine_vide_est_absente(tmp_path):
+    assert erreurs(tmp_path, conformite_spdx="") == ["outil-test : champ requis « conformite.spdx » manquant"]
+
+
+@pytest.mark.parametrize(
+    "valeur",
+    ["mit licence", "mit", "MIT licence", "MIT;", "Apache-2", "AGPL-3", "BSD", "GNU", "PROPRIETAIRE", "MIT and Apache-2.0",
+     "MIT AND", "(MIT", "NOASSERTION AND MIT", "GPL-2.0-only WITH Foo"],
+)
 def test_audit_spdx_format_invalide(tmp_path, valeur):
     err = erreurs(tmp_path, conformite_spdx=valeur)
     assert len(err) == 1 and "conformite.spdx" in err[0] and "outil-test" in err[0]
 
 
-@pytest.mark.parametrize("valeur", ["NOASSERTION", "NONE", "LicenseRef-proprietaire", "PolyForm-Noncommercial-1.0.0", "AGPL-3.0-only", "Apache-2.0", "MIT-0"])
+@pytest.mark.parametrize("valeur", ["NOASSERTION", "NONE", "LicenseRef-proprietaire", "PolyForm-Noncommercial-1.0.0", "AGPL-3.0-only", "Apache-2.0", "MIT-0",
+                                    "MIT AND Elastic-2.0", "Apache-2.0 AND LicenseRef-proprietaire", "MIT OR Apache-2.0",
+                                    "GPL-2.0-only WITH Classpath-exception-2.0", "(MIT OR GPL-3.0-only) AND CC-BY-4.0"])
 def test_audit_spdx_valide(tmp_path, valeur):
     assert erreurs(tmp_path, conformite_spdx=valeur) == []
 
@@ -125,5 +136,63 @@ def test_audit_reel_sans_erreur_structurelle():
     rapport = audit.auditer(45, 60, False)
     assert rapport["erreurs"] == []
     bilan = json.loads((RACINE / "synthese" / "bilan.json").read_text(encoding="utf-8"))["outils"]
-    assert len(bilan) == 186
+    donnees = json.loads((RACINE / "synthese" / "donnees.json").read_text(encoding="utf-8"))["outils"]
+    assert len(bilan) == len(donnees) > 0
     assert {b["type"] for b in bilan.values()} <= audit.TYPES
+
+
+@pytest.mark.parametrize(
+    ("expr", "libelle", "classe"),
+    [
+        ("MIT", ">MIT<", "permissive"),
+        ("MIT AND Elastic-2.0", ">Elastic-2.0 +<", "restrictive"),
+        ("Apache-2.0 AND LicenseRef-proprietaire", ">LicenseRef-proprietaire +<", "restrictive"),
+        ("MIT AND CC-BY-SA-4.0", ">CC-BY-SA-4.0 +<", "copyleft-faible"),
+        ("GPL-2.0-only AND MIT", ">GPL-2.0-only +<", "copyleft-fort"),
+        ("MIT OR Apache-2.0", ">MIT +<", "permissive"),
+        ("NOASSERTION", ">NOASSERTION<", "inconnue"),
+        ("NONE", ">NONE<", "restrictive"),
+    ],
+)
+def test_badge_spdx_montre_la_partie_la_plus_restrictive(expr, libelle, classe):
+    html = gh.badge_spdx(entree(conformite_spdx=expr, conformite_licence="texte"))
+    assert libelle in html
+    assert f'class="badge spdx {classe}"' in html
+
+
+def test_badge_spdx_invalide_jamais_permissif():
+    html = gh.badge_spdx(entree(conformite_spdx="Apache-2"))
+    assert 'class="badge spdx inconnue"' in html and ">?<" in html
+
+
+@pytest.mark.parametrize(
+    ("licence", "terme"),
+    [
+        ("MIT (skill) / Propriétaire non-OSI (lib GSAP)", "Propriétaire"),
+        ("MIT (Langfuse Core) / Elastic License 2.0 (Phoenix)", "Elastic License"),
+        ("Apache-2.0 (code) / CC BY-NC 4.0 (poids)", "BY-NC"),
+        ("MIT + Qwen Community License 1.0", "Community License"),
+    ],
+)
+def test_audit_avertit_si_texte_restrictif_et_spdx_permissif(tmp_path, licence, terme):
+    racine = racine_factice(tmp_path, entree(conformite_licence=licence, conformite_spdx="MIT"))
+    rapport = audit.auditer(45, 60, False, racine=racine)
+    assert rapport["erreurs"] == []
+    spdx_av = [a for a in rapport["avertissements"] if "le texte de licence cite" in a]
+    assert spdx_av == [
+        f"outil-test : le texte de licence cite « {terme} » mais conformite.spdx « MIT » est permissif "
+        "(ajouter la partie restrictive avec AND, méthode §9.3)"
+    ]
+
+
+def test_audit_sans_avertissement_si_partie_restrictive_declaree(tmp_path):
+    racine = racine_factice(
+        tmp_path, entree(conformite_licence="MIT (skill) / Propriétaire (lib)", conformite_spdx="MIT AND LicenseRef-proprietaire")
+    )
+    assert audit.auditer(45, 60, False, racine=racine)["avertissements"] == []
+
+
+def test_liste_fermee_couvre_les_identifiants_courants():
+    assert spdx.analyser("Apache-2.0 AND LicenseRef-proprietaire")[:2] == (spdx.RESTRICTIVE, "LicenseRef-proprietaire")
+    assert spdx.analyser("MIT OR AGPL-3.0-only")[:2] == (spdx.PERMISSIVE, "MIT")
+    assert spdx.analyser("(MIT OR GPL-2.0-only) AND LGPL-2.1-only")[:2] == (spdx.COPYLEFT_FAIBLE, "LGPL-2.1-only")

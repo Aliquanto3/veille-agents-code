@@ -6,8 +6,10 @@ Usage :
 Mode hors ligne (défaut) :
   - vérifie la parité exacte entre synthese/bilan.json et synthese/donnees.json ;
   - valide le schéma 3 axes v0.3 de chaque outil ;
-  - impose `type` (liste fermée, méthode §9) et `conformite.spdx` (identifiant SPDX ou NOASSERTION, NONE,
-    LicenseRef-proprietaire) : une valeur absente ou invalide est une erreur structurelle ;
+  - impose `type` (liste fermée, méthode §9) et `conformite.spdx` (expression SPDX dont chaque identifiant est
+    dans la liste fermée de scripts/licences_spdx.py, ou LicenseRef-*, NOASSERTION, NONE) : une valeur absente
+    ou invalide est une erreur structurelle ; avertit quand le texte de licence cite une licence restrictive
+    alors que le SPDX ne contient que des licences permissives (badge trompeur) ;
   - recense les alertes sécurité/licences et les risques bloquants ou en vigilance ;
   - liste les outils actifs à rafraîchir (verifie_le > --jours) ;
   - impose une `alerte` sur tout risque `bloquant` et l'existence dans bilan.json des outils
@@ -36,6 +38,9 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I ne met pas le dossier du script dans sys.path
+from licences_spdx import MOTIF_TEXTE_RESTRICTIF, PERMISSIVE, analyser, erreur_spdx  # noqa: E402
+
 RACINE = Path(__file__).resolve().parent.parent
 MOTIF_URL = re.compile(r"https?://[^\s<>\"')\]]+")
 MOTIF_GH = re.compile(r"https?://github\.com/([\w.-]+)/([\w.-]+)")
@@ -50,18 +55,6 @@ MOTIF_LICENCE_RESTRICTIVE = re.compile(
 )
 # Liste fermée des types (méthode §9) ; doit rester alignée sur TYPES de scripts/generer_html.py.
 TYPES = {"outil", "plugin-skill", "serveur-mcp", "bibliotheque", "modele", "methode", "natif", "ressource"}
-SPDX_SPECIAUX = {"LicenseRef-proprietaire", "NOASSERTION", "NONE"}
-# Identifiant SPDX plausible : MIT, Apache-2.0, AGPL-3.0-only, PolyForm-Noncommercial-1.0.0, LicenseRef-xxx…
-MOTIF_SPDX = re.compile(r"^[A-Z0-9][A-Za-z0-9.+-]*$")
-
-
-def erreur_spdx(spdx: object) -> str | None:
-    """Message d'erreur si `spdx` n'est ni un identifiant SPDX plausible ni une valeur spéciale, sinon None."""
-    if not isinstance(spdx, str) or not spdx:
-        return "absent"
-    if spdx in SPDX_SPECIAUX or MOTIF_SPDX.match(spdx):
-        return None
-    return f"format invalide « {spdx} »"
 
 
 def canon(url: str) -> str:
@@ -194,6 +187,13 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool, racine: Path = 
                 erreurs.append(f"{oid} : champ requis « conformite.spdx » manquant")
             elif err_spdx:
                 erreurs.append(f"{oid} : conformite.spdx {err_spdx}")
+            else:
+                terme = MOTIF_TEXTE_RESTRICTIF.search(conf.get("licence") or "")
+                if terme and analyser(conf["spdx"])[0] == PERMISSIVE:
+                    avertissements.append(
+                        f"{oid} : le texte de licence cite « {terme.group(0)} » mais conformite.spdx "
+                        f"« {conf['spdx']} » est permissif (ajouter la partie restrictive avec AND, méthode §9.3)"
+                    )
             if not conf.get("licence") or not conf.get("note"):
                 erreurs.append(f"{oid} : conformite.licence et conformite.note requis")
             if risque == "bloquant" and not b.get("alerte"):

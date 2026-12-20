@@ -15,6 +15,9 @@ import sys
 from datetime import date
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I ne met pas le dossier du script dans sys.path
+from licences_spdx import CLASSE_RANG, SPDX_SPECIAUX, ErreurSpdx, analyser  # noqa: E402
+
 RACINE = Path(__file__).resolve().parent.parent
 ANNEAUX = ["Adopter", "Essayer", "Évaluer", "Écarter"]
 CLASSE_VERDICT = {
@@ -56,11 +59,6 @@ TYPES = {
     "methode": ("Méthode", "Méthode, pratique ou workflow"),
     "natif": ("Natif", "Fonction native d'un harnais (par exemple Claude Code)"),
     "ressource": ("Ressource", "Liste, guide, cours, article, papier ou benchmark"),
-}
-SPDX_SPECIAUX = {
-    "LicenseRef-proprietaire": "Licence propriétaire : service fermé ou fonction native",
-    "NOASSERTION": "Licence inconnue ou non déclarée",
-    "NONE": "Aucune licence : tous droits réservés",
 }
 # Barre d'inclusion : source unique du texte de l'encart de la page (la version détaillée est dans
 # docs/methode-veille-sota.md §9). Chaque entrée : (texte court, précision en infobulle).
@@ -144,15 +142,25 @@ def badge_type(entree: dict) -> str:
 
 
 def badge_spdx(entree: dict) -> str:
-    """Badge de l'identifiant SPDX normalisé ; le texte libre de la licence reste dans conformite.licence."""
+    """Badge de licence SPDX, coloré selon la partie la plus restrictive de l'expression.
+
+    Une expression à plusieurs licences affiche la licence décisive suivie de « + » ; l'expression complète et
+    le texte libre restent dans l'infobulle. Une expression invalide ne s'affiche jamais comme permissive.
+    """
     conf = entree.get("conformite") or {}
     spdx = conf.get("spdx")
     if not spdx:
         return '<span class="badge hors" title="Licence SPDX non renseignée">—</span>'
-    aide = SPDX_SPECIAUX.get(spdx, f"Licence SPDX : {spdx}")
+    try:
+        rang, decisif, idents = analyser(spdx)
+    except ErreurSpdx:
+        return f'<span class="badge spdx inconnue" title="Expression SPDX invalide : {e(spdx)}">?</span>'
+    classe, qualif = CLASSE_RANG[rang]
+    libelle = decisif + (" +" if len(idents) > 1 else "")
+    aide = SPDX_SPECIAUX.get(spdx, f"Licence SPDX : {spdx}") + f" ; partie la plus restrictive : {qualif}"
     if conf.get("licence"):
         aide += f" (texte relevé : {conf['licence']})"
-    return f'<span class="badge spdx" title="{e(aide)}">{e(spdx)}</span>'
+    return f'<span class="badge spdx {classe}" title="{e(aide)}">{e(libelle)}</span>'
 
 
 def badge_conformite(entree: dict) -> str:
@@ -513,6 +521,11 @@ h2.partie{font-size:1.5rem;margin:56px 0 8px;padding-top:8px;border-top:2px soli
 .badge.hors{background:var(--hors-f);color:var(--hors)}
 .badge.type{background:var(--surface2);color:var(--texte);border:1px solid var(--trait)}
 .badge.spdx{background:var(--surface);color:var(--texte);border:1px solid var(--texte);font-family:ui-monospace,Consolas,monospace;font-size:11.5px}
+.badge.spdx.permissive{border-color:var(--adopter);color:var(--adopter)}
+.badge.spdx.copyleft-faible{border-color:var(--essayer);color:var(--essayer)}
+.badge.spdx.copyleft-fort{border-color:var(--evaluer);color:var(--evaluer)}
+.badge.spdx.inconnue{border-color:var(--hors);color:var(--hors)}
+.badge.spdx.restrictive{background:var(--ecarter-f);border-color:var(--ecarter);color:var(--ecarter)}
 .badges{display:flex;gap:4px;flex-wrap:wrap;min-width:170px}
 .barre-inclusion{background:var(--surface);border:1px solid var(--trait);border-left:4px solid var(--accent);border-radius:10px;padding:12px 18px;margin:16px 0}
 .barre-inclusion h2{font-size:1.05rem;margin:0 0 6px}
@@ -869,7 +882,7 @@ def main() -> None:
 <script>{JS}</script>
 </body>
 </html>"""
-    sortie.write_text(page, encoding="utf-8")
+    sortie.write_text(page, encoding="utf-8", newline="\n")
     print(f"{sortie} : {len(page) // 1024} Ko, {len(numeros)} points au radar", file=sys.stderr)
 
 

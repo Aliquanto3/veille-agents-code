@@ -178,7 +178,7 @@ Chaque entrée de `bilan["outils"][id]` suit ce schéma rétrocompatible :
 - `statut` ∈ `{"conclu", "ouvert"}`.
 - `conformite.risque` ∈ `{"ok", "vigilance", "bloquant"}`.
 - `type` ∈ `{"outil", "plugin-skill", "serveur-mcp", "bibliotheque", "modele", "methode", "natif", "ressource"}` (§9) ; obligatoire.
-- `conformite.spdx` : identifiant SPDX de la licence du code principal (`MIT`, `Apache-2.0`, `AGPL-3.0-only`, `PolyForm-Noncommercial-1.0.0`…), sinon `LicenseRef-proprietaire` (service fermé, fonction native), `NOASSERTION` (licence inconnue ou non déclarée) ou `NONE` (aucune licence) ; obligatoire. Le texte libre `conformite.licence` reste la référence pour les doubles licences.
+- `conformite.spdx` : expression SPDX des licences de ce que l'on installe (`MIT`, `AGPL-3.0-only`, `MIT AND Elastic-2.0`, `MIT OR Apache-2.0`, `GPL-2.0-only WITH Classpath-exception-2.0`), dont chaque identifiant figure dans la liste fermée de `scripts/licences_spdx.py` ou est un `LicenseRef-<nom>` ; `NOASSERTION` (licence inconnue) et `NONE` (aucune licence) ne valent que seuls ; obligatoire (§9.3).
 - `conformite.derogation` (optionnel) : justification écrite et datée d'un arbitrage d'Anaël qui accepte une licence restrictive (AGPL, BUSL, SSPL, ELv2, non OSI, aucune) sans passer le risque en `bloquant` ; sans elle, `scripts/audit_fraicheur.py` le signale.
 - `alerte` : présent uniquement lorsqu'une alerte sécurité, supply-chain ou licence doit remonter en bandeau dans la page HTML et dans `scripts/audit_fraicheur.py`. Un risque `bloquant` sans `alerte` est une erreur structurelle de l'audit.
 
@@ -220,8 +220,14 @@ En cas de doute entre deux types, retenir ce que l'on installe ou invoque (un d�
 
 ### 9.3 Badge « licence SPDX »
 
-`conformite.spdx` se dérive d'abord du texte libre `conformite.licence` (licence du code principal), puis, si ce texte n'est pas une licence reconnue, de la licence relevée dans `data/depots.json` (champ `licence`) lorsqu'elle existe et n'est pas `NOASSERTION`. Si les deux se contredisent, le désaccord est signalé et tranché à la main. Valeurs spéciales : `LicenseRef-proprietaire`, `NOASSERTION`, `NONE`. Une licence non OSI propre à l'outil prend un `LicenseRef-<nom>` (par exemple `LicenseRef-Commons-Clause`). Pour une double licence (code / contenus), le SPDX porte la licence du code ; le détail reste dans le texte libre.
+`conformite.spdx` est une expression SPDX : elle se dérive d'abord du texte libre `conformite.licence`, puis, si ce texte n'est pas une licence reconnue, de la licence relevée dans `data/depots.json` (champ `licence`) lorsqu'elle existe et n'est pas `NOASSERTION`. Si les deux se contredisent, on relit la source (`gh api repos/<propriétaire>/<dépôt>/license`, ou le fichier LICENSE du sous-dossier) et on date le texte.
+
+- Chaque composant distribué sous une autre licence et nécessaire à l'usage (module `enterprise/`, bibliothèque appelée par un skill, poids de modèle, règles, contenus) s'ajoute avec `AND` : `MIT AND LicenseRef-proprietaire`, `Apache-2.0 AND CC-BY-NC-4.0`. Une vraie double licence au choix s'écrit avec `OR`.
+- Un service SaaS requis n'est pas une licence de code : il relève du badge conformité (§9.4) et du texte libre.
+- Identifiants : liste fermée versionnée dans `scripts/licences_spdx.py` (un vrai SPDX absent s'y ajoute avec son rang) ; une licence non OSI propre à l'outil prend un `LicenseRef-<nom>` (par exemple `LicenseRef-Commons-Clause`), un composant propriétaire `LicenseRef-proprietaire`.
+- Le badge affiche la licence décisive (suivie de « + » si l'expression en compte plusieurs) et prend la couleur de son rang : permissive, copyleft faible, copyleft fort, inconnue, restrictive (copyleft réseau, non OSI, `LicenseRef-*`, `NONE`). `AND` retient la partie la plus restrictive, `OR` la plus permissive. Le badge ne doit jamais paraître plus permissif que la réalité.
+- `scripts/audit_fraicheur.py` avertit quand le texte libre cite une licence restrictive (AGPL, GPL, SSPL, BUSL, Elastic, PolyForm, NC, non OSI, propriétaire, Commons Clause, Rider, OpenRAIL, Community License, custom, aucune) alors que l'expression n'est que permissive. L'historique d'une licence va dans `conformite.note`, pas dans le texte de licence.
 
 ### 9.4 Badge « conformité »
 
-C'est `conformite.risque` (`ok`, `vigilance`, `bloquant`). Les filtres de la page permettent d'isoler un type ou un risque. `scripts/audit_fraicheur.py` rejette un `type` absent ou hors liste et un `conformite.spdx` absent ou mal formé (erreurs structurelles).
+C'est `conformite.risque` (`ok`, `vigilance`, `bloquant`). Les filtres de la page permettent d'isoler un type ou un risque. `scripts/audit_fraicheur.py` rejette un `type` absent ou hors liste et un `conformite.spdx` absent ou invalide (erreurs structurelles).
