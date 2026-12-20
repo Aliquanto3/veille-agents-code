@@ -1,0 +1,504 @@
+diff --git a/_bmad-output/implementation-artifacts/spec-3-2-kpi-quotidiens.md b/_bmad-output/implementation-artifacts/spec-3-2-kpi-quotidiens.md
+new file mode 100644
+index 0000000..ce134c1
+--- /dev/null
++++ b/_bmad-output/implementation-artifacts/spec-3-2-kpi-quotidiens.md
+@@ -0,0 +1,30 @@
++---
++title: 'Story 3.2 : KPI quotidiens'
++type: 'feature'
++created: '2026-10-12'
++status: 'review'
++context:
++  - '{project-root}/_bmad-output/implementation-artifacts/epic-3-context.md'
++---
++
++## Intent
++
++**Problem:** FR-11 exige des KPI quotidiens par Entité et pour le Programme ; `domaine/kpi` n'existait pas.
++
++**Approach:** `domaine/kpi.py`, fonction pure `kpi(tickets_etats, entites)` → `SCHEMA_KPI` dense (douze codes, `CODES_KPI`/`DIMENSIONS_KPI`), entiers `numerateur`/`denominateur`, `0/0` = pas de valeur.
++
++## Décisions
++
++- Entrée = `date_derniere_entree == date` ; Sortie = Entrée − (ouvert(D) − ouvert(D−1)) : stock(D) − stock(D−1) = Entrées − Sorties (H-17).
++- Fenêtre glissante via `fenetre_glissante` (H-19) ; jours antérieurs à la table = 0.
++- Âge = Jours ouvrés depuis la dernière Entrée ; médiane exacte en `Fraction` réduite.
++- Erreurs `UsineErreur` : Entités en double ou `PROGRAMME`, date non ouvrée ou manquante.
++
++## Reports
++
++- Branchement de l'étape `kpi` dans la chaîne : Epic 5. Tendances/Indicateurs : Stories 3.3 à 3.5.
++- Plusieurs réouvertures d'un même ticket le même jour comptent pour une Entrée.
++
++## Vérification
++
++`tests/unit/domaine/test_kpi.py` (16 tests : matrice E/S, cohérence stock/flux/Instantané sur le Journal généré, déterminisme).
+diff --git a/src/usine/domaine/kpi.py b/src/usine/domaine/kpi.py
+new file mode 100644
+index 0000000..1ba1092
+--- /dev/null
++++ b/src/usine/domaine/kpi.py
+@@ -0,0 +1,210 @@
++"""KPI quotidiens par Entité et pour le Programme (Story 3.2, FR-11).
++
++Fonction pure : l'état des tickets de chaque Jour ouvré (détail des Instantanés) arrive en
++paramètre. Tout est en entiers : un taux est un couple `numerateur`/`denominateur` (AD-10) ;
++`0/0` signifie « pas de valeur ». Le temps vient de `contrats.calendrier` (AD-17).
++"""
++
++from collections import defaultdict
++from collections.abc import Mapping, Sequence
++from datetime import date
++from fractions import Fraction
++from functools import cache
++from typing import Any
++
++import polars as pl
++
++from usine.contrats.calcul import PERIMETRE_PROGRAMME, SCHEMA_KPI
++from usine.contrats.calendrier import est_jour_ouvre, fenetre_glissante, jours_ouvres
++from usine.contrats.erreurs import UsineErreur
++from usine.contrats.schemas import valider
++from usine.contrats.tickets import (
++    SCHEMA_TICKET_ETAT,
++    STATUTS_FERMES,
++    Gravite,
++    Phase,
++    StatutCertification,
++    StatutTest,
++    TypeTicket,
++)
++
++DIMENSIONS_KPI: Mapping[str, tuple[str, ...]] = {
++    "anomalies_ouvertes": ("",),
++    "anomalies_ouvertes_gravite": tuple(g.value for g in Gravite),
++    "anomalies_ouvertes_phase": tuple(p.value for p in Phase),
++    "entrees_jour": ("",),
++    "sorties_jour": ("",),
++    "entrees_fenetre": ("",),
++    "sorties_fenetre": ("",),
++    "age_median_anomalies_ouvertes": ("",),
++    "age_max_anomalies_ouvertes": ("",),
++    "taux_ko_cas_de_test": tuple(p.value for p in Phase),
++    "taux_non_execution_cas_de_test": tuple(p.value for p in Phase),
++    "certifications": tuple(s.value for s in StatutCertification),
++}
++"""Catalogue des KPI : `code_kpi` → valeurs de `dimension`, dans l'ordre de sortie."""
++
++CODES_KPI: tuple[str, ...] = tuple(DIMENSIONS_KPI)
++"""Codes des KPI, dans l'ordre de sortie."""
++
++_FERMES = frozenset(s.value for s in STATUTS_FERMES)
++
++_Mesures = dict[tuple[str, str], tuple[int, int]]
++_Ligne = dict[str, Any]
++
++
++@cache
++def _age(entree: date, jour: date) -> int:
++    """Jours ouvrés écoulés depuis la dernière Entrée (0 le jour même)."""
++    return len(jours_ouvres(entree, jour)) - 1
++
++
++def _verifier_entites(entites: Sequence[str]) -> None:
++    doublons = sorted({e for e in entites if list(entites).count(e) > 1})
++    if doublons:
++        raise UsineErreur(f"Entités demandées en double : {', '.join(doublons)}")
++    if PERIMETRE_PROGRAMME in entites:
++        raise UsineErreur(
++            f"Entité {PERIMETRE_PROGRAMME} réservée au Programme : nom d'Entité refusé"
++        )
++
++
++def _verifier_dates(dates: Sequence[date]) -> None:
++    for d in dates:
++        if not est_jour_ouvre(d):
++            raise UsineErreur(f"KPI : {d.isoformat()} n'est pas un Jour ouvré")
++    presentes = set(dates)
++    for d in jours_ouvres(dates[0], dates[-1]):
++        if d not in presentes:
++            raise UsineErreur(
++                f"KPI : date {d.isoformat()} absente de l'état des tickets reçu"
++                " (chaque Jour ouvré est attendu)"
++            )
++
++
++def _mediane(ages: list[int]) -> tuple[int, int]:
++    if not ages:
++        return 0, 0
++    ages = sorted(ages)
++    milieu = len(ages) // 2
++    if len(ages) % 2:
++        return ages[milieu], 1
++    m = Fraction(ages[milieu - 1] + ages[milieu], 2)
++    return m.numerator, m.denominator
++
++
++def _mesures_perimetre(
++    jour: date,
++    anomalies: list[_Ligne],
++    autres: list[_Ligne],
++    flux: Mapping[date, tuple[int, int]],
++) -> _Mesures:
++    """Mesures d'un périmètre : Anomalies annotées du jour, Cas de test et Certifications."""
++    ouvertes = [a for a in anomalies if a["ouvert"]]
++    m: _Mesures = {("anomalies_ouvertes", ""): (len(ouvertes), 1)}
++    for g in Gravite:
++        m[("anomalies_ouvertes_gravite", g.value)] = (
++            sum(1 for a in ouvertes if a["gravite"] == g.value),
++            1,
++        )
++    for p in Phase:
++        m[("anomalies_ouvertes_phase", p.value)] = (
++            sum(1 for a in ouvertes if a["phase"] == p.value),
++            1,
++        )
++    m[("entrees_jour", "")] = (sum(a["entree"] for a in anomalies), 1)
++    m[("sorties_jour", "")] = (sum(a["sortie"] for a in anomalies), 1)
++    fenetre = fenetre_glissante(jour)
++    m[("entrees_fenetre", "")] = (sum(flux.get(d, (0, 0))[0] for d in fenetre), 1)
++    m[("sorties_fenetre", "")] = (sum(flux.get(d, (0, 0))[1] for d in fenetre), 1)
++    ages = [_age(a["date_derniere_entree"], jour) for a in ouvertes if a["date_derniere_entree"]]
++    m[("age_median_anomalies_ouvertes", "")] = _mediane(ages)
++    m[("age_max_anomalies_ouvertes", "")] = (max(ages), 1) if ages else (0, 0)
++    for p in Phase:
++        statuts = [
++            t["statut_test"]
++            for t in autres
++            if t["type_ticket"] == TypeTicket.cas_de_test.value
++            and t["phase"] == p.value
++            and t["statut_test"] is not None
++        ]
++        ok = statuts.count(StatutTest.ok.value)
++        ko = statuts.count(StatutTest.ko.value)
++        m[("taux_ko_cas_de_test", p.value)] = (ko, ok + ko)
++        m[("taux_non_execution_cas_de_test", p.value)] = (
++            statuts.count(StatutTest.non_execute.value),
++            len(statuts),
++        )
++    for s in StatutCertification:
++        m[("certifications", s.value)] = (
++            sum(
++                1
++                for t in autres
++                if t["type_ticket"] == TypeTicket.certification.value
++                and t["statut_certification"] == s.value
++            ),
++            1,
++        )
++    return m
++
++
++def _dans(lignes: list[_Ligne], perimetre: str) -> list[_Ligne]:
++    return [x for x in lignes if perimetre == PERIMETRE_PROGRAMME or x["entite"] == perimetre]
++
++
++def kpi(tickets_etats: pl.DataFrame, entites: Sequence[str]) -> pl.DataFrame:
++    """KPI de chaque Jour ouvré de `tickets_etats`, par Entité de `entites` puis Programme.
++
++    Entrée = création ou réouverture (`date_derniere_entree`), Sortie = passage à Fermée ou
++    Rejetée, de sorte que stock(D) − stock(D−1) = Entrées − Sorties (H-17). La Fenêtre
++    glissante vient de `contrats.calendrier` (H-19) ; les jours antérieurs à la table comptent 0.
++    Lignes triées par date, périmètre, code, dimension ; sortie dense, `SCHEMA_KPI`.
++    """
++    _verifier_entites(entites)
++    etats = valider(tickets_etats, SCHEMA_TICKET_ETAT)
++    if etats.is_empty():
++        return valider(pl.DataFrame(schema=dict(SCHEMA_KPI.colonnes)), SCHEMA_KPI)
++    dates = sorted(set(etats.get_column("date").to_list()))
++    _verifier_dates(dates)
++    par_jour: dict[date, list[_Ligne]] = defaultdict(list)
++    for ligne in etats.iter_rows(named=True):
++        par_jour[ligne["date"]].append(ligne)
++    perimetres = [*entites, PERIMETRE_PROGRAMME]
++
++    # Anomalies annotées (ouvert, entrée, sortie) et mouvements par périmètre et par jour.
++    anomalies: dict[date, list[_Ligne]] = {}
++    precedent: dict[str, bool] = {}
++    flux: dict[str, dict[date, tuple[int, int]]] = {p: {} for p in perimetres}
++    for jour in dates:
++        liste: list[_Ligne] = []
++        courant: dict[str, bool] = {}
++        for ligne in par_jour[jour]:
++            if ligne["type_ticket"] != TypeTicket.anomalie.value:
++                continue
++            ouvert = ligne["statut"] is not None and ligne["statut"] not in _FERMES
++            entree = 1 if ligne["date_derniere_entree"] == jour else 0
++            delta = int(ouvert) - int(precedent.get(ligne["cle_ticket"], False))
++            courant[ligne["cle_ticket"]] = ouvert
++            liste.append({**ligne, "ouvert": ouvert, "entree": entree, "sortie": entree - delta})
++        anomalies[jour] = liste
++        precedent = courant
++        for p in perimetres:
++            lignes = _dans(liste, p)
++            flux[p][jour] = (sum(a["entree"] for a in lignes), sum(a["sortie"] for a in lignes))
++
++    sortie: list[tuple[date, str, str, str, int, int]] = []
++    for jour in dates:
++        autres = [x for x in par_jour[jour] if x["type_ticket"] != TypeTicket.anomalie.value]
++        for p in perimetres:
++            m = _mesures_perimetre(jour, _dans(anomalies[jour], p), _dans(autres, p), flux[p])
++            sortie.extend((jour, p, code, dim, num, den) for (code, dim), (num, den) in m.items())
++    rang_code = {c: i for i, c in enumerate(CODES_KPI)}
++    rang_dim = {(c, d): i for c, ds in DIMENSIONS_KPI.items() for i, d in enumerate(ds)}
++    rang_per = {p: i for i, p in enumerate(perimetres)}
++    sortie.sort(key=lambda r: (r[0], rang_per[r[1]], rang_code[r[2]], rang_dim[(r[2], r[3])]))
++    colonnes = list(SCHEMA_KPI.colonnes)
++    df = pl.DataFrame(
++        {c: [r[i] for r in sortie] for i, c in enumerate(colonnes)},
++        schema=dict(SCHEMA_KPI.colonnes),
++    )
++    return valider(df, SCHEMA_KPI)
+diff --git a/tests/unit/domaine/test_kpi.py b/tests/unit/domaine/test_kpi.py
+new file mode 100644
+index 0000000..4491df3
+--- /dev/null
++++ b/tests/unit/domaine/test_kpi.py
+@@ -0,0 +1,246 @@
++"""KPI quotidiens (Story 3.2, FR-11)."""
++
++from datetime import UTC, date, datetime
++from pathlib import Path
++
++import polars as pl
++import pytest
++
++from tests.unit.domaine.constructeur import Flux
++from usine.config import charger_yaml
++from usine.contrats.calcul import PERIMETRE_PROGRAMME, SCHEMA_KPI
++from usine.contrats.calendrier import jours_ouvres
++from usine.contrats.config import ConfigProgramme
++from usine.contrats.erreurs import UsineErreur
++from usine.contrats.schemas import valider
++from usine.contrats.tickets import SCHEMA_TICKET_ETAT, Champ, TypeTicket
++from usine.domaine.instantanes import instantane, tickets_etats
++from usine.domaine.kpi import CODES_KPI, DIMENSIONS_KPI, kpi
++from usine.generateur.journal import generer
++
++RACINE = Path(__file__).resolve().parents[3]
++JEU = date(2026, 10, 1)  # jeudi
++
++
++def _ts(jour: int, heure: int = 9) -> datetime:
++    return datetime(2026, 10, jour, heure, tzinfo=UTC)
++
++
++def _kpis(flux: Flux, fin: int, entites: tuple[str, ...] = ("ENT-A", "ENT-B")) -> pl.DataFrame:
++    return kpi(tickets_etats(flux.evenements, jours_ouvres(JEU, date(2026, 10, fin))), entites)
++
++
++def _v(
++    table: pl.DataFrame, jour: int, perimetre: str, code: str, dimension: str = ""
++) -> tuple[int, int]:
++    lignes = table.filter(
++        (pl.col("date") == date(2026, 10, jour))
++        & (pl.col("perimetre") == perimetre)
++        & (pl.col("code_kpi") == code)
++        & (pl.col("dimension") == dimension)
++    )
++    assert lignes.height == 1
++    return lignes["numerateur"][0], lignes["denominateur"][0]
++
++
++def test_stock_par_entite_gravite_et_programme() -> None:
++    flux = Flux()
++    flux.anomalie("DEMO-1", _ts(1))
++    flux.anomalie("DEMO-2", _ts(1))
++    flux.anomalie("DEMO-3", _ts(1), entite="ENT-B", gravite="majeure")
++    flux.transition("DEMO-3", _ts(1, 15), "nouvelle", "fermee")
++    t = _kpis(flux, 1)
++    assert _v(t, 1, "ENT-A", "anomalies_ouvertes") == (2, 1)
++    assert _v(t, 1, "ENT-B", "anomalies_ouvertes") == (0, 1)
++    assert _v(t, 1, PERIMETRE_PROGRAMME, "anomalies_ouvertes") == (2, 1)
++    assert _v(t, 1, PERIMETRE_PROGRAMME, "anomalies_ouvertes_gravite", "bloquante") == (2, 1)
++    assert _v(t, 1, PERIMETRE_PROGRAMME, "anomalies_ouvertes_gravite", "majeure") == (0, 1)
++    assert _v(t, 1, "ENT-A", "anomalies_ouvertes_phase", "recette") == (2, 1)
++    assert _v(t, 1, "ENT-A", "anomalies_ouvertes_phase", "tnr") == (0, 1)
++
++
++def test_flux_du_jour() -> None:
++    flux = Flux()
++    flux.anomalie("DEMO-1", _ts(1))  # jeudi : création
++    flux.transition("DEMO-1", _ts(2), "nouvelle", "fermee")  # vendredi : fermeture
++    flux.transition("DEMO-1", _ts(5, 9), "fermee", "en_analyse")  # lundi : réouverture
++    flux.transition("DEMO-1", _ts(5, 10), "en_analyse", "fermee")  # puis fermeture
++    t = _kpis(flux, 5)
++    entrees = [_v(t, j, "ENT-A", "entrees_jour")[0] for j in (1, 2, 5)]
++    sorties = [_v(t, j, "ENT-A", "sorties_jour")[0] for j in (1, 2, 5)]
++    assert entrees == [1, 0, 1]
++    assert sorties == [0, 1, 1]
++    assert _v(t, 5, PERIMETRE_PROGRAMME, "sorties_jour") == (1, 1)
++
++
++def test_creee_et_fermee_le_meme_jour() -> None:
++    flux = Flux()
++    flux.anomalie("DEMO-1", _ts(1))
++    flux.transition("DEMO-1", _ts(1, 15), "nouvelle", "rejetee")
++    t = _kpis(flux, 1)
++    assert _v(t, 1, "ENT-A", "entrees_jour") == (1, 1)
++    assert _v(t, 1, "ENT-A", "sorties_jour") == (1, 1)
++
++
++def test_fenetre_glissante() -> None:
++    flux = Flux()
++    # une création par Jour ouvré (jeu 1, ven 2, lun 5, mar 6, mer 7, jeu 8, ven 9)
++    for i, jour in enumerate((1, 2, 5, 6, 7, 8, 9)):
++        flux.anomalie(f"DEMO-{i + 1}", _ts(jour))
++    flux.transition("DEMO-1", _ts(6), "nouvelle", "fermee")
++    t = _kpis(flux, 9)
++    assert _v(t, 1, "ENT-A", "entrees_fenetre") == (1, 1)  # jours antérieurs : 0
++    assert _v(t, 2, "ENT-A", "entrees_fenetre") == (2, 1)
++    assert _v(t, 7, "ENT-A", "entrees_fenetre") == (5, 1)
++    assert _v(t, 9, "ENT-A", "entrees_fenetre") == (5, 1)
++    assert _v(t, 7, "ENT-A", "sorties_fenetre") == (1, 1)
++    assert _v(t, 9, "ENT-A", "sorties_fenetre") == (1, 1)  # le 6 est encore dans la fenêtre
++    assert _v(t, 5, "ENT-A", "sorties_fenetre") == (0, 1)
++
++
++def test_age_median_et_maximum() -> None:
++    flux = Flux()
++    flux.anomalie("DEMO-1", _ts(1))
++    flux.anomalie("DEMO-2", _ts(2))
++    t = _kpis(flux, 7)
++    assert _v(t, 7, "ENT-A", "age_median_anomalies_ouvertes") == (7, 2)
++    assert _v(t, 7, "ENT-A", "age_max_anomalies_ouvertes") == (4, 1)
++    assert _v(t, 1, "ENT-A", "age_median_anomalies_ouvertes") == (0, 1)
++
++
++def test_age_part_de_la_reouverture() -> None:
++    flux = Flux()
++    flux.anomalie("DEMO-1", _ts(1))
++    flux.transition("DEMO-1", _ts(5), "nouvelle", "fermee")
++    flux.transition("DEMO-1", _ts(8), "fermee", "en_analyse")  # jeudi 8 : réouverture
++    t = _kpis(flux, 9)
++    assert _v(t, 9, "ENT-A", "age_max_anomalies_ouvertes") == (1, 1)
++    assert _v(t, 8, "ENT-A", "age_max_anomalies_ouvertes") == (0, 1)
++    assert _v(t, 8, "ENT-A", "entrees_jour") == (1, 1)
++
++
++def test_aucune_ouverte() -> None:
++    flux = Flux()
++    flux.anomalie("DEMO-1", _ts(1))
++    flux.transition("DEMO-1", _ts(1, 15), "nouvelle", "fermee")
++    t = _kpis(flux, 2)
++    assert _v(t, 2, "ENT-A", "age_median_anomalies_ouvertes") == (0, 0)
++    assert _v(t, 2, "ENT-A", "age_max_anomalies_ouvertes") == (0, 0)
++
++
++def _cas(flux: Flux, cle: str, statut: str, phase: str = "recette") -> None:
++    flux.creer(
++        cle,
++        TypeTicket.cas_de_test,
++        _ts(1),
++        {Champ.entite: "ENT-A", Champ.phase: phase, Champ.statut_test: statut},
++    )
++
++
++def test_taux_de_ko_et_de_non_execution() -> None:
++    flux = Flux()
++    for i, s in enumerate(("ok", "ok", "ok", "ko", "non_execute", "non_execute")):
++        _cas(flux, f"DEMO-{i + 1}", s)
++    t = _kpis(flux, 1)
++    assert _v(t, 1, "ENT-A", "taux_ko_cas_de_test", "recette") == (1, 4)
++    assert _v(t, 1, "ENT-A", "taux_non_execution_cas_de_test", "recette") == (2, 6)
++    assert _v(t, 1, "ENT-A", "taux_ko_cas_de_test", "tnr") == (0, 0)
++    assert _v(t, 1, "ENT-B", "taux_non_execution_cas_de_test", "recette") == (0, 0)
++    assert _v(t, 1, PERIMETRE_PROGRAMME, "taux_ko_cas_de_test", "recette") == (1, 4)
++
++
++def test_certifications_par_statut() -> None:
++    flux = Flux()
++    for i, s in enumerate(("accordee", "reservee", "reservee")):
++        flux.creer(
++            f"DEMO-{i + 1}",
++            TypeTicket.certification,
++            _ts(1),
++            {Champ.entite: "ENT-A", Champ.statut_certification: s},
++        )
++    t = _kpis(flux, 1)
++    assert _v(t, 1, "ENT-A", "certifications", "accordee") == (1, 1)
++    assert _v(t, 1, "ENT-A", "certifications", "reservee") == (2, 1)
++    assert _v(t, 1, "ENT-A", "certifications", "refusee") == (0, 1)
++
++
++def test_trou_de_dates_refuse() -> None:
++    flux = Flux()
++    flux.anomalie("DEMO-1", _ts(1))
++    etats = tickets_etats(flux.evenements, [date(2026, 10, 5), date(2026, 10, 7)])
++    with pytest.raises(UsineErreur, match="2026-10-06"):
++        kpi(etats, ["ENT-A"])
++
++
++@pytest.mark.parametrize(
++    ("entites", "nom"), [(["ENT-A", "ENT-A"], "ENT-A"), (["ENT-A", "PROGRAMME"], "PROGRAMME")]
++)
++def test_entites_invalides(entites: list[str], nom: str) -> None:
++    with pytest.raises(UsineErreur, match=nom):
++        kpi(tickets_etats([], []), entites)
++
++
++def test_table_vide() -> None:
++    t = kpi(tickets_etats([], []), ["ENT-A"])
++    assert t.is_empty()
++    assert dict(t.schema) == dict(SCHEMA_KPI.colonnes)
++
++
++def test_catalogue_dense_ordre_et_sans_flottant() -> None:
++    flux = Flux()
++    flux.anomalie("DEMO-1", _ts(1))
++    t = _kpis(flux, 2)
++    valider(t, SCHEMA_KPI)
++    par_perimetre = sum(len(d) for d in DIMENSIONS_KPI.values())
++    assert len(CODES_KPI) == 12
++    assert t.height == 2 * 3 * par_perimetre
++    assert not any(dt.is_float() for dt in t.schema.values())
++    premier = t.filter(pl.col("date") == date(2026, 10, 1))
++    assert premier["perimetre"].unique(maintain_order=True).to_list() == [
++        "ENT-A",
++        "ENT-B",
++        PERIMETRE_PROGRAMME,
++    ]
++    codes = premier.filter(pl.col("perimetre") == "ENT-A")["code_kpi"]
++    assert codes.unique(maintain_order=True).to_list() == list(CODES_KPI)
++
++
++def test_programme_inclut_entites_hors_liste() -> None:
++    flux = Flux()
++    flux.anomalie("DEMO-1", _ts(1))
++    flux.anomalie("DEMO-2", _ts(1), entite="ENT-Z")
++    t = _kpis(flux, 1, ("ENT-A",))
++    assert _v(t, 1, PERIMETRE_PROGRAMME, "anomalies_ouvertes") == (2, 1)
++    assert _v(t, 1, PERIMETRE_PROGRAMME, "entrees_jour") == (2, 1)
++
++
++def test_journal_genere_coherence_stock_flux_instantane() -> None:
++    config = charger_yaml(RACINE / "config" / "programme.yaml", ConfigProgramme)
++    gen = generer(config, 42, date(2026, 10, 12))
++    jours = jours_ouvres(gen.entete.ancrage_semaines, gen.entete.date_injection)
++    etats = valider(tickets_etats(gen.evenements, jours), SCHEMA_TICKET_ETAT)
++    entites = [e.code for e in config.entites]
++    t = kpi(etats, entites)
++    assert t.equals(kpi(etats, entites))
++    prog = t.filter(pl.col("perimetre") == PERIMETRE_PROGRAMME)
++
++    def serie(code: str) -> list[int]:
++        return prog.filter(pl.col("code_kpi") == code).sort("date")["numerateur"].to_list()
++
++    stock, ent, sor = serie("anomalies_ouvertes"), serie("entrees_jour"), serie("sorties_jour")
++    assert stock[0] == ent[0] - sor[0]
++    for i in range(1, len(stock)):
++        assert stock[i] - stock[i - 1] == ent[i] - sor[i]
++    ouvertes = (
++        instantane(etats)
++        .filter(
++            (pl.col("type_ticket") == "anomalie")
++            & pl.col("statut").is_not_null()
++            & ~pl.col("statut").cast(pl.Utf8).is_in(["fermee", "rejetee"])
++        )
++        .group_by("date")
++        .agg(pl.col("nombre").sum())
++    )
++    attendu = dict(zip(ouvertes["date"], ouvertes["nombre"], strict=True))
++    dates = sorted(set(etats["date"]))
++    assert stock == [attendu.get(d, 0) for d in dates]
