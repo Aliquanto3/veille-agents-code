@@ -1,6 +1,6 @@
 # T24 caveman, repli des anciens résultats d'outils : protocole
 
-Proposé le 2026-12-20, **à valider par Anaël** (budget ≤ 20 $, deux arbitrages en fin de fichier). Origine : `synthese/complement-2026-12-20-concurrents-cout.md` (fiche caveman et « Reports ») ; entrée `caveman` de `synthese/bilan.json`, axe poste et projets « À trancher ».
+Proposé le 2026-12-20, **validé par Anaël le 2026-12-20** (budget ≤ 20 $ ; arbitrages 2 et 3 encore ouverts, en fin de fichier). Origine : `synthese/complement-2026-12-20-concurrents-cout.md` (fiche caveman et « Reports ») ; entrée `caveman` de `synthese/bilan.json`, axe poste et projets « À trancher ».
 
 ## Question
 caveman (JuliusBrussee/caveman, v5.1.0, Apache-2.0) annonce −42,9 % de coût sur des sessions Claude Code entières. La mesure est de l'auteur : 32 tâches, Sonnet 5.5, une exécution par tâche, IC 95 % de −5,1 à −26,6 % sur les tokens d'entrée. Sur les stories réelles d'agent-cost-kit, le proxy local de caveman, télémétrie coupée et sans `Auto`, baisse-t-il le coût de `dev-story` sans baisser la réussite ?
@@ -114,6 +114,6 @@ Les verdicts « Écarter » (clients GC) et « S'inspirer » (collègues) ne bou
 - Fin de test : on vérifie que plus rien n'écoute sur le port 8787 et qu'aucune trace ne reste dans `~/.claude`, le profil, les variables, les tâches planifiées et les services.
 
 ## Arbitrages pour Anaël
-1. **Valider le test et son budget (≤ 20 $).** Recommandation : oui. C'est la seule ressource du bilan qui annonce un gain de cette taille sur un mécanisme qu'aucun test n'a mesuré, et le seuil de −15 % tranche dans les deux sens.
+1. ~~**Valider le test et son budget (≤ 20 $).**~~ **Validé par Anaël le 2026-12-20.** C'est la seule ressource du bilan qui annonce un gain de cette taille sur un mécanisme qu'aucun test n'a mesuré, et le seuil de −15 % tranche dans les deux sens.
 2. **Abonnement ou clé API.** Sur l'abonnement, le jeton de connexion passe par un proxy tiers qui réécrit les requêtes : il faut vérifier que les conditions d'usage de l'abonnement le permettent. Les bancs T19 à T21 tournaient sur l'abonnement. Avec une clé API, la question disparaît, mais les 14 à 18 $ sont facturés. Les deux leviers réservés à l'usage facturé (TTL scindé, `clear_thinking`) jouent alors en B, ce qui avantage caveman par rapport à l'usage réel d'Anaël. Recommandation : clé API pour les deux bras si le doute sur les conditions d'usage n'est pas levé ; sinon abonnement, plus proche de l'usage réel.
 3. **Règle de pare-feu sortante sur le binaire du proxy** pendant la phase 1 : c'est une modification d'un réglage de sécurité du poste, retirée à la fin. Recommandation : oui, en plus de l'échantillonneur, qui peut manquer une connexion brève.
