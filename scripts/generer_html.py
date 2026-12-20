@@ -12,6 +12,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from datetime import date
 from pathlib import Path
 
@@ -173,16 +174,23 @@ def badge_conformite(entree: dict) -> str:
     return f'<span class="badge {cls}" title="Risque de conformité : {e(r)} (checklist 5 niveaux)">{e(lib)}</span>'
 
 
-# Outils dont la `preuve` cite un test qui ne mesure pas l'outil : pas de badge « Implémenté » par ce test.
-# Liste versionnée ici, `bilan.json` reste inchangé. Seule exclusion connue.
-PREUVES_NON_DEMO = {"skill-creator": "T7 compare des skills de design, pas skill-creator"}
+# Badge « Implémenté » par test : liste d'autorisation versionnée, jamais déduite de `preuve`.
+# Revue du 2026-12-20 : sur 16 outils dont la preuve cite un test, 3 seulement ont un test qui montre l'outil fonctionner.
+# id -> (test, justification). Une fiche `demos/<id>/` donne le badge sans figurer ici.
+DEMOS_PAR_TEST = {
+    "frontend-design": ("T7", "gardé à la note en aveugle (4,17 contre 4,00)"),
+    "diff-cover": ("T4", "porte rapide ramenée de 4 à 22 s"),
+    "compaction-brief": ("T16", "format de brief validé, 4 reprises sans perte"),
+}
 COLLEGUES_IMPLEMENTE = "Adopter/Intégrer"
-IDENT_TEST = re.compile(r"\bT(\d+)(?:\s?(bis|ter))?")
+RISQUE_SANS_BADGE = "bloquant"
+SUFFIXES_TEST = {"bis": "bis", "ter": "ter", "élargi": "-elargi", "elargi": "-elargi"}
+IDENT_TEST = re.compile(r"\bT(\d+)(?:\s?(bis|ter|élargi|elargi)\b)?")
 
 
 def idents_tests(preuve: str) -> list[str]:
-    """Identifiants de test cités dans une preuve : « T7, T12 » -> T7, T12 ; « T13 bis » -> T13bis."""
-    return [f"T{n}{suffixe or ''}" for n, suffixe in IDENT_TEST.findall(preuve or "")]
+    """Identifiants de test cités : « T7, T12 » -> T7, T12 ; « T13 bis » -> T13bis ; « T8 élargi » -> T8-elargi."""
+    return [f"T{n}{SUFFIXES_TEST.get(suffixe, '')}" for n, suffixe in IDENT_TEST.findall(unicodedata.normalize("NFC", preuve or ""))]
 
 
 def fiches_demos(racine: Path = RACINE) -> set[str]:
@@ -199,18 +207,20 @@ def dossiers_tests(racine: Path = RACINE) -> list[str]:
 def demo_implemente(outil_id: str, entree: dict, dossiers: list[str], demos: set[str]) -> tuple[str, str] | None:
     """(lien relatif depuis synthese/, origine) de la démo d'un outil collègues « Adopter/Intégrer », sinon None.
 
-    La fiche `demos/<id>/README.md` est prioritaire ; à défaut, le dossier d'un test cité dans `preuve`.
+    Jamais de badge si `conformite.risque` vaut « bloquant ». La fiche `demos/<id>/README.md` est prioritaire ;
+    à défaut, le test de `DEMOS_PAR_TEST` si son dossier existe.
     """
     if (entree.get("axes") or {}).get("collegues") != COLLEGUES_IMPLEMENTE:
         return None
+    if (entree.get("conformite") or {}).get("risque") == RISQUE_SANS_BADGE:
+        return None
     if outil_id in demos:
         return f"../demos/{outil_id}/README.md", f"fiche de démonstration demos/{outil_id}/README.md"
-    if outil_id in PREUVES_NON_DEMO:
-        return None
-    for ident in idents_tests(entree.get("preuve", "")):
-        dossier = trouver_dossier(ident, dossiers)
+    if outil_id in DEMOS_PAR_TEST:
+        test, justification = DEMOS_PAR_TEST[outil_id]
+        dossier = trouver_dossier(test, dossiers)
         if dossier:
-            return f"../tests-pratiques/{dossier}/", f"test pratique tests-pratiques/{dossier}/"
+            return f"../tests-pratiques/{dossier}/", f"test pratique tests-pratiques/{dossier}/ ({justification})"
     return None
 
 

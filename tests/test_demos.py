@@ -39,3 +39,10 @@ def test_fiche_conforme(fiche):
     assert liens, "aucun lien vers tests-pratiques/"
     for lien in liens:
         assert (fiche.parent / lien).resolve().exists(), lien
+
+
+@pytest.mark.parametrize("fiche", FICHES, ids=lambda f: f.parent.name)
+def test_resultat_attendu_chiffre(fiche):
+    texte = fiche.read_text(encoding="utf-8")
+    resultat = texte.split("## Résultat attendu", 1)[1].split("\n## ", 1)[0]
+    assert re.search(r"\d", re.sub(r"\]\([^)]*\)|\bT\d+\w*", "", resultat)), "aucun nombre hors identifiants de test"

@@ -255,9 +255,9 @@ C'est `conformite.risque` (`ok`, `vigilance`, `bloquant`). Les filtres de la pag
 
 ## 12. Badge « Implémenté » et fiches de démonstration
 
-- Un outil reçoit le badge « Implémenté » (colonne collègues, filtre du même nom) quand `axes.collegues` vaut « Adopter/Intégrer » **et** qu'une démo existe ; calcul à la génération par `generer_html.py`, rien n'est écrit dans `bilan.json`.
-- Démo = fiche `demos/<id>/README.md` (`<id>` = identifiant du bilan), prioritaire ; sinon le dossier de `tests-pratiques/` d'un test cité dans `preuve` (`T7`, `T13 bis` donne `T13bis-*`, `T10b` donne `T10-*`), trouvé comme dans « Repères publics » (T1 ne prend pas T10).
+- Un outil reçoit le badge « Implémenté » (colonne collègues, filtre du même nom) quand `axes.collegues` vaut « Adopter/Intégrer », que `conformite.risque` ne vaut pas « bloquant » **et** qu'une démo existe ; calcul à la génération par `generer_html.py`, rien n'est écrit dans `bilan.json`.
+- Démo = fiche `demos/<id>/README.md` (`<id>` = identifiant du bilan), prioritaire ; sinon un test pratique **explicitement autorisé** dans `DEMOS_PAR_TEST` (`generer_html.py`, `{id: (test, justification)}`), dont le dossier `tests-pratiques/` existe (T1 ne prend pas T10, T13 ne prend pas T13bis).
 - Le lien est relatif depuis `synthese/veille-agents-code.html` ; le `title` du badge dit s'il vient d'une fiche ou d'un test.
-- Exclusion : `PREUVES_NON_DEMO` (dans `generer_html.py`) retire le badge par test d'un outil dont la preuve cite un test qui ne le mesure pas (seul cas : `skill-creator`, T7 compare des skills de design).
+- Le badge par test n'est jamais déduit de `preuve` : un test cité peut mesurer autre chose, un substitut, ou conclure contre l'outil (revue du 2026-12-20 : 3 cas valables sur 16). N'entre dans `DEMOS_PAR_TEST` qu'un test qui montre l'outil fonctionner, avec sa justification chiffrée (frontend-design T7, diff-cover T4, compaction-brief T16).
 - `demos/MODELE.md` fixe les 7 rubriques obligatoires (Objectif, Public et durée, Prérequis et conformité, Étapes, Résultat attendu, Pièges connus, Pour aller plus loin) ; 60 lignes au plus, commandes PowerShell reprises des tests, « non vérifiée » sinon, résultat chiffré lié au test.
-- `tests/test_demos.py` vérifie les fiches ; `audit_fraicheur.py` avertit (sans erreur) si `demos/<id>/` n'a pas d'outil au bilan ou si l'axe collègues n'est pas « Adopter/Intégrer ».
+- `tests/test_demos.py` vérifie les fiches ; `audit_fraicheur.py` avertit (sans erreur) si `demos/<id>/` n'a pas d'outil au bilan, si l'axe collègues n'est pas « Adopter/Intégrer » ou si le risque est bloquant, et si une entrée de `DEMOS_PAR_TEST` vise un id absent, un test sans dossier ou un outil hors « Adopter/Intégrer ».

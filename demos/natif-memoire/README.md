@@ -35,7 +35,7 @@ Consultants collègues, 15 minutes.
 ## Résultat attendu
 Sur 40 sessions, 4 stories rejouées ([T3](../../tests-pratiques/T3/)) :
 - coût : le `CLAUDE.md` minimal (0,4 k tokens) coûte 3,6 % de moins que l'actuel (2,1 k tokens), intervalle de confiance à 95 % de -8 % à +7 % : aucune différence prouvée ;
-- réussite aux tests cachés : 85,6 % contre 82,8 % ; sans un run aberrant du minimal, 86,0 % contre 85,9 % ;
+- réussite aux tests cachés : actuel 85,6 %, minimal 82,8 % ; sans un run aberrant du minimal, actuel 86,0 %, minimal 85,9 % ;
 - lint propre (ni erreur `ruff` ni fichier à reformater) : 20 runs sur 20 avec le minimal, 12 sur 20 avec l'actuel.
 
 ## Pièges connus

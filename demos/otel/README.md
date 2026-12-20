@@ -26,7 +26,7 @@ Consultants collègues, 15 minutes.
    ```
 3. Lancer une courte session (non vérifiée avec cette invite exacte) :
    ```powershell
-   claude -p "Liste les fichiers du dossier courant." < $null
+   $null | claude -p "Liste les fichiers du dossier courant."
    ```
 4. Normaliser l'export, sans identité ni chemins :
    ```powershell

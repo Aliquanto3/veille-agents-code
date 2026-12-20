@@ -39,6 +39,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I ne met pas le dossier du script dans sys.path
+from generer_html import COLLEGUES_IMPLEMENTE, DEMOS_PAR_TEST, RISQUE_SANS_BADGE, dossiers_tests, trouver_dossier  # noqa: E402
 from licences_spdx import MOTIF_TEXTE_RESTRICTIF, PERMISSIVE, analyser, erreur_spdx  # noqa: E402
 
 RACINE = Path(__file__).resolve().parent.parent
@@ -121,21 +122,39 @@ def ic95_valide(ic: object, score: float) -> bool:
     return isinstance(ic, list) and len(ic) == 2 and all(est_taux(v) for v in ic) and ic[0] <= score <= ic[1]
 
 
-def auditer_demos(racine: Path, outils_bilan: dict, avertissements: list[str]) -> None:
-    """Avertit (jamais d'erreur) pour une fiche `demos/<id>/` sans outil au bilan ou hors « Adopter/Intégrer » collègues."""
+def auditer_demos(racine: Path, outils_bilan: dict, avertissements: list[str], demos_par_test: dict | None = None) -> None:
+    """Avertit (jamais d'erreur) sur les démos du badge « Implémenté ».
+
+    Fiche `demos/<id>/` sans outil au bilan, hors « Adopter/Intégrer » collègues ou à risque bloquant ;
+    entrée de `DEMOS_PAR_TEST` sur un id absent, un test sans dossier ou un outil hors « Adopter/Intégrer ».
+    """
+    demos_par_test = DEMOS_PAR_TEST if demos_par_test is None else demos_par_test
     demos = racine / "demos"
-    if not demos.is_dir():
-        return
-    for dossier in sorted(d for d in demos.iterdir() if d.is_dir()):
+    for dossier in sorted(d for d in demos.iterdir() if d.is_dir()) if demos.is_dir() else []:
         if dossier.name not in outils_bilan:
             avertissements.append(f"demos/{dossier.name}/ : aucun outil de ce nom dans bilan.json")
             continue
-        collegues = (outils_bilan[dossier.name].get("axes") or {}).get("collegues")
-        if collegues != "Adopter/Intégrer":
+        entree = outils_bilan[dossier.name]
+        collegues = (entree.get("axes") or {}).get("collegues")
+        if collegues != COLLEGUES_IMPLEMENTE:
             avertissements.append(f"demos/{dossier.name}/ : axe collègues « {collegues} » au lieu de « Adopter/Intégrer » (pas de badge Implémenté)")
+        if (entree.get("conformite") or {}).get("risque") == RISQUE_SANS_BADGE:
+            avertissements.append(f"demos/{dossier.name}/ : risque de conformité bloquant (pas de badge Implémenté)")
+    dossiers = dossiers_tests(racine)
+    for outil_id, (test, _justification) in sorted(demos_par_test.items()):
+        if outil_id not in outils_bilan:
+            avertissements.append(f"DEMOS_PAR_TEST[{outil_id}] : aucun outil de ce nom dans bilan.json")
+            continue
+        if not trouver_dossier(test, dossiers):
+            avertissements.append(f"DEMOS_PAR_TEST[{outil_id}] : aucun dossier tests-pratiques/ pour {test}")
+        collegues = (outils_bilan[outil_id].get("axes") or {}).get("collegues")
+        if collegues != COLLEGUES_IMPLEMENTE:
+            avertissements.append(f"DEMOS_PAR_TEST[{outil_id}] : axe collègues « {collegues} » au lieu de « Adopter/Intégrer » (pas de badge Implémenté)")
+        if (outils_bilan[outil_id].get("conformite") or {}).get("risque") == RISQUE_SANS_BADGE:
+            avertissements.append(f"DEMOS_PAR_TEST[{outil_id}] : risque de conformité bloquant (pas de badge Implémenté)")
 
 
-def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool, racine: Path = RACINE) -> dict:
+def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool, racine: Path = RACINE, demos_par_test: dict | None = None) -> dict:
     donnees = json.loads((racine / "synthese" / "donnees.json").read_text(encoding="utf-8"))
     bilan = json.loads((racine / "synthese" / "bilan.json").read_text(encoding="utf-8"))
 
@@ -347,7 +366,8 @@ def auditer(seuil_jours: int, seuil_gel: int, verifier_gh: bool, racine: Path = 
                 )
 
     auditer_classements(racine, aujourd_hui, seuil_jours, erreurs, avertissements)
-    auditer_demos(racine, outils_bilan, avertissements)
+    # La liste versionnée vise les tests de ce dépôt : sur une autre racine (fixtures), seulement si on la passe.
+    auditer_demos(racine, outils_bilan, avertissements, demos_par_test if demos_par_test is not None else (DEMOS_PAR_TEST if racine == RACINE else {}))
     return {
         "date_audit": aujourd_hui.isoformat(),
         "date_bilan": date_defaut,
