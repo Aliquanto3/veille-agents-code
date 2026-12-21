@@ -1,0 +1,560 @@
+diff --git a/_bmad-output/implementation-artifacts/spec-4-2-risque-d-entree-en-rouge.md b/_bmad-output/implementation-artifacts/spec-4-2-risque-d-entree-en-rouge.md
+new file mode 100644
+index 0000000..2311ae6
+--- /dev/null
++++ b/_bmad-output/implementation-artifacts/spec-4-2-risque-d-entree-en-rouge.md
+@@ -0,0 +1,15 @@
++---
++title: 'Story 4.2 : Risque d''entrée en rouge'
++type: 'feature'
++status: 'review'
++---
++
++## Intent
++
++FR-21 : prévenir le Pilote qu'une Entité non rouge risque de franchir un seuil rouge dans les 5 Jours ouvrés (H-8).
++`risques_entree_rouge(indicateurs, meteo, grille, parametres)` (`domaine/prevision/risque.py`) : régression linéaire exacte (`Fraction`) sur les 10 derniers Jours ouvrés d'IND-1, IND-3, IND-4, projetée de 1 à 5 Jours ouvrés ; un `RisqueEntreeRouge` (+ valeur projetée, `RisqueProjete`) par indicateur dont une projection déclenche la règle rouge ; indicateurs écartés (non évaluable, historique < 2 JO, inactif ou sans seuil rouge) restitués avec motif dans `exclus`. `avancer` et `declenche` mutualisés dans `domaine/prevision/commun.py` (AD-18), utilisés par la Baseline sans changement de comportement.
++
++## Reports
++
++- La valeur projetée n'a pas de champ dans le contrat gelé `RisqueEntreeRouge` : sa publication dans `previsions.json` exige contrats-v2.
++- H-8 (`ParametresRisque`, 10/5) hors configuration (`contrats/config.py` gelé) jusqu'au branchement de l'étape `prevision` (L5).
+diff --git a/src/usine/domaine/prevision/baseline.py b/src/usine/domaine/prevision/baseline.py
+index 31d6702..f30875b 100644
+--- a/src/usine/domaine/prevision/baseline.py
++++ b/src/usine/domaine/prevision/baseline.py
+@@ -40,6 +40,7 @@ from usine.contrats.prevision import (
+     StatutPrevision,
+ )
+ from usine.contrats.schemas import valider
++from usine.domaine.prevision.commun import avancer, declenche
+ 
+ STOCK = "stock"
+ ENTREES = "entrees"
+@@ -131,8 +132,7 @@ def prevoir_sortie(
+ 
+     regle = next(r for r in meteo.regles if r.code is CodeIndicateur.ind_1)
+     seuil = Fraction(regle.seuil_numerateur, regle.seuil_denominateur)
+-    rouge = stock >= seuil if regle.operateur is Operateur.superieur_ou_egal else stock > seuil
+-    if not rouge:
++    if not declenche(Fraction(stock), regle.operateur, seuil):
+         raise UsineErreur(
+             f"Baseline {entite} : stock {stock} à {meteo.date_arrete.isoformat()} ne déclenche"
+             f" pas la règle IND-1 rouge {regle.operateur} {seuil}"
+@@ -152,7 +152,7 @@ def prevoir_sortie(
+         return prevision(StatutPrevision.pas_de_sortie_projetee, probabilite)
+ 
+     def date_pour(w: Fraction) -> date:
+-        return _avancer(meteo.date_arrete, jours_a_la_sortie(w))
++        return avancer(meteo.date_arrete, jours_a_la_sortie(w))
+ 
+     triees = sorted(velocites)
+     optimiste = max(_centile(triees, Fraction(3, 4)), velocite)
+@@ -220,13 +220,6 @@ def _jours_a_la_sortie(stock: int, seuil: Fraction, operateur: Operateur, w: Fra
+     return max(t, 1)
+ 
+ 
+-def _avancer(jour: date, n: int) -> date:
+-    """`jour` avancé de `n` Jours ouvrés."""
+-    for _ in range(n):
+-        jour = jour_ouvre_suivant(jour)
+-    return jour
+-
+-
+ def _centile(triees: Sequence[Fraction], p: Fraction) -> Fraction:
+     """Centile `p` par interpolation linéaire exacte (« type 7 ») de valeurs triées."""
+     h = (len(triees) - 1) * p
+diff --git a/src/usine/domaine/prevision/commun.py b/src/usine/domaine/prevision/commun.py
+new file mode 100644
+index 0000000..01bd8b3
+--- /dev/null
++++ b/src/usine/domaine/prevision/commun.py
+@@ -0,0 +1,23 @@
++"""Primitives communes de la prévision (AD-18 : une seule implémentation par calcul).
++
++Avance en Jours ouvrés et test de déclenchement d'un seuil, partagés par la Baseline
++(FR-20) et le risque d'entrée en rouge (FR-21).
++"""
++
++from datetime import date
++from fractions import Fraction
++
++from usine.contrats.calendrier import jour_ouvre_suivant
++from usine.contrats.meteo import Operateur
++
++
++def avancer(jour: date, n: int) -> date:
++    """`jour` avancé de `n` Jours ouvrés."""
++    for _ in range(n):
++        jour = jour_ouvre_suivant(jour)
++    return jour
++
++
++def declenche(valeur: Fraction, operateur: Operateur, seuil: Fraction) -> bool:
++    """Vrai si `valeur` déclenche la règle (`>=` : au moins le seuil ; `>` : au-dessus)."""
++    return valeur >= seuil if operateur is Operateur.superieur_ou_egal else valeur > seuil
+diff --git a/src/usine/domaine/prevision/risque.py b/src/usine/domaine/prevision/risque.py
+new file mode 100644
+index 0000000..b150381
+--- /dev/null
++++ b/src/usine/domaine/prevision/risque.py
+@@ -0,0 +1,173 @@
++"""Risque d'entrée en rouge (FR-21, AD-9, AD-18, addendum PRD § E, H-8).
++
++Fonction pure et déterministe, sans horloge ni hasard, en nombres exacts (`Fraction`). Pour
++une Entité non rouge, régression linéaire (moindres carrés) sur les `fenetre` derniers Jours
++ouvrés d'IND-1, IND-3 et IND-4, projetée de 1 à `horizon` Jours ouvrés après D. Un
++`RisqueEntreeRouge` est émis pour chaque indicateur dont une projection déclenche sa règle
++rouge ; les indicateurs écartés sont restitués avec leur motif.
++
++La valeur projetée n'a pas de champ dans le contrat gelé : elle est rendue à côté
++(`RisqueProjete`).
++"""
++
++from dataclasses import dataclass
++from datetime import date
++from fractions import Fraction
++from typing import Any
++
++import polars as pl
++
++from usine.contrats.calcul import SCHEMA_INDICATEUR, StatutIndicateur
++from usine.contrats.calendrier import est_jour_ouvre, jour_ouvre_suivant
++from usine.contrats.config import GrilleMeteo
++from usine.contrats.erreurs import UsineErreur
++from usine.contrats.meteo import CodeIndicateur, Couleur, MeteoEntite
++from usine.contrats.prevision import RisqueEntreeRouge
++from usine.contrats.schemas import valider
++from usine.domaine.prevision.commun import avancer, declenche
++
++PROJETES = (CodeIndicateur.ind_1, CodeIndicateur.ind_3, CodeIndicateur.ind_4)
++
++
++@dataclass(frozen=True)
++class ParametresRisque:
++    """Paramètres H-8 du risque, en Jours ouvrés (chacun entier ≥ 1)."""
++
++    fenetre: int = 10
++    horizon: int = 5
++
++    def __post_init__(self) -> None:
++        for nom in ("fenetre", "horizon"):
++            valeur = getattr(self, nom)
++            if type(valeur) is not int or valeur < 1:
++                raise UsineErreur(
++                    f"Risque : paramètre {nom} invalide {valeur!r} (entier ≥ 1 attendu)"
++                )
++
++
++@dataclass(frozen=True)
++class RisqueProjete:
++    """Un `RisqueEntreeRouge` et la valeur projetée à la date de franchissement."""
++
++    risque: RisqueEntreeRouge
++    valeur_projetee: Fraction
++
++
++@dataclass(frozen=True)
++class IndicateurExclu:
++    """Indicateur écarté de la projection, avec son motif."""
++
++    code: CodeIndicateur
++    motif: str
++
++
++@dataclass(frozen=True)
++class ResultatRisque:
++    """Risques émis et indicateurs exclus, dans l'ordre de `CodeIndicateur`."""
++
++    risques: tuple[RisqueProjete, ...]
++    exclus: tuple[IndicateurExclu, ...]
++
++
++def risques_entree_rouge(
++    indicateurs: pl.DataFrame,
++    meteo: MeteoEntite,
++    grille: GrilleMeteo,
++    parametres: ParametresRisque = ParametresRisque(),  # noqa: B008 (dataclass gelée)
++) -> ResultatRisque:
++    """Risques d'entrée en rouge de `meteo.entite` à `meteo.date_arrete` (non rouge).
++
++    `indicateurs` suit `SCHEMA_INDICATEUR` ; seules les lignes de l'Entité datées au plus D
++    sont lues. Lève une `UsineErreur` nommant l'Entité si la Météo est rouge ou si la table
++    est invalide.
++    """
++    entite, arrete = meteo.entite, meteo.date_arrete
++    if meteo.couleur is Couleur.rouge:
++        raise UsineErreur(f"Risque {entite} : Météo rouge, Entité non rouge attendue")
++    try:
++        table = valider(indicateurs, SCHEMA_INDICATEUR)
++    except UsineErreur as exc:
++        raise UsineErreur(f"Risque {entite} : {exc}") from exc
++    lignes = table.filter((pl.col("entite") == entite) & (pl.col("date") <= arrete)).to_dicts()
++    risques: list[RisqueProjete] = []
++    exclus: list[IndicateurExclu] = []
++    for code in CodeIndicateur:
++        if code not in PROJETES:
++            continue
++        regle = grille.indicateurs.get(code)
++        seuil_rouge = regle.seuils.get(Couleur.rouge) if regle is not None else None
++        if regle is None or not regle.active or seuil_rouge is None:
++            exclus.append(IndicateurExclu(code, "indicateur inactif ou sans seuil rouge"))
++            continue
++        operateur, seuil = seuil_rouge
++        serie = _serie(lignes, code, meteo, parametres.fenetre)
++        if isinstance(serie, str):
++            exclus.append(IndicateurExclu(code, serie))
++            continue
++        n = len(serie)
++        x_moy = Fraction(n - 1, 2)
++        y_moy = sum(serie, Fraction(0)) / n
++        var = sum(((Fraction(x) - x_moy) ** 2 for x in range(n)), Fraction(0))
++        pente = sum((x - x_moy) * (y - y_moy) for x, y in enumerate(serie)) / var
++        ordonnee = y_moy - pente * x_moy
++        for h in range(1, parametres.horizon + 1):
++            projetee = ordonnee + pente * (n - 1 + h)
++            if declenche(projetee, operateur, seuil):
++                courante = serie[-1]
++                risques.append(
++                    RisqueProjete(
++                        RisqueEntreeRouge(
++                            date_arrete=arrete,
++                            entite=entite,
++                            indicateur=code,
++                            date_franchissement_estimee=avancer(arrete, h),
++                            horizon_jours_ouvres=parametres.horizon,
++                            numerateur=courante.numerator,
++                            denominateur=courante.denominator,
++                            seuil_numerateur=seuil.numerator,
++                            seuil_denominateur=seuil.denominator,
++                            version_grille=meteo.version_grille,
++                        ),
++                        projetee,
++                    )
++                )
++                break
++    return ResultatRisque(tuple(risques), tuple(exclus))
++
++
++def _serie(
++    lignes: list[dict[str, Any]], code: CodeIndicateur, meteo: MeteoEntite, fenetre: int
++) -> list[Fraction] | str:
++    """Valeurs des `fenetre` derniers Jours ouvrés, ou motif d'exclusion (`str`)."""
++    entite, arrete = meteo.entite, meteo.date_arrete
++    propres = sorted((r for r in lignes if r["code"] == code), key=lambda r: r["date"])
++    precedent: date | None = None
++    for ligne in propres:
++        jour: date = ligne["date"]
++        if not est_jour_ouvre(jour):
++            raise UsineErreur(f"Risque {entite} : {jour.isoformat()} n'est pas un Jour ouvré")
++        if precedent == jour:
++            raise UsineErreur(f"Risque {entite} : {code} date {jour.isoformat()} en double")
++        if precedent is not None and jour_ouvre_suivant(precedent) != jour:
++            raise UsineErreur(
++                f"Risque {entite} : {code} trou de Jours ouvrés entre"
++                f" {precedent.isoformat()} et {jour.isoformat()}"
++            )
++        precedent = jour
++    if precedent != arrete:
++        raise UsineErreur(
++            f"Risque {entite} : {code} absent à la Date d'arrêté {arrete.isoformat()}"
++        )
++    valeurs: list[Fraction] = []
++    for ligne in propres[-fenetre:]:
++        if ligne["statut"] == StatutIndicateur.non_evaluable:
++            return f"non évaluable dès le {ligne['date'].isoformat()} : {ligne['motif']}"
++        if ligne["denominateur"] <= 0:
++            raise UsineErreur(
++                f"Risque {entite} : {code} dénominateur {ligne['denominateur']} invalide"
++                f" le {ligne['date'].isoformat()}"
++            )
++        valeurs.append(Fraction(ligne["numerateur"], ligne["denominateur"]))
++    if len(valeurs) < 2:
++        return "historique insuffisant"
++    return valeurs
+diff --git a/tests/unit/domaine/prevision/test_risque.py b/tests/unit/domaine/prevision/test_risque.py
+new file mode 100644
+index 0000000..12e7c0e
+--- /dev/null
++++ b/tests/unit/domaine/prevision/test_risque.py
+@@ -0,0 +1,280 @@
++"""Tests du risque d'entrée en rouge (Story 4.2, FR-21, H-8) : valeurs calculées à la main."""
++
++import re
++from collections.abc import Mapping, Sequence
++from datetime import date
++from fractions import Fraction
++from pathlib import Path
++from typing import Any
++
++import polars as pl
++import pytest
++import yaml
++
++from usine.contrats.calcul import SCHEMA_INDICATEUR
++from usine.contrats.calendrier import jour_ouvre_precedent, jours_ouvres
++from usine.contrats.config import GrilleMeteo
++from usine.contrats.erreurs import UsineErreur
++from usine.contrats.meteo import (
++    CodeIndicateur,
++    Couleur,
++    MeteoEntite,
++    Operateur,
++    RegleDeclenchante,
++)
++from usine.contrats.schemas import valider
++from usine.domaine.prevision import risque
++from usine.domaine.prevision.risque import (
++    IndicateurExclu,
++    ParametresRisque,
++    risques_entree_rouge,
++)
++
++RACINE = Path(__file__).resolve().parents[4]
++D = date(2026, 10, 9)
++ENTITE = "ENT-A"
++VERSION = "grille-test"
++IND_1, IND_3, IND_4 = CodeIndicateur.ind_1, CodeIndicateur.ind_3, CodeIndicateur.ind_4
++Series = Mapping[CodeIndicateur, Sequence[int | tuple[int, int]]]
++STABLE: Series = {IND_1: [0] * 10, IND_3: [0] * 10, IND_4: [0] * 10}
++
++
++def _grille(**modifs: dict[str, Any]) -> GrilleMeteo:
++    donnees: dict[str, Any] = yaml.safe_load(
++        (RACINE / "config" / "grille_meteo.yaml").read_text(encoding="utf-8")
++    )
++    for code, valeurs in modifs.items():
++        donnees["indicateurs"][code.replace("_", "-")].update(valeurs)
++    return GrilleMeteo.model_validate(donnees)
++
++
++def _meteo(couleur: Couleur = Couleur.orange) -> MeteoEntite:
++    regles = (
++        ()
++        if couleur is Couleur.vert
++        else (
++            RegleDeclenchante(
++                code=CodeIndicateur.ind_2,
++                couleur=couleur,
++                operateur=Operateur.superieur_ou_egal,
++                numerateur=1,
++                denominateur=1,
++                seuil_numerateur=1,
++                seuil_denominateur=1,
++                tickets_en_cause=(),
++            ),
++        )
++    )
++    return MeteoEntite(
++        date_arrete=D, entite=ENTITE, couleur=couleur, regles=regles, version_grille=VERSION
++    )
++
++
++def _table(
++    series: Series,
++    entite: str = ENTITE,
++    fin: date = D,
++    non_evaluables: dict[CodeIndicateur, dict[int, str]] | None = None,
++) -> pl.DataFrame:
++    lignes = []
++    for code, valeurs in series.items():
++        jours = jours_ouvres(jour_ouvre_precedent(fin, len(valeurs) - 1), fin)
++        for i, (jour, v) in enumerate(zip(jours, valeurs, strict=True)):
++            num, den = v if isinstance(v, tuple) else (v, 100 if code is IND_4 else 1)
++            motif = (non_evaluables or {}).get(code, {}).get(i)
++            lignes.append(
++                {
++                    "date": jour,
++                    "entite": entite,
++                    "code": code.value,
++                    "statut": "non_evaluable" if motif else "evalue",
++                    "motif": motif or "",
++                    "numerateur": 0 if motif else num,
++                    "denominateur": 0 if motif else den,
++                    "couleur": "vert",
++                }
++            )
++    return valider(pl.DataFrame(lignes, schema=dict(SCHEMA_INDICATEUR.colonnes)), SCHEMA_INDICATEUR)
++
++
++def test_franchissement_ind_3() -> None:
++    table = _table({**STABLE, IND_3: list(range(10, 20))})
++    resultat = risques_entree_rouge(table, _meteo(), _grille())
++    assert len(resultat.risques) == 1
++    r = resultat.risques[0]
++    assert r.valeur_projetee == Fraction(20)
++    c = r.risque
++    assert c.indicateur is IND_3
++    assert c.date_franchissement_estimee == date(2026, 10, 12)
++    assert (c.numerateur, c.denominateur) == (19, 1)
++    assert (c.seuil_numerateur, c.seuil_denominateur) == (20, 1)
++    assert c.horizon_jours_ouvres == 5
++    assert c.date_arrete == D
++    assert c.entite == ENTITE
++    assert c.version_grille == VERSION
++    assert resultat.exclus == ()
++
++
++def test_tendance_non_lineaire_ind_1() -> None:
++    table = _table({**STABLE, IND_1: [0, 0, 0, 0, 0, 1, 1, 1, 2, 2]})
++    resultat = risques_entree_rouge(table, _meteo(), _grille())
++    (r,) = resultat.risques
++    assert r.risque.indicateur is IND_1
++    assert r.valeur_projetee == Fraction(101, 33)
++    assert r.risque.date_franchissement_estimee == date(2026, 10, 16)
++    assert (r.risque.numerateur, r.risque.denominateur) == (2, 1)
++    # h = 4 reste sous le seuil : avec un horizon de 4, aucun risque.
++    court = risques_entree_rouge(table, _meteo(), _grille(), ParametresRisque(horizon=4))
++    assert court.risques == ()
++
++
++def test_hausse_insuffisante_ind_4() -> None:
++    table = _table({**STABLE, IND_4: list(range(5, 15))})
++    assert risques_entree_rouge(table, _meteo(), _grille()).risques == ()
++    # Avec un horizon de 6, 20/100 atteint le seuil 1/5 à h = 6.
++    (r,) = risques_entree_rouge(table, _meteo(), _grille(), ParametresRisque(horizon=6)).risques
++    assert r.valeur_projetee == Fraction(1, 5)
++    assert (r.risque.numerateur, r.risque.denominateur) == (7, 50)
++    assert (r.risque.seuil_numerateur, r.risque.seuil_denominateur) == (1, 5)
++
++
++def test_stable_ou_en_baisse() -> None:
++    table = _table({IND_1: [2] * 10, IND_3: list(range(19, 9, -1)), IND_4: [19] * 10})
++    resultat = risques_entree_rouge(table, _meteo(), _grille())
++    assert resultat.risques == ()
++    assert resultat.exclus == ()
++
++
++def test_ind_4_non_evaluable_en_partie() -> None:
++    table = _table(
++        {IND_1: [0, 0, 0, 0, 0, 1, 1, 1, 2, 2], IND_3: list(range(10, 20)), IND_4: [0] * 10},
++        non_evaluables={IND_4: {3: "aucun ticket"}},
++    )
++    resultat = risques_entree_rouge(table, _meteo(), _grille())
++    assert [r.risque.indicateur for r in resultat.risques] == [IND_1, IND_3]
++    (exclu,) = resultat.exclus
++    assert exclu == IndicateurExclu(IND_4, "non évaluable dès le 2026-10-01 : aucun ticket")
++    assert exclu.code is IND_4
++
++
++def test_historique_court() -> None:
++    seul = _table({IND_1: [0] * 10, IND_3: [0] * 10, IND_4: [5]})
++    resultat = risques_entree_rouge(seul, _meteo(), _grille())
++    assert resultat.exclus == (IndicateurExclu(IND_4, "historique insuffisant"),)
++    # 2 à 9 JO : régression sur les JO présents (IND-3 = 18, 19 → 20 à h = 1).
++    court = _table({IND_1: [0] * 10, IND_3: [18, 19], IND_4: [0] * 10})
++    (r,) = risques_entree_rouge(court, _meteo(), _grille()).risques
++    assert r.risque.indicateur is IND_3
++    assert r.valeur_projetee == Fraction(20)
++
++
++def test_fenetre_limitee_aux_derniers_jours() -> None:
++    # Les 10 derniers JO sont constants ; les plus anciens montent mais sont hors fenêtre.
++    table = _table({**STABLE, IND_3: [0, 5, 10, 15, *([0] * 10)]})
++    assert risques_entree_rouge(table, _meteo(), _grille()).risques == ()
++
++
++def test_indicateur_inactif_ou_sans_seuil_rouge() -> None:
++    table = _table({**STABLE, IND_3: list(range(10, 20))})
++    inactif = _grille(IND_3={"active": False})
++    resultat = risques_entree_rouge(table, _meteo(), inactif)
++    assert resultat.risques == ()
++    assert resultat.exclus == (IndicateurExclu(IND_3, "indicateur inactif ou sans seuil rouge"),)
++    sans_rouge = _grille(IND_3={"seuils": {"orange": ">= 15"}})
++    assert risques_entree_rouge(table, _meteo(), sans_rouge).exclus == resultat.exclus
++    # Sans lecture de la table : l'indicateur exclu peut être absent.
++    sans_ind_3 = _table({IND_1: [0] * 10, IND_4: [0] * 10})
++    assert risques_entree_rouge(sans_ind_3, _meteo(), inactif).exclus == resultat.exclus
++
++
++def test_operateur_strict() -> None:
++    table = _table({**STABLE, IND_3: list(range(10, 20))})
++    grille = _grille(IND_3={"seuils": {"rouge": "> 24"}})
++    assert risques_entree_rouge(table, _meteo(), grille).risques == ()
++
++
++def test_ordre_des_indicateurs() -> None:
++    table = _table({IND_4: list(range(10, 20)), IND_3: list(range(10, 20)), IND_1: [0] * 10})
++    resultat = risques_entree_rouge(table, _meteo(), _grille())
++    assert [r.risque.indicateur for r in resultat.risques] == [IND_3, IND_4]
++
++
++def test_lignes_posterieures_et_autres_entites_ignorees() -> None:
++    base = _table({**STABLE, IND_3: list(range(10, 20))})
++    autre = _table({**STABLE, IND_3: [100] * 10}, entite="ENT-B")
++    apres = _table({IND_3: [0] * 3}, fin=date(2026, 10, 14))
++    complet = pl.concat([base, autre, apres])
++    assert risques_entree_rouge(complet, _meteo(), _grille()) == risques_entree_rouge(
++        base, _meteo(), _grille()
++    )
++
++
++def test_entrees_invalides() -> None:
++    bonne = _table(STABLE)
++    with pytest.raises(UsineErreur, match=f"{ENTITE}.*rouge"):
++        risques_entree_rouge(bonne, _meteo(Couleur.rouge), _grille())
++    absente = _table(STABLE, fin=jour_ouvre_precedent(D))
++    with pytest.raises(UsineErreur, match=f"{ENTITE}.*IND-1.*absent"):
++        risques_entree_rouge(absente, _meteo(), _grille())
++    trou = bonne.filter(~((pl.col("code") == "IND-3") & (pl.col("date") == date(2026, 10, 5))))
++    with pytest.raises(UsineErreur, match=f"{ENTITE}.*IND-3.*trou"):
++        risques_entree_rouge(trou, _meteo(), _grille())
++    doublon = pl.concat([bonne, bonne.filter(pl.col("code") == "IND-1")])
++    with pytest.raises(UsineErreur, match=f"{ENTITE}.*IND-1.*double"):
++        risques_entree_rouge(doublon, _meteo(), _grille())
++    samedi = bonne.with_columns(
++        pl.when((pl.col("code") == "IND-4") & (pl.col("date") == date(2026, 10, 2)))
++        .then(date(2026, 10, 3))
++        .otherwise(pl.col("date"))
++        .alias("date")
++    )
++    with pytest.raises(UsineErreur, match=f"{ENTITE}.*pas un Jour ouvré"):
++        risques_entree_rouge(samedi, _meteo(), _grille())
++    zero = bonne.with_columns(
++        pl.when((pl.col("code") == "IND-4") & (pl.col("date") == D))
++        .then(0)
++        .otherwise(pl.col("denominateur"))
++        .alias("denominateur")
++    )
++    with pytest.raises(UsineErreur, match=f"{ENTITE}.*IND-4.*dénominateur 0"):
++        risques_entree_rouge(zero, _meteo(), _grille())
++
++
++@pytest.mark.parametrize("nom", ["fenetre", "horizon"])
++@pytest.mark.parametrize("valeur", [0, -1, 2.5])
++def test_parametres_invalides(nom: str, valeur: object) -> None:
++    with pytest.raises(UsineErreur, match=f"paramètre {nom} invalide"):
++        ParametresRisque(**{nom: valeur})  # type: ignore[arg-type]
++
++
++def test_parametres_par_defaut() -> None:
++    assert (ParametresRisque().fenetre, ParametresRisque().horizon) == (10, 5)
++
++
++def test_deterministe_et_table_non_mutee() -> None:
++    table = _table({**STABLE, IND_3: list(range(10, 20))})
++    copie = table.clone()
++    assert risques_entree_rouge(table, _meteo(), _grille()) == risques_entree_rouge(
++        table, _meteo(), _grille()
++    )
++    assert table.equals(copie)
++
++
++def test_sans_horloge_ni_hasard() -> None:
++    source = Path(risque.__file__).read_text(encoding="utf-8")
++    for interdit in ("now(", "today(", "random"):
++        assert interdit not in source
++
++
++def test_avancer_unique_dans_commun() -> None:
++    motif = re.compile(r"^\s*def\s+_?(avancer|declenche)\s*\(")
++    definitions = [
++        f"{chemin.name}:{ligne.strip()}"
++        for chemin in sorted((RACINE / "src/usine/domaine/prevision").glob("*.py"))
++        for ligne in chemin.read_text(encoding="utf-8").splitlines()
++        if motif.match(ligne)
++    ]
++    assert definitions == [
++        "commun.py:def avancer(jour: date, n: int) -> date:",
++        "commun.py:def declenche(valeur: Fraction, operateur: Operateur, seuil: Fraction) -> bool:",
++    ]
