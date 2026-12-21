@@ -149,7 +149,7 @@ Les `SKILL.md` de Chisle et de caveman sont identiques sur `main` au 2026-12-21.
 - **Statistiques** : coût et sortie en somme des médianes par story, comme T23. Les IC viennent d'un bootstrap stratifié par story, 10 000 tirages, avec rééchantillonnage des répétitions de chaque bras dans chaque story. Ils ne valent que pour ces 4 stories (réserve de T3).
 - **Plafond** : 1 $ par run (`--max-budget-usd`), arrêt à 34 $ cumulés, phase 0 comprise. Vérifié avant chaque lancement, en comptant 1 $ pour chaque run en cours.
 
-## Exécution en parallèle (proposée le 2026-12-21, à la demande d'Anaël)
+## Exécution en parallèle (demandée et validée par Anaël le 2026-12-21)
 Objectif : finir la phase 1 en 4 à 5 h au lieu d'environ 7 h.
 
 **Constat** : T23 tournait déjà deux runs à la fois. Le runner `t23.py` lance ses lots par `--max 2`, et ses 48 runs et 3 rejeux ont tenu de 17:21 à 21:21, dont 146 min avec deux runs en même temps (lu dans `T23-contexte-fixe/donnees/runs.jsonl`). Les durées citées ici (s64 : 18 min médianes ; les trois autres stories : 3,3 min) ont donc été mesurées sous cette charge. La « série » de la première version de ce protocole était une erreur d'estimation.
@@ -231,7 +231,7 @@ Sinon :
    - Ce que le test mesure : le texte de la skill copié dans la consigne `dev-story` du kit, avec la mention de licence MIT. Le plugin n'est pas installé.
    - Conséquences : pas de hook tiers, pas d'injection dans `reviewer` ni `second-avis`, pas de vérification de mise à jour vers npm. En contrepartie, une mise à jour de la skill ne nous arrive pas d'elle-même.
    - **Recommandation : oui**, c'est la seule voie que le test valide.
-4. **Faire tourner deux runs à la fois** (demande d'Anaël du 2026-12-21 : finir en 4 à 5 h).
+4. ~~**Faire tourner deux runs à la fois**~~ **Validé par Anaël le 2026-12-21 : option a (deux à la fois, s64 en tête).**
    - Contexte : T23 tournait déjà ainsi, et ses durées ont été mesurées sous cette charge. L'estimation de 7 h supposait à tort une série.
    - Options :
      - **a.** deux à la fois, s64 en tête : environ 4 à 4,5 h. Même charge que T23, et la limite de `PLAN.md` est respectée ;
