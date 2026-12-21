@@ -127,7 +127,7 @@ Les `SKILL.md` de Chisle et de caveman sont identiques sur `main` au 2026-12-21.
   Un score de tests cachés plus bas sur un seul run n'est pas un critère d'arrêt : c'est du bruit.
 
 ## Phase 1 : mesure (≤ 32,50 $)
-- **Plan** : 4 stories × 5 répétitions × 3 bras = 60 runs, en série. L'ordre des trois bras est tiré au sort pour chaque paire (story, répétition), réserve de T19. Plafond de 2 700 s par run, leçon des runs coupés de T23.
+- **Plan** : 4 stories × 5 répétitions × 3 bras = 60 runs, **deux à la fois** (voir « Exécution en parallèle »). L'ordre des trois bras est tiré au sort pour chaque paire (story, répétition), réserve de T19. Plafond de 2 700 s par run, leçon des runs coupés de T23.
 - **Puissance** : deux comparaisons (P contre A, C contre A), donc des IC à 97,5 % (Bonferroni). Avec 20 runs par bras :
   - sur le coût (σ = 0,12), on détecte un écart d'environ −11 % (puissance 80 %) ;
   - sur les tokens de sortie (σ = 0,14), un écart d'environ −13 %.
@@ -140,13 +140,48 @@ Les `SKILL.md` de Chisle et de caveman sont identiques sur `main` au 2026-12-21.
   - lignes ajoutées et supprimées, dans le code et dans les tests ;
   - nombre de fonctions de test ajoutées ;
   - tours, pic de contexte, durée ;
+  - runs qui ont tourné en même temps, charge du poste (processeur, mémoire libre) ;
   - tests cachés, avec le nom de chaque test en échec ;
   - lint (ruff), déclenchements et échecs du contrôle rapide ;
   - rapport final exploitable : statut et SHA présents ;
   - refus de permission.
 - **Analyse des échecs nouveaux** : un test caché qui échoue dans au moins 2 runs d'un bras skill et passe dans au moins 4 runs de A est relu dans le diff. On le classe en « exigence oubliée » (le risque visé), « autre défaut » ou « banc ». Lecture humaine assistée, sans appel payant.
 - **Statistiques** : coût et sortie en somme des médianes par story, comme T23. Les IC viennent d'un bootstrap stratifié par story, 10 000 tirages, avec rééchantillonnage des répétitions de chaque bras dans chaque story. Ils ne valent que pour ces 4 stories (réserve de T3).
-- **Plafond** : 1 $ par run (`--max-budget-usd`), arrêt à 34 $ cumulés, phase 0 comprise, vérifié avant chaque run.
+- **Plafond** : 1 $ par run (`--max-budget-usd`), arrêt à 34 $ cumulés, phase 0 comprise. Vérifié avant chaque lancement, en comptant 1 $ pour chaque run en cours.
+
+## Exécution en parallèle (proposée le 2026-12-21, à la demande d'Anaël)
+Objectif : finir la phase 1 en 4 à 5 h au lieu d'environ 7 h.
+
+**Constat** : T23 tournait déjà deux runs à la fois. Le runner `t23.py` lance ses lots par `--max 2`, et ses 48 runs et 3 rejeux ont tenu de 17:21 à 21:21, dont 146 min avec deux runs en même temps (lu dans `T23-contexte-fixe/donnees/runs.jsonl`). Les durées citées ici (s64 : 18 min médianes ; les trois autres stories : 3,3 min) ont donc été mesurées sous cette charge. La « série » de la première version de ce protocole était une erreur d'estimation.
+
+**Montage proposé** :
+- **Deux runs à la fois**, pas plus. C'est la limite du tableau `PLAN.md` (« au plus 2 sessions `claude -p` à la fois par test »), et c'est la charge sous laquelle T23 a été mesuré : les durées restent comparables.
+- **File triée par durée attendue** : les 5 blocs de s64 (15 runs) partent d'abord, puis les 15 blocs des trois autres stories, mélangés au hasard. Un bloc = une paire (story, répétition), avec ses trois bras dans l'ordre tiré au sort. Les runs longs ne restent donc pas seuls en fin de lot, comme dans la dernière heure de T23. Chaque travailleur prend le run suivant dès qu'il se libère, donc deux runs d'un même bloc peuvent tourner ensemble.
+- **Isolement**, comme T23 :
+  - une copie du projet par run (`C:\Users\Utilisateur\banc-t25\rejeu\<id>`), avec son propre `.venv` ;
+  - un identifiant de session par run ;
+  - un seul écrivain pour `donnees/runs.jsonl` (verrou du runner) ;
+  - le cache de `uv`, partagé, est protégé par ses propres verrous.
+- **Rien dans la consigne de l'agent ne parle de parallélisme.** La consigne `dev-story` fait sauter la suite complète « si le prompt signale un run parallèle » : il ne faut pas changer le comportement mesuré.
+- **Équilibre entre bras** : le runner relève, pour chaque run, les runs qui tournent en même temps et, toutes les 30 s, l'usage du processeur et la mémoire libre. Le rapport donne, par bras, la part du temps passée à deux et la durée médiane. Les deux bras d'une comparaison doivent rester à 10 points près sur cette part. Sinon, la durée n'est pas interprétée. Le coût, les tokens et les tests cachés ne dépendent pas de la charge, sauf par les runs coupés.
+- **Repli sur un run à la fois**, consigné dans `resultats.md`, si l'un de ces cas se produit :
+  - mémoire libre sous 3 Go pendant plus de 5 min ;
+  - échec du banc lié à la concurrence (fichier verrouillé, collision de dossier, port pris) ;
+  - deux runs coupés à 2 700 s.
+
+  Un run coupé est rejoué, comme en T23.
+- **Contrôle en phase 0, sans surcoût** : les deux runs complets de s78 (P et C) sont lancés ensemble. On vérifie qu'aucun fichier n'est partagé entre leurs copies, et que leurs tests cachés et leur contrôle rapide tournent normalement.
+- **Pendant le lot** : pas d'autre travail lourd sur le poste (E2E ou suite complète d'un autre projet). Sinon, l'heure est notée.
+
+**Durée estimée de la phase 1** (temps d'agent : 15 × 18 min + 45 × 3,3 min ≈ 7 h, plus environ 1 min de préparation et de tests cachés par run) :
+
+| Exécution | Durée estimée | Remarque |
+|---|---|---|
+| Un run à la fois | environ 8 h | — |
+| **Deux à la fois, s64 en tête** | **environ 4 à 4,5 h** | **proposée** : même charge que T23 |
+| Trois à la fois | environ 3 à 3,5 h | dépasse la limite de `PLAN.md` ; trois suites de s64 en même temps chargent le processeur, d'où un risque de runs coupés et des durées non comparables à T23 |
+
+La phase 0 ajoute environ 15 min, et l'analyse se fait après. Le budget ne change pas : le même nombre de runs, au même prix.
 
 ## Critère fixé avant les runs
 On retient une skill X (P ou C) si toutes ces conditions sont réunies :
@@ -172,7 +207,7 @@ Sinon :
   - 40 runs P et C entre 0,41 $ (à −20 %) et 0,51 $, soit 16 à 20 $ ;
   - total : 26 à 31 $.
 - **Plafond total : 34 $**, en estimation client (`total_cost_usd`). Les runs passent par l'abonnement : ils consomment du quota, rien n'est facturé.
-- Durée : environ 7 h en série. Les 15 runs de s64 prennent environ 17 min chacun, les 45 autres environ 3,5 min.
+- Durée : environ 4 à 4,5 h pour la phase 1, avec deux runs à la fois (voir « Exécution en parallèle »).
 
 ## Garde-fous
 - Rien n'est installé : pas de plugin, pas de `npx`, pas de marketplace, pas de skill dans `~/.claude`. Aucun hook ni script des trois dépôts n'est exécuté. Seul le texte des `SKILL.md` est copié dans les consignes du banc, avec la mention de licence.
@@ -184,7 +219,7 @@ Sinon :
 1. ~~**Valider le test et son budget.**~~ **Validé par Anaël le 2026-12-21 : option a.**
    - Contexte : la sortie pèse 39 % du coût d'une story sur le banc, et c'est surtout du code. Les deux candidats sérieux promettent d'en écrire moins, mais aucun banc publié ne les mesure avec les tests et le lint de l'agent.
    - Options :
-     - **a.** 3 bras (témoin, ponytail, Chisle) × 5 répétitions : 60 runs, environ 28 $, plafond 34 $, environ 7 h. On détecte une baisse de coût d'environ 11 % ;
+     - **a.** 3 bras (témoin, ponytail, Chisle) × 5 répétitions : 60 runs, environ 28 $, plafond 34 $, environ 4 à 4,5 h avec deux runs à la fois (7 h estimées dans la première version). On détecte une baisse de coût d'environ 11 % ;
      - **b.** 3 bras × 4 répétitions : 48 runs, environ 23 $, plafond 27 $. On ne détecte plus qu'une baisse d'environ 12 %, et une baisse de sortie d'environ 15 %, pile au seuil ;
      - **c.** témoin et ponytail seuls, × 6 répétitions : 48 runs, environ 24 $, plafond 27 $. Plus puissant sur ponytail, mais Chisle n'est pas mesuré.
    - **Recommandation : a.** ponytail et Chisle agissent différemment. ponytail limite le code et insiste pour finir tout le changement ; Chisle raccourcit tout, la pensée et les lectures comprises. Le second bras coûte environ 10 $, moins qu'un test séparé avec sa propre phase 0.
@@ -196,3 +231,10 @@ Sinon :
    - Ce que le test mesure : le texte de la skill copié dans la consigne `dev-story` du kit, avec la mention de licence MIT. Le plugin n'est pas installé.
    - Conséquences : pas de hook tiers, pas d'injection dans `reviewer` ni `second-avis`, pas de vérification de mise à jour vers npm. En contrepartie, une mise à jour de la skill ne nous arrive pas d'elle-même.
    - **Recommandation : oui**, c'est la seule voie que le test valide.
+4. **Faire tourner deux runs à la fois** (demande d'Anaël du 2026-12-21 : finir en 4 à 5 h).
+   - Contexte : T23 tournait déjà ainsi, et ses durées ont été mesurées sous cette charge. L'estimation de 7 h supposait à tort une série.
+   - Options :
+     - **a.** deux à la fois, s64 en tête : environ 4 à 4,5 h. Même charge que T23, et la limite de `PLAN.md` est respectée ;
+     - **b.** trois à la fois : environ 3 à 3,5 h. Dépasse la limite de `PLAN.md`, et trois suites de tests de s64 en même temps risquent de faire couper des runs (rejeux, donc du temps et des dollars perdus) et de rendre les durées incomparables à T23.
+   - Le budget ne change pas.
+   - **Recommandation : a.** Elle tient dans les 4 à 5 h demandées, sans nouveau risque de mesure.
