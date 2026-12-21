@@ -142,3 +142,4 @@ Une PR sur `agent-cost-kit` ajoute le texte retenu à `dev-story.md`, adapté, a
 - 2026-12-21 09:45 · PC redémarré à 09:43 (mémoire non paginée retombée à 0,88 Go, RAM libre 21,8 Go) ; lot de T25 relancé : `lot --max 3 --plafond 47 --arret 13:14`, 33 runs restants
 - 2026-12-21 10:18 · T25 fini : 80 runs, 20 blocs complets, 0 run invalide, aucun repli ni run coupé ; total 41,48 $ ; ponytail coût −6,4 % [−14,9 ; +2,9], Chisle −1,2 %, benjamin-plus −0,1 % (rapport 16/20 contre 19/20) ; les trois « Écarter », pas d'étape 4
 - 2026-12-21 10:19 · verdict de T25 transmis à la session `veille-etape3` (PR #17) pour les fiches ponytail, Chisle et benjamin-plus
+- 2026-12-21 10:33 · décisions d'Anaël sur le verdict de T25 : 1 a, pas de complément ciblé sur ponytail ; 2 ok, pas de rejeu de benjamin-plus, liste d'autorisations des prochains bancs à élargir (`PLAN.md`, piège n° 6)
