@@ -27,7 +27,7 @@ CLASSE_RANG = {
     RESTRICTIVE: ("restrictive", "restrictive : copyleft réseau, non OSI, propriétaire ou aucune licence"),
 }
 
-# Liste fermée versionnée (2026-12-20) : SPDX présents dans le bilan et licences courantes.
+# Liste fermée versionnée (2026-12-21, OFL-1.1 ajoutée) : SPDX présents dans le bilan et licences courantes.
 # Un vrai identifiant SPDX absent d'ici s'ajoute ici, avec son rang (https://spdx.org/licenses/).
 LICENCES = {
     **dict.fromkeys(
@@ -37,7 +37,7 @@ LICENCES = {
     ),
     **dict.fromkeys(
         ["CC-BY-SA-4.0", "EPL-2.0", "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only", "LGPL-3.0-or-later",
-         "MPL-2.0"],
+         "MPL-2.0", "OFL-1.1"],
         COPYLEFT_FAIBLE,
     ),
     **dict.fromkeys(
