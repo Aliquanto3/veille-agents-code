@@ -59,9 +59,9 @@ L'effort `low` contre `medium` pour `dev-story`, deuxième candidat du compléme
 
 ## Étape 0 : prérequis (Anaël, environ 10 min)
 
-- [ ] Répondre aux décisions ci-dessus (« 1 a ; 2 a ; 3 ok ; 4 oui » si tout est comme recommandé).
-- [ ] Vérifier le quota avec `/usage` dans Claude Code. Il faut de la marge pour environ 30 à 45 $ d'équivalent API dans la semaine. Sinon, reporter l'étape 2.
-- [ ] Fusionner les PR #13 et #14 si la décision 4 est oui.
+- [x] Répondre aux décisions ci-dessus (« 1 a ; 2 a ; 3 ok ; 4 oui » si tout est comme recommandé).
+- [x] Vérifier le quota avec `/usage` dans Claude Code. Il faut de la marge pour environ 30 à 45 $ d'équivalent API dans la semaine. Sinon, reporter l'étape 2.
+- [x] Fusionner les PR #13 et #14 si la décision 4 est oui.
 - [ ] Laisser le PC allumé et branché, capot ouvert, pendant les étapes 1 et 2.
 
 ## Étape 1 : T25 (session neuve dans `veille-agents-code`, Opus 5.5, effort medium)
@@ -124,3 +124,9 @@ Une PR sur `agent-cost-kit` ajoute le texte retenu à `dev-story.md`, adapté, a
 ## Journal
 
 - 2026-12-21 · protocole fusionné rédigé (T25, spec 0.39.0, complément caliper) · aucun run
+- 2026-12-21 07:49 · décisions d'Anaël : 1 **b** (étapes 1 et 2 en parallèle, pour tenir en moins de 6 h au total) ; 2 **a** (benjamin-plus en bras B de T25, IC à 98,3 %, plafond 44 $) ; 3 ok, 5 répétitions, avec un arrêt à heure fixe en filet de sécurité (plus de nouveau bloc au-delà de 5 h 15 après le début de la phase 1, blocs commencés finis, analyse sur les blocs complets) ; 4 fait (PR #13 et #14 fusionnées). Pour T25 seulement, Anaël lève la limite de `PLAN.md` « au plus 2 sessions `claude -p` à la fois par test » : trois runs à la fois, repli à deux si un run est coupé à 2 700 s, si le processeur reste au-dessus de 90 % pendant 10 min ou si la mémoire libre passe sous 3 Go plus de 5 min. Arrêt et notification si la phase 0 échoue, si un quota dépasse 90 % ou si la mémoire non paginée du noyau dépasse 3 Go ; report de la vague 3.7 · 3.8 du kit proposé si les 6 h risquent d'être dépassées
+- 2026-12-21 07:49 · relevé de départ (PC redémarré à 07:41) : RAM libre 18,6 Go sur 31,1, mémoire non paginée du noyau 1,08 Go, processeur 13 %, quota de 7 jours à 48 % ; Claude Code 2.1.353 ; PC maintenu éveillé
+- 2026-12-21 · étape 2 lancée (entre 07:49 et 07:54) dans la session `kit-0-39-run` (agent-cost-kit, Opus 5.5, effort medium, vagues à 2 stories) ; étape 3 lancée dans la session `veille-etape3` (Sonnet 5.5, effort medium, branche à part), partie caveman, moniteurs et caliper d'abord
+- 2026-12-21 · étape 1 (T25) exécutée dans la session d'orchestration, branche `t25-execution` partie de main (4e6c396)
+- 2026-12-21 07:53-07:59 · T25 phase 0 réussie (environ 1,20 $) : consignes des 4 bras chargées (écart du premier appel : benjamin-plus +1 149 tokens, ponytail +1 026, Chisle +1 300) ; contexte fixe au premier appel des consignes du kit v0.38.0 : dev-story 8,8 k tokens (0,035 $), second-avis 7,1 k (0,001 $), reviewer 10,2 k (0,082 $) ; runs s78 de P, C et B lancés ensemble, tous `ok` (0,27 $, 0,29 $, 0,35 $ ; tests cachés 23, 23 et 20 sur 23 ; lint propre ; rapport avec SHA)
+- 2026-12-21 07:59 · T25 phase 1 lancée : 80 runs, `lot --max 3 --plafond 44 --arret 13:14`
