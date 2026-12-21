@@ -76,10 +76,10 @@ Liste : `sources/2026-12-20-concurrents-cout.txt` (6 dépôts). Origine : premie
 
 ### caveman (JuliusBrussee/caveman)
 - **Ce qu'il fait** : six briques ; réponses courtes, réduction de ce que l'agent lit (`trim-2`, repli des anciens résultats d'outils quand le calcul du cache le permet), routage auto, scripts réutilisés, maintien du cache au chaud, pages web compressées. Go, 128 k étoiles.
-- **Chiffres** : −42,9 % sur 32 sessions Sonnet 5.5 et un écart avec Claude Code non significatif sur Terminal-Bench 4 (Opus 5.5, intervalle 0,70× à 1,02×), auto-mesurés. JetBrains, indépendant : −8,5 % de tokens de sortie sans perte de qualité mesurable (86 tâches).
+- **Chiffres** : −42,9 % sur 32 sessions Sonnet 5.5 et un écart avec Claude Code non significatif sur Terminal-Bench 4 (Opus 5.5, intervalle 0,70× à 1,02×), auto-mesurés. JetBrains, indépendant : −8,5 % de tokens de sortie sans perte de qualité mesurable (86 tâches, activation forcée ; page non relue, chiffres cités par le README de caveman et par des tiers, qui rapportent un coût brut plus haut de 11,6 %).
 - **Mécanisme différenciant** : T1 a mesuré ~2,7 % pour la compression des sorties ; caveman replie les anciens résultats en tenant compte du cache, ce que T1 n'a pas testé. D'où « À trancher » plutôt qu'« Écarter ».
 - **Conformité** : Apache-2.0 ; voir l'alerte ; installation par `npx` ou `irm | iex` ; 194 issues ouvertes.
-- **Verdicts** : À trancher / Écarter (télémétrie, proxy et cloud sur un poste client) / S'inspirer (le mode « réponses courtes », validé par JetBrains).
+- **Verdicts** : À trancher / Écarter (télémétrie, proxy et cloud sur un poste client) / S'inspirer (le mode « réponses courtes » : −8,5 % de sortie chez JetBrains, activation forcée, mais coût brut +11,6 % ou session +10 % selon d'autres tests ; non mesuré chez Anaël). Correction du 2026-12-21 : la version initiale disait « validé par JetBrains ».
 
 ## Ce qu'agent-cost-kit devrait emprunter en priorité
 1. Les détecteurs d'`optimize` de CodeBurn (MCP, skills et agents jamais appelés, fichiers relus), qui chiffrent le contexte fixe sous Windows à partir des transcriptions.
