@@ -1,6 +1,6 @@
 # T25 skills qui font écrire moins à l'agent (ponytail, Chisle, caveman) : protocole
 
-Proposé le 2026-12-21, **à valider par Anaël** (budget ≤ 34 $, arbitrages en fin de fichier). Aucun run payant, aucune installation avant sa validation.
+Proposé le 2026-12-21, **validé par Anaël le 2026-12-21** : option a (3 bras × 5 répétitions, plafond 34 $), skill caveman hors des bras, adoption par la consigne `dev-story` (arbitrages en fin de fichier). Aucun run payant ni aucune installation avant cette validation.
 
 Origine :
 - T24 (caveman, PR #10) mesure en phase 1 un surcoût d'environ 12 % (IC +4 à +18 %, résultat provisoire du 2026-12-21). Replier les anciens résultats d'outils force la réécriture du cache, et le cache d'une heure de Claude Code n'expire jamais en travail continu.
@@ -181,18 +181,18 @@ Sinon :
 - Les clones des trois dépôts et les rapports SkillSpector restent dans le scratchpad, et sont supprimés à la fin. Seuls les chiffres agrégés et les deux consignes sont versionnés.
 
 ## Arbitrages pour Anaël
-1. **Valider le test et son budget.**
+1. ~~**Valider le test et son budget.**~~ **Validé par Anaël le 2026-12-21 : option a.**
    - Contexte : la sortie pèse 39 % du coût d'une story sur le banc, et c'est surtout du code. Les deux candidats sérieux promettent d'en écrire moins, mais aucun banc publié ne les mesure avec les tests et le lint de l'agent.
    - Options :
      - **a.** 3 bras (témoin, ponytail, Chisle) × 5 répétitions : 60 runs, environ 28 $, plafond 34 $, environ 7 h. On détecte une baisse de coût d'environ 11 % ;
      - **b.** 3 bras × 4 répétitions : 48 runs, environ 23 $, plafond 27 $. On ne détecte plus qu'une baisse d'environ 12 %, et une baisse de sortie d'environ 15 %, pile au seuil ;
      - **c.** témoin et ponytail seuls, × 6 répétitions : 48 runs, environ 24 $, plafond 27 $. Plus puissant sur ponytail, mais Chisle n'est pas mesuré.
    - **Recommandation : a.** ponytail et Chisle agissent différemment. ponytail limite le code et insiste pour finir tout le changement ; Chisle raccourcit tout, la pensée et les lectures comprises. Le second bras coûte environ 10 $, moins qu'un test séparé avec sa propre phase 0.
-2. **Laisser la skill « réponses courtes » de caveman hors des bras.**
+2. ~~**Laisser la skill « réponses courtes » de caveman hors des bras.**~~ **Accepté par Anaël le 2026-12-21.**
    - Contexte : elle ne raccourcit que la prose, qui pèse 3,1 % de la sortie sur ce banc.
    - Option : la remettre en quatrième bras, pour 20 runs et environ 9 $ de plus (plafond 43 $).
    - **Recommandation : la laisser hors des bras.** Elle ne peut pas gagner plus d'environ 1 % du coût, et les mesures de tiers lui donnent un coût de session égal ou plus haut. Le verdict de caveman ne bouge pas.
-3. **Voie d'adoption en cas de succès.**
+3. ~~**Voie d'adoption en cas de succès.**~~ **Acceptée par Anaël le 2026-12-21.**
    - Ce que le test mesure : le texte de la skill copié dans la consigne `dev-story` du kit, avec la mention de licence MIT. Le plugin n'est pas installé.
    - Conséquences : pas de hook tiers, pas d'injection dans `reviewer` ni `second-avis`, pas de vérification de mise à jour vers npm. En contrepartie, une mise à jour de la skill ne nous arrive pas d'elle-même.
    - **Recommandation : oui**, c'est la seule voie que le test valide.
