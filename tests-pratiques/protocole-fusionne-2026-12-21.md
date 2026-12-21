@@ -82,6 +82,8 @@ Arrêt aux critères de la phase 0 ; résultats dans resultats.md ; verdict selo
 
 Fini quand : `resultats.md` donne le verdict de chaque bras, la PR est ouverte et ce fichier est coché.
 
+- [x] **Fait le 2026-12-21** : 80 runs, 41,48 $ ; ponytail, Chisle et benjamin-plus « Écarter » (`T25-moins-ecrire/resultats.md`) ; branche `t25-execution`.
+
 ## Étape 2 : run du kit 0.39.0 (session neuve dans `agent-cost-kit`, Opus 5.5, effort medium)
 
 Nom de session proposé : `/rename kit-0-39-run`. Prompt (celui de la session qui a écrit la spec, complété) :
@@ -91,6 +93,8 @@ Lis docs/spec-0.39.0.md sur la branche docs/spec-0.39.0 (worktree _worktrees/doc
 ```
 
 Fini quand : les 8 stories sont fusionnées, la release v0.39.0 est publiée et ce fichier est coché. La story 3.9 reste reportée.
+
+- [x] **Fait le 2026-12-21** : 8 stories fusionnées (PR #123 à #131, fusions par Anaël), release `v0.39.0` publiée à 09:00 ; 24,76 $ mesurés pour un plafond de 22 $ (sous-agents 16,54 $, orchestration 8,22 $ hors devis) ; 07:49 à 09:00. PR #132 en plus : Copilot CLI ajouté au brouillon du banc multi-harnais.
 
 ## Étape 3 : mise à jour de la veille (session dans `veille-agents-code`, skill `veille-liens`)
 
@@ -103,6 +107,8 @@ Mets à jour synthese/bilan.json et synthese/donnees.json (parité) avec : cavem
 Si l'étape 1 n'est pas finie, faire la partie caveman, moniteurs et caliper, et laisser T25 pour plus tard.
 
 ## Étape 4 : adoption d'une skill gagnante (seulement si T25 en retient une)
+
+- [x] **Sans objet** (2026-12-21) : T25 ne retient aucune consigne.
 
 Une PR sur `agent-cost-kit` ajoute le texte retenu à `dev-story.md`, adapté, avec la mention de licence MIT. Version suivante du kit (0.39.1 ou 0.40.0). Ensuite, mesurer le premier run réel avec `/agent-cost-kit:mesurer-couts`, avant et après. **La PR attend ta validation** : elle change la consigne de tous tes projets.
 
@@ -133,3 +139,6 @@ Une PR sur `agent-cost-kit` ajoute le texte retenu à `dev-story.md`, adapté, a
 - 2026-12-21 · décision d'Anaël : T25 reste à 3 runs à la fois (pas de redémarrage à 4), pour garder de la place sur le poste
 - 2026-12-21 08:52 · décision d'Anaël : plafond de T25 relevé de 44 $ à **47 $** (projection d'environ 40,5 $ au coût médian de T23 par story ; la réserve de 1 $ par run en cours risquait de couper les derniers blocs). Le lot en cours garde 44 $ ; s'il s'arrête sur le plafond, il est relancé avec `--plafond 47` (les runs faits sont sautés)
 - 2026-12-21 09:35 · T25 : mémoire non paginée du noyau à 3,00 Go (1,08 Go à 07:49, environ +1,1 Go par heure de banc) ; le runner arrête les lancements, les 3 runs en cours finissent ; 44 runs de phase 1 faits sur 80. Aucun processus n'en tient plus de 1,3 Mo (relevé `Get-Process`) : fuite du noyau ou d'un pilote, pas des agents. Anaël prévenu
+- 2026-12-21 09:45 · PC redémarré à 09:43 (mémoire non paginée retombée à 0,88 Go, RAM libre 21,8 Go) ; lot de T25 relancé : `lot --max 3 --plafond 47 --arret 13:14`, 33 runs restants
+- 2026-12-21 10:18 · T25 fini : 80 runs, 20 blocs complets, 0 run invalide, aucun repli ni run coupé ; total 41,48 $ ; ponytail coût −6,4 % [−14,9 ; +2,9], Chisle −1,2 %, benjamin-plus −0,1 % (rapport 16/20 contre 19/20) ; les trois « Écarter », pas d'étape 4
+- 2026-12-21 10:19 · verdict de T25 transmis à la session `veille-etape3` (PR #17) pour les fiches ponytail, Chisle et benjamin-plus
