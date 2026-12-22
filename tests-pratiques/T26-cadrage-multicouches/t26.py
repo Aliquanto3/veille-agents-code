@@ -296,7 +296,7 @@ def session(sid: str, etape: str, cwd: Path, modele: str, prompt: str, autorises
            "--tools", ",".join(outils), "--allowedTools", *autorises, "--setting-sources", "project,local", "--settings", json.dumps(reglages), "--max-budget-usd", str(budget)]  # fmt: skip
     if consigne:
         cmd += ["--append-system-prompt-file", str(ICI / "consignes" / f"{consigne}.md")]
-    code, sortie, err, expire = banc.lancer(cmd, cwd, 45 * 60, env=banc.env_enfant(), entree=prompt)
+    code, sortie, err, expire = banc.lancer(cmd, cwd, 120 * 60, env=banc.env_enfant(), entree=prompt)
     try:
         r = json.loads(sortie)
     except ValueError:
