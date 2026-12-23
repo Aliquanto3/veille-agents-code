@@ -16,6 +16,7 @@ Défaut Important : BMAD 5, fiche 6 (fiche seule 1, `devs-9-2` ; BMAD seul 0). �
 
 Le lot 19 à 30 démarre avec un plafond provisoire de 400 $ : au rythme mesuré (3 points de quota pour 100 $), 580 $ dépasseraient les 80 % annoncés à Anaël. Il a ensuite accepté de dépasser 80 % : plafond total rétabli à 580 $.
 - **19 h 14, arrêt du lot 27 à 30** : dossier de travail verrouillé un instant par Windows après `devs-1-5` bras A, dont le résultat était déjà enregistré. La suppression est désormais retentée ; aucune session rejouée.
+- **Vers 20 h 50, jugement de `libr-9-5` bras B rejoué** : le juge a fini par un commentaire au lieu du JSON demandé. Réponse écartée sans être comptée, session rejouée à l'identique ; son coût compte dans le plafond.
 
 ## Reprise après le redémarrage
 
