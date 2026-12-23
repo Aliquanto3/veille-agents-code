@@ -25,6 +25,7 @@ import statistics
 import subprocess
 import sys
 import threading
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -159,17 +160,28 @@ def selection() -> None:
 
 
 # ---------------------------------------------------------------- clone jetable
+def effacer(chemin: Path) -> None:
+    """Suppression avec quelques essais : Windows garde parfois un fichier verrouillé un instant."""
+    for essai in range(6):
+        try:
+            return banc.effacer(chemin)
+        except OSError:
+            if essai == 5:
+                raise
+            time.sleep(5)
+
+
 def preparer(s: dict, cible: Path, commit: str | None = None, review: str | None = None) -> str:
     """Contenu du dépôt au commit donné (base par défaut), sans historique ni trace du cadrage d'origine."""
     depot = GITHUB / s["depot"]
-    banc.effacer(cible)
+    effacer(cible)
     cible.mkdir(parents=True)
     archive = subprocess.Popen(["git", "-C", str(depot), "archive", commit or s["base"]], stdout=subprocess.PIPE)
     subprocess.run(["tar", "-x", "-C", str(cible)], stdin=archive.stdout, check=True)
     if archive.wait():
         raise RuntimeError("git archive a échoué")
     for d in (".claude", ".github"):
-        banc.effacer(cible / d)
+        effacer(cible / d)
     for nom in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "REVIEW.md"):
         (cible / nom).unlink(missing_ok=True)
     motif = nom_libre(s["label"])
@@ -264,7 +276,7 @@ def reference(voulu: int) -> None:
         refs[s["id"]] = r
         ecrire(REFERENCES, refs)
         print(s["id"], "OK" if r["ok"] else "ÉCARTÉE", len(r["nouveaux"]), "discriminants,", len(r["acquis"]), "acquis", r["motif"], flush=True)
-    banc.effacer(TRAVAIL / "ref")
+    effacer(TRAVAIL / "ref")
     print(sum(r["ok"] for r in refs.values()), "stories utilisables")
 
 
@@ -394,7 +406,7 @@ def jouer(s: dict, bras: str, review: str) -> None:
         "nouveaux_ok": sum(issues.get(t, False) for t in s["nouveaux"]), "nouveaux": len(s["nouveaux"]),
         "regressions": [t for t in s["acquis"] if not issues.get(t, False)],
     })  # fmt: skip
-    banc.effacer(cible)
+    effacer(cible)
     etat.unlink()
 
 
@@ -427,7 +439,7 @@ def juger(s: dict, bras: str) -> None:
         for c, v in zip(graves, lire_verdicts(texte), strict=True):
             c["verdict"] = v
     ecrire(sortie, {"id": sid, "bras": bras, "code": code, "constats": constats})
-    banc.effacer(cible)
+    effacer(cible)
 
 
 def tache(s: dict, plafond: float, paralleles: int) -> str:
@@ -443,7 +455,7 @@ def tache(s: dict, plafond: float, paralleles: int) -> str:
             preparer(s, cible)
             r = session(s["id"], "0-review-md", cible, OPUS, (ICI / "prompts" / "review-md.md").read_text(encoding="utf-8"), LECTURE, 3)
             ecrire(f, sans_cloture(r["result"]))
-            banc.effacer(cible)
+            effacer(cible)
         review = f.read_text(encoding="utf-8")
         bras = ["A", "B"]
         random.Random(f"{GRAINE}-{s['id']}").shuffle(bras)

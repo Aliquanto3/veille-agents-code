@@ -15,6 +15,7 @@
 Défaut Important : BMAD 5, fiche 6 (fiche seule 1, `devs-9-2` ; BMAD seul 0). Écart +8 points, borne haute +23. Gain de coût de la fiche 9 % (borne basse 6 %). Tests d'origine 39 % dans les deux bras ; 1 régression chez la fiche. 3 constats restent à trancher dans l'ensemble ; aucun arbitrage ne peut déclencher l'arrêt. Décision prévue au protocole : continuer jusqu'à 30.
 
 Le lot 19 à 30 démarre avec un plafond provisoire de 400 $ : au rythme mesuré (3 points de quota pour 100 $), 580 $ dépasseraient les 80 % annoncés à Anaël. Il a ensuite accepté de dépasser 80 % : plafond total rétabli à 580 $.
+- **19 h 14, arrêt du lot 27 à 30** : dossier de travail verrouillé un instant par Windows après `devs-1-5` bras A, dont le résultat était déjà enregistré. La suppression est désormais retentée ; aucune session rejouée.
 
 ## Reprise après le redémarrage
 
