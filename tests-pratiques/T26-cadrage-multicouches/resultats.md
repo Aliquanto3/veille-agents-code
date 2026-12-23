@@ -8,6 +8,7 @@
 - **2026-12-23, extension à 30 stories** acceptée par Anaël avant la lecture à 12, avec un plafond total de 580 $ (environ 8 % du quota hebdomadaire). Pour finir plus tôt, les stories 13 à 18 démarrent pendant le pilote, dans un lot à part ; 3 stories au plus en parallèle au lieu de 2. La lecture à 12 porte sur les 12 premières seulement.
 - **2026-12-23, réserve avant plafond portée de 6 à 18 $ par story en parallèle** : le plafond n’est vérifié qu’avant de commencer une story.
 - **2026-12-23, 8 h, pause avant un redémarrage du PC** demandé par Anaël. Aucune session coupée : chaque lot s'est arrêté après avoir enregistré son étape. Les stories commencées reprennent à l'étape suivante.
+- **2026-12-23, 13 h 45, reprise après redémarrage** à 4 stories en parallèle (22 Go de RAM libre, pool non paginé 0,6 Go). Claude Code est passé de 2.1.354 à 2.1.357 ; les deux bras de `serv-4-4`, `usin-6-3` et `libr-9-4` chevauchent ce changement.
 
 ## Reprise après le redémarrage
 
