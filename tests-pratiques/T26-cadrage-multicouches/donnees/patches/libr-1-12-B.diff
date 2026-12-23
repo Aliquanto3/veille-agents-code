@@ -1,0 +1,1056 @@
+diff --git a/src/wavelibrarian/cli.py b/src/wavelibrarian/cli.py
+index 2a2a908..036da3c 100644
+--- a/src/wavelibrarian/cli.py
++++ b/src/wavelibrarian/cli.py
+@@ -8,6 +8,8 @@ import typer
+ from wavelibrarian import registry
+ from wavelibrarian.config.validate import validate_file
+ from wavelibrarian.core.errors import ConfigError, ValidationFailed
++from wavelibrarian.llm.preflight import preflight
++from wavelibrarian.runner import installer
+ 
+ app = typer.Typer(
+     name="wl",
+@@ -50,12 +52,50 @@ def run(
+         Path, typer.Argument(help="Fichier YAML de l'Expérience à valider puis exécuter.")
+     ],
+ ) -> None:
+-    """Valide une Expérience (sans réseau) ; le runner arrive à l'epic 4."""
++    """Valide une Expérience puis vérifie ses dépendances ; le runner arrive à l'epic 4."""
+     try:
+-        validate_file(experience)
++        validation = validate_file(experience)
+     except ValidationFailed as echec:
+         typer.echo(f"Expérience invalide : {len(echec.errors)} erreur(s).", err=True)
+         for e in echec.errors:
+             typer.echo(f"  - {e.path} : {e.message}", err=True)
+         raise typer.Exit(2) from echec
++    resolved = validation.resolved
++    modeles = [m for conf in resolved.configurations for m in conf.models]
++    modeles += [juge for panel in validation.panels.values() for juge in panel]
++    controle = preflight(modeles, validation.catalog, resolved.profile_settings.ollama)
++    if not controle.ok:
++        typer.echo(f"Préflight en échec : {len(controle.problems)} problème(s).", err=True)
++        for probleme in controle.problems:
++            typer.echo(f"  - {probleme}", err=True)
++        raise typer.Exit(4)
+     typer.echo("Validation réussie.")
++
++
++@app.command("installer")
++def installer_commande(
++    profil: Annotated[
++        str, typer.Option("--profil", help="Profil à préparer : cpu ou gpu.")
++    ] = "cpu",
++) -> None:
++    """Télécharge l'encodage et l'embedder du profil, puis liste les modèles Ollama manquants."""
++    try:
++        compte_rendu = installer.installer_profil(profil)
++    except ConfigError as erreur:
++        typer.echo(f"Erreur : {erreur.message}", err=True)
++        raise typer.Exit(2) from erreur
++    for etape in compte_rendu.etapes:
++        if etape.erreur is None:
++            typer.echo(f"Prêt : {etape.nom}")
++        else:
++            typer.echo(f"Échec : {etape.nom} : {etape.erreur}", err=True)
++    if compte_rendu.erreur_ollama is not None:
++        typer.echo(f"Échec : {compte_rendu.erreur_ollama}", err=True)
++    elif compte_rendu.manquants:
++        typer.echo("Modèles Ollama manquants (à télécharger avec `ollama pull`) :")
++        for modele in compte_rendu.manquants:
++            typer.echo(f"  - {modele}")
++    else:
++        typer.echo("Aucun modèle Ollama manquant.")
++    if not compte_rendu.ok:
++        raise typer.Exit(1)
+diff --git a/src/wavelibrarian/components/embedders/sentence_transformers.py b/src/wavelibrarian/components/embedders/sentence_transformers.py
+new file mode 100644
+index 0000000..d99e2a9
+--- /dev/null
++++ b/src/wavelibrarian/components/embedders/sentence_transformers.py
+@@ -0,0 +1,125 @@
++"""Embedder réel (bibliothèque `sentence-transformers`, extra `local`), chargé au premier usage."""
++
++import importlib
++import time
++from collections.abc import Sequence
++from decimal import Decimal
++from typing import Annotated, Any
++
++import numpy as np
++from numpy.typing import NDArray
++from pydantic import BaseModel, ConfigDict
++
++from wavelibrarian.core.errors import ConfigError, WlError
++from wavelibrarian.core.types import ModelRefMeta, Usage
++from wavelibrarian.llm.local_models import embedder_installe, hf_cache_dir
++from wavelibrarian.registry import register
++
++_PROVIDER = "sentence_transformers"
++
++
++def _importer() -> Any:
++    try:
++        return importlib.import_module("sentence_transformers")
++    except ImportError as exc:
++        raise WlError("installer l'extra local") from exc
++
++
++def telecharger_embedder(hf_repo: str) -> None:
++    """Télécharge `hf_repo` dans le cache Hugging Face : réservé à `wl installer`."""
++    bibliotheque = _importer()
++    bibliotheque.SentenceTransformer(hf_repo, device="cpu", cache_folder=str(hf_cache_dir()))
++    if not embedder_installe(hf_repo):
++        raise WlError(f"{hf_repo} : absent de {hf_cache_dir()} après téléchargement")
++
++
++@register("embedder", _PROVIDER)
++class SentenceTransformersEmbedder:
++    """Vecteurs unitaires d'un modèle sentence-transformers installé localement."""
++
++    class Params(BaseModel):
++        model_config = ConfigDict(extra="forbid", frozen=True)
++
++        model: Annotated[str | None, ModelRefMeta("embedder")] = None
++
++    def __init__(self, params: "SentenceTransformersEmbedder.Params", ctx: Any) -> None:
++        self._ctx = ctx
++        self.model_id: str = params.model or ctx.profile.defaults.embedder
++        entree = ctx.catalog.get(self.model_id)
++        if entree.provider != _PROVIDER or entree.hf_repo is None or entree.dim is None:
++            raise ConfigError(
++                f"embedder.{_PROVIDER}.params.model",
++                f"{self.model_id!r} : il faut un modèle du fournisseur {_PROVIDER} "
++                "avec `hf_repo` et `dim` au Catalogue",
++            )
++        self.dim: int = entree.dim
++        self._hf_repo: str = entree.hf_repo
++        self._prefixe_passage: str = entree.passage_prefix
++        self._prefixe_requete: str = entree.query_prefix
++        self._tokenizer = ctx.tokenizer_for(self.model_id)
++        self._modele: Any = None
++
++    def embed_passages(self, texts: Sequence[str]) -> NDArray[np.float32]:
++        return self._embed([self._prefixe_passage + t for t in texts])
++
++    def embed_queries(self, texts: Sequence[str]) -> NDArray[np.float32]:
++        return self._embed([self._prefixe_requete + t for t in texts])
++
++    def _charger(self) -> Any:
++        if self._modele is None:
++            bibliotheque = _importer()
++            try:
++                self._modele = bibliotheque.SentenceTransformer(
++                    self._hf_repo,
++                    device=self._ctx.profile.embedder_device,
++                    cache_folder=str(hf_cache_dir()),
++                    local_files_only=True,
++                )
++            except Exception as exc:  # la bibliothèque lève des types variés
++                etat = (
++                    f"illisible ({type(exc).__name__} : {exc})"
++                    if embedder_installe(self._hf_repo)
++                    else "absent du cache local"
++                )
++                raise WlError(
++                    f"embedder {self.model_id} ({self._hf_repo}) {etat} : lancer `wl installer`"
++                ) from exc
++        return self._modele
++
++    def _encoder(self, modele: Any, textes: list[str]) -> NDArray[np.float32]:
++        brut = modele.encode(
++            textes, convert_to_numpy=True, normalize_embeddings=True, show_progress_bar=False
++        )
++        vecteurs = np.asarray(brut, dtype=np.float64)
++        if vecteurs.shape != (len(textes), self.dim):
++            raise WlError(
++                f"embedder {self.model_id} : vecteurs de forme {vecteurs.shape}, "
++                f"le Catalogue annonce la dimension {self.dim}"
++            )
++        normes = np.linalg.norm(vecteurs, axis=1, keepdims=True)
++        if not np.all(np.isfinite(normes) & (normes > 0)):
++            raise WlError(f"embedder {self.model_id} : vecteur nul ou non fini")
++        return (vecteurs / normes).astype(np.float32)
++
++    def _embed(self, textes: list[str]) -> NDArray[np.float32]:
++        latence = 0.0
++        if textes:
++            modele = self._charger()  # hors latence : le chargement n'est pas un coût du lot
++            debut = time.perf_counter()
++            vecteurs = self._encoder(modele, textes)
++            latence = time.perf_counter() - debut
++        else:
++            vecteurs = np.zeros((0, self.dim), dtype=np.float32)
++        self._ctx.tracer.record(
++            "embed",
++            "embed",
++            model_id=self.model_id,
++            provider=_PROVIDER,
++            usage=Usage(input_tokens=sum(self._tokenizer.count(t) for t in textes)),
++            cost=Decimal(0),
++            cost_uncached=Decimal(0),
++            currency="EUR",
++            latency_s=latence,
++            from_cache=False,
++        )
++        return vecteurs
+diff --git a/src/wavelibrarian/llm/local_models.py b/src/wavelibrarian/llm/local_models.py
+new file mode 100644
+index 0000000..5bb5ce4
+--- /dev/null
++++ b/src/wavelibrarian/llm/local_models.py
+@@ -0,0 +1,32 @@
++"""Présence des modèles locaux dans le cache Hugging Face : système de fichiers seul.
++
++N'importe pas `huggingface_hub`, absent sans l'extra `local`.
++"""
++
++import os
++from pathlib import Path
++
++
++def hf_cache_dir() -> Path:
++    """`HF_HUB_CACHE`, sinon `HF_HOME/hub`, sinon `~/.cache/huggingface/hub`."""
++    if cache := os.environ.get("HF_HUB_CACHE"):
++        return Path(os.path.expandvars(cache)).expanduser()
++    if racine := os.environ.get("HF_HOME"):
++        return Path(os.path.expandvars(racine)).expanduser() / "hub"
++    return Path.home() / ".cache" / "huggingface" / "hub"
++
++
++def embedder_installe(hf_repo: str) -> bool:
++    """Vrai si un instantané de `hf_repo` porte un `config.json` et un fichier de poids."""
++    instantanes = hf_cache_dir() / f"models--{hf_repo.replace('/', '--')}" / "snapshots"
++    if not instantanes.is_dir():
++        return False
++    return any(
++        (instantane / "config.json").is_file()
++        and any(
++            poids.is_file()
++            for motif in ("*.safetensors", "*.bin")
++            for poids in instantane.glob(motif)
++        )
++        for instantane in instantanes.iterdir()
++    )
+diff --git a/src/wavelibrarian/llm/preflight.py b/src/wavelibrarian/llm/preflight.py
+new file mode 100644
+index 0000000..3925e7b
+--- /dev/null
++++ b/src/wavelibrarian/llm/preflight.py
+@@ -0,0 +1,96 @@
++"""Préflight (AD-11) : dépendances des modèles utilisés, vérifiées avant toute dépense.
++
++Aucun appel de modèle : liste des modèles Ollama (`/api/tags`), présence de la clé Anthropic et
++de l'embedder dans le cache local. Les modèles `fake` ne demandent rien.
++"""
++
++from collections.abc import Iterable
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Protocol
++
++from wavelibrarian.config.catalog import ModelCatalog
++from wavelibrarian.config.schemas import OllamaSettings
++from wavelibrarian.core.errors import ProviderError
++from wavelibrarian.llm.local_models import embedder_installe
++from wavelibrarian.llm.providers.ollama import OllamaProvider
++from wavelibrarian.llm.providers.secrets import load_secret
++
++
++class ListeurOllama(Protocol):
++    def list_models(self) -> set[str]: ...
++
++
++@dataclass(frozen=True)
++class PreflightResult:
++    """Problèmes trouvés, un message par dépendance manquante."""
++
++    problems: tuple[str, ...]
++
++    @property
++    def ok(self) -> bool:
++        return not self.problems
++
++
++def _avec_tag(nom: str) -> str:
++    """Un nom Ollama sans tag vaut `:latest`."""
++    return nom if ":" in nom.rsplit("/", 1)[-1] else f"{nom}:latest"
++
++
++def modeles_ollama_absents(
++    models: Iterable[str],
++    ollama: OllamaSettings,
++    *,
++    ollama_provider: ListeurOllama | None = None,
++) -> tuple[str, ...]:
++    """Modèles de `models` absents du serveur Ollama, dans l'ordre reçu, sans doublon.
++
++    Liste vide : aucune requête. Serveur injoignable ou illisible : `ProviderError`.
++    """
++    demandes = tuple(dict.fromkeys(models))
++    if not demandes:
++        return ()
++    provider = ollama_provider or OllamaProvider(ollama)
++    presents = {_avec_tag(nom) for nom in provider.list_models()}
++    return tuple(m for m in demandes if _avec_tag(m) not in presents)
++
++
++def preflight(
++    models: Iterable[str],
++    catalog: ModelCatalog,
++    ollama: OllamaSettings,
++    *,
++    ollama_provider: ListeurOllama | None = None,
++    env_file: Path | str | None = None,
++) -> PreflightResult:
++    """Vérifie les dépendances des `models` (ids du Catalogue) et réunit tous les manques."""
++    entrees = [catalog.get(m) for m in dict.fromkeys(models)]
++    problemes: list[str] = []
++    try:
++        absents = modeles_ollama_absents(
++            (e.id for e in entrees if e.provider == "ollama"),
++            ollama,
++            ollama_provider=ollama_provider,
++        )
++    except ProviderError as exc:
++        problemes.append(str(exc))
++    else:
++        problemes += [
++            f"modèle Ollama absent : {m} (le télécharger : `ollama pull {m}`)" for m in absents
++        ]
++    anthropic = [e.id for e in entrees if e.provider == "anthropic"]
++    if anthropic and load_secret("ANTHROPIC_API_KEY", env_file) is None:
++        problemes.append(
++            f"clé ANTHROPIC_API_KEY absente ou vide, requise par : {', '.join(anthropic)} "
++            "(à définir dans `.env` ou l'environnement)"
++        )
++    for e in entrees:
++        if e.provider != "sentence_transformers":
++            continue
++        if e.hf_repo is None:
++            problemes.append(f"embedder {e.id} : `hf_repo` absent du Catalogue")
++        elif not embedder_installe(e.hf_repo):
++            problemes.append(
++                f"embedder absent du cache local : {e.id} ({e.hf_repo}) ; lancer `wl installer`"
++            )
++    return PreflightResult(tuple(problemes))
+diff --git a/src/wavelibrarian/llm/providers/ollama.py b/src/wavelibrarian/llm/providers/ollama.py
+index 3bad2d5..234d1f4 100644
+--- a/src/wavelibrarian/llm/providers/ollama.py
++++ b/src/wavelibrarian/llm/providers/ollama.py
+@@ -1,6 +1,7 @@
+ """Provider Ollama (AD-3) : `POST /api/chat` par httpx, options du profil, `format` JSON.
+ 
+-Ne touche que `/api/chat`. `num_gpu` (profil `cpu` : 0), `seed`, `temperature` et `num_predict`
++Deux routes : `/api/chat`, et `GET /api/tags` (préflight, `wl installer`).
++`num_gpu` (profil `cpu` : 0), `seed`, `temperature` et `num_predict`
+ partent dans `options`, `keep_alive` à la racine du corps. Le schéma de sortie part dans `format`
+ (grammaire côté serveur, hors prompt). Un délai dépassé après envoi n'est pas réessayé (un modèle
+ trop lent ne ira pas plus vite) mais signalé `sent` : la passerelle règle à l'estimation.
+@@ -68,6 +69,27 @@ class OllamaProvider:
+             corps["format"] = output_schema
+         return corps
+ 
++    def list_models(self, *, timeout_s: float = 5.0) -> set[str]:
++        """Noms des modèles installés (`GET /api/tags`) ; toute panne cite `base_url`."""
++        base = self._settings.base_url
++        try:
++            reponse = self._http.get(base.rstrip("/") + "/api/tags", timeout=timeout_s)
++        except (httpx.HTTPError, httpx.InvalidURL) as exc:
++            raise ProviderError(
++                f"Ollama injoignable sur {base} ({type(exc).__name__})", retryable=True
++            ) from None
++        if reponse.status_code != 200:
++            raise ProviderError(f"Ollama sur {base} : HTTP {reponse.status_code}")
++        try:
++            noms = [modele["name"] for modele in reponse.json()["models"]]
++            if not all(isinstance(nom, str) for nom in noms):
++                raise TypeError("nom non textuel")
++        except (ValueError, KeyError, TypeError) as exc:
++            raise ProviderError(
++                f"Ollama sur {base} : réponse illisible ({type(exc).__name__})"
++            ) from None
++        return set(noms)
++
+     def complete(
+         self,
+         request: LLMRequest,
+diff --git a/src/wavelibrarian/measure/tokenizers.py b/src/wavelibrarian/measure/tokenizers.py
+index da2c4b1..5200520 100644
+--- a/src/wavelibrarian/measure/tokenizers.py
++++ b/src/wavelibrarian/measure/tokenizers.py
+@@ -55,6 +55,18 @@ def encodage_installe() -> bool:
+         return False
+ 
+ 
++def telecharger_encodage() -> None:
++    """Télécharge l'encodage de référence : réservé à `wl installer`."""
++    import tiktoken
++
++    tiktoken.get_encoding(_ENCODAGE)
++    if not encodage_installe():
++        raise WlError(
++            f"encodage tiktoken `{_ENCODAGE}` absent du cache après téléchargement "
++            "(vérifier TIKTOKEN_CACHE_DIR et les droits d'écriture)"
++        )
++
++
+ class ReferenceTokenizer:
+     """tiktoken `o200k_base`, chargé au premier usage ; jamais de téléchargement."""
+ 
+diff --git a/src/wavelibrarian/runner/installer.py b/src/wavelibrarian/runner/installer.py
+new file mode 100644
+index 0000000..3f13da2
+--- /dev/null
++++ b/src/wavelibrarian/runner/installer.py
+@@ -0,0 +1,83 @@
++"""`wl installer` (AD-16) : seule voie de téléchargement ; aucun affichage (voir `cli.py`)."""
++
++from collections.abc import Callable
++from dataclasses import dataclass
++
++from wavelibrarian.config.catalog import ModelCatalog, load_catalog
++from wavelibrarian.config.defaults import load_profile
++from wavelibrarian.core.errors import ConfigError, ProviderError
++from wavelibrarian.llm.preflight import ListeurOllama, modeles_ollama_absents
++from wavelibrarian.measure import tokenizers
++
++PROFILS_INSTALLABLES = ("cpu", "gpu")  # `test` n'a rien à installer
++
++
++@dataclass(frozen=True)
++class Etape:
++    """Un téléchargement ; `erreur` vaut `None` s'il a réussi."""
++
++    nom: str
++    erreur: str | None = None
++
++
++@dataclass(frozen=True)
++class CompteRendu:
++    etapes: tuple[Etape, ...]
++    manquants: tuple[str, ...]  # modèles Ollama du profil absents du serveur
++    erreur_ollama: str | None = None
++
++    @property
++    def ok(self) -> bool:
++        """Des modèles Ollama manquants sont un constat, pas un échec."""
++        return self.erreur_ollama is None and all(e.erreur is None for e in self.etapes)
++
++
++def _etape(nom: str, action: Callable[[], None]) -> Etape:
++    try:
++        action()
++    except Exception as exc:  # un échec n'empêche pas les étapes suivantes
++        return Etape(nom, str(exc) or type(exc).__name__)
++    return Etape(nom)
++
++
++def installer_profil(
++    profil: str,
++    *,
++    catalog: ModelCatalog | None = None,
++    telecharger_encodage: Callable[[], None] | None = None,
++    telecharger_embedder: Callable[[str], None] | None = None,
++    ollama_provider: ListeurOllama | None = None,
++) -> CompteRendu:
++    """Télécharge l'encodage et l'embedder du profil, puis relève les modèles Ollama absents."""
++    if profil not in PROFILS_INSTALLABLES:
++        raise ConfigError(
++            "profil",
++            f"profil non installable : {profil!r} (attendu : {', '.join(PROFILS_INSTALLABLES)})",
++        )
++    # Importé ici : en tête, le seul import de `cli` remplirait le registre.
++    from wavelibrarian.components.embedders import sentence_transformers as st
++
++    reglages = load_profile(profil)
++    catalogue = catalog or load_catalog()
++    d = reglages.defaults
++    hf_repo = catalogue.get(d.embedder).hf_repo
++    if hf_repo is None:
++        raise ConfigError("models", f"{d.embedder!r} : `hf_repo` absent du Catalogue")
++    telecharger = telecharger_embedder or st.telecharger_embedder
++
++    etapes = (
++        _etape(
++            "encodage tiktoken o200k_base", telecharger_encodage or tokenizers.telecharger_encodage
++        ),
++        _etape(f"embedder {hf_repo}", lambda: telecharger(hf_repo)),
++    )
++    cites = (*d.generator_models, *d.judge_pool, *d.closed_book_models, d.question_gen_model)
++    try:
++        manquants = modeles_ollama_absents(
++            (m for m in cites if catalogue.get(m).provider == "ollama"),
++            reglages.ollama,
++            ollama_provider=ollama_provider,
++        )
++    except ProviderError as exc:
++        return CompteRendu(etapes, (), str(exc))
++    return CompteRendu(etapes, manquants)
+diff --git a/tests/unit/components/test_sentence_transformers.py b/tests/unit/components/test_sentence_transformers.py
+new file mode 100644
+index 0000000..985f181
+--- /dev/null
++++ b/tests/unit/components/test_sentence_transformers.py
+@@ -0,0 +1,179 @@
++"""Story 1.12 : embedder sentence-transformers (bibliothèque remplacée par un faux module)."""
++
++import importlib.util
++import json
++import sys
++import types
++from collections.abc import Iterator
++from pathlib import Path
++from typing import Any
++
++import numpy as np
++import pytest
++
++from wavelibrarian import registry
++from wavelibrarian.components.embedders.sentence_transformers import (
++    SentenceTransformersEmbedder,
++    telecharger_embedder,
++)
++from wavelibrarian.config.catalog import load_catalog
++from wavelibrarian.config.defaults import load_profile
++from wavelibrarian.core.errors import ConfigError, WlError
++from wavelibrarian.core.types import Condition, CostPost, Phase
++from wavelibrarian.llm.local_models import embedder_installe, hf_cache_dir
++from wavelibrarian.measure.tokenizers import ApproxTokenizer
++from wavelibrarian.measure.tracing import Tracer
++
++REPO = "intfloat/multilingual-e5-small"
++
++
++class _Ctx:
++    run_id = "run-1"
++    config_id = "cfg-1"
++    condition: Condition = "standard"
++    tier: int | None = None
++    phase: Phase = "base"
++    post: CostPost = "indexing"
++    question_id: str | None = None
++
++    def __init__(self, path: Path) -> None:
++        self.catalog = load_catalog()
++        self.profile = load_profile("cpu")
++        self.tracer = Tracer(self, path)
++
++    def tokenizer_for(self, _model_id: str) -> ApproxTokenizer:
++        return ApproxTokenizer()
++
++
++@pytest.fixture(autouse=True)
++def decouverte_isolee() -> Iterator[None]:
++    decouvert = registry._decouvert
++    yield
++    registry._decouvert = decouvert
++
++
++@pytest.fixture
++def ctx(tmp_path: Path) -> _Ctx:
++    return _Ctx(tmp_path / "traces.jsonl")
++
++
++class _Faux:
++    def __init__(self) -> None:
++        self.dim = 384
++        self.constructions: list[tuple[str, dict[str, Any]]] = []
++        self.textes: list[list[str]] = []
++        self.erreur: Exception | None = None
++
++    def construire(self, repo: str, **options: Any) -> "_Faux":
++        if self.erreur:
++            raise self.erreur
++        self.constructions.append((repo, options))
++        return self
++
++    def encode(self, textes: list[str], **_options: Any) -> Any:
++        self.textes.append(list(textes))
++        return np.full((len(textes), self.dim), 3.0, dtype=np.float64)  # non normalisé
++
++
++@pytest.fixture
++def faux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Faux:
++    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf"))
++    double = _Faux()
++    module = types.ModuleType("sentence_transformers")
++    module.SentenceTransformer = double.construire  # type: ignore[attr-defined]
++    monkeypatch.setitem(sys.modules, "sentence_transformers", module)
++    return double
++
++
++def _embedder(ctx: _Ctx, model: str | None = None) -> SentenceTransformersEmbedder:
++    return SentenceTransformersEmbedder(SentenceTransformersEmbedder.Params(model=model), ctx)
++
++
++def test_sans_extra_echec_au_premier_usage(ctx: _Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
++    registry.discover()
++    assert registry.get("embedder", "sentence_transformers") is SentenceTransformersEmbedder
++    emb = _embedder(ctx)
++    for appel in (emb.embed_passages, emb.embed_queries):
++        with pytest.raises(WlError) as info:
++            appel(["a"])
++        assert str(info.value) == "installer l'extra local"
++
++
++def test_prefixes_device_normes_et_chargement_unique(ctx: _Ctx, faux: _Faux) -> None:
++    emb = _embedder(ctx)
++    assert faux.constructions == []
++    v = emb.embed_queries(["un", "deux"])
++    emb.embed_passages(["trois"])
++    assert faux.textes == [["query: un", "query: deux"], ["passage: trois"]]
++    assert v.shape == (2, 384) and v.dtype == np.float32
++    assert np.allclose(np.linalg.norm(v, axis=1), 1.0, atol=1e-6)
++    assert faux.constructions == [
++        (REPO, {"device": "cpu", "cache_folder": str(hf_cache_dir()), "local_files_only": True})
++    ]
++
++
++def test_device_du_profil_gpu(ctx: _Ctx, faux: _Faux) -> None:
++    ctx.profile = load_profile("gpu")
++    faux.dim = 1024
++    assert _embedder(ctx).embed_queries(["un"]).shape == (1, 1024)
++    [(repo, options)] = faux.constructions
++    assert (repo, options["device"]) == ("BAAI/bge-m3", "cuda")
++
++
++def test_telecharger_embedder(faux: _Faux) -> None:
++    with pytest.raises(WlError, match="absent de .* après téléchargement"):
++        telecharger_embedder(REPO)
++    instantane = hf_cache_dir() / "models--intfloat--multilingual-e5-small" / "snapshots" / "a"
++    instantane.mkdir(parents=True)
++    for nom in ("config.json", "model.safetensors"):
++        (instantane / nom).write_text("x", encoding="utf-8")
++    telecharger_embedder(REPO)
++    for repo, options in faux.constructions:
++        assert repo == REPO and options["cache_folder"] == str(hf_cache_dir())
++        assert not options.get("local_files_only")  # sinon rien ne serait téléchargé
++
++
++def test_un_span_par_appel(ctx: _Ctx, faux: _Faux, tmp_path: Path) -> None:
++    emb = _embedder(ctx)
++    emb.embed_queries(["un deux", "trois"])
++    assert emb.embed_passages([]).shape == (0, 384)
++    lignes = (tmp_path / "traces.jsonl").read_text("utf-8").splitlines()
++    spans = [json.loads(x) for x in lignes]
++    assert [s["name"] for s in spans] == ["embed", "embed"]
++    assert [s["gen_ai.usage.input_tokens"] for s in spans] == [5, 0]  # préfixes comptés
++    assert all(s["wl.cost"] == "0" for s in spans)
++
++
++def test_liste_vide_sans_chargement(ctx: _Ctx, faux: _Faux) -> None:
++    assert _embedder(ctx).embed_queries([]).shape == (0, 384)
++    assert faux.constructions == []
++
++
++def test_modele_absent(ctx: _Ctx, faux: _Faux) -> None:
++    faux.erreur = OSError("introuvable")
++    with pytest.raises(WlError, match=r"multilingual-e5-small.*absent.*wl installer"):
++        _embedder(ctx).embed_queries(["a"])
++
++
++def test_dimension_differente(ctx: _Ctx, faux: _Faux) -> None:
++    faux.dim = 12
++    with pytest.raises(WlError, match="dimension 384"):
++        _embedder(ctx).embed_queries(["a"])
++
++
++@pytest.mark.parametrize("model", ["fake-embedder", "claude-haiku-5-5"])
++def test_modele_d_un_autre_fournisseur(ctx: _Ctx, model: str) -> None:
++    with pytest.raises(ConfigError, match="sentence_transformers"):
++        _embedder(ctx, model)
++
++
++@pytest.mark.real_local
++def test_encode_reel(ctx: _Ctx) -> None:
++    if importlib.util.find_spec("sentence_transformers") is None:
++        pytest.skip("extra local absent")
++    if not embedder_installe(REPO):
++        pytest.skip(f"{REPO} non installé (`wl installer`)")
++    v = _embedder(ctx).embed_passages(["Le chat dort.", "La bourse de Paris recule."])
++    assert v.shape == (2, 384)
++    assert np.allclose(np.linalg.norm(v, axis=1), 1.0, atol=1e-5)
+diff --git a/tests/unit/llm/test_local_models.py b/tests/unit/llm/test_local_models.py
+new file mode 100644
+index 0000000..e593463
+--- /dev/null
++++ b/tests/unit/llm/test_local_models.py
+@@ -0,0 +1,49 @@
++"""Story 1.12 : emplacement du cache Hugging Face et présence d'un embedder."""
++
++from pathlib import Path
++
++import pytest
++
++from wavelibrarian.llm.local_models import embedder_installe, hf_cache_dir
++
++REPO = "intfloat/multilingual-e5-small"
++
++
++def test_hf_cache_dir_ordre_des_variables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "cache"))
++    monkeypatch.setenv("HF_HOME", str(tmp_path / "home"))
++    assert hf_cache_dir() == tmp_path / "cache"
++    monkeypatch.setenv("HF_HUB_CACHE", "")
++    assert hf_cache_dir() == tmp_path / "home" / "hub"
++    monkeypatch.delenv("HF_HUB_CACHE")
++    monkeypatch.delenv("HF_HOME")
++    assert hf_cache_dir() == Path.home() / ".cache" / "huggingface" / "hub"
++
++
++@pytest.mark.parametrize(
++    ("fichiers", "attendu"),
++    [
++        ([], False),
++        (["config.json"], False),
++        (["model.safetensors"], False),
++        (["config.json", "tokenizer.json"], False),
++        (["config.json", "model.safetensors"], True),
++        (["config.json", "pytorch_model.bin"], True),
++    ],
++)
++def test_embedder_installe(
++    fichiers: list[str], attendu: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
++    instantane = tmp_path / "models--intfloat--multilingual-e5-small" / "snapshots" / "abc"
++    instantane.mkdir(parents=True)
++    for nom in fichiers:
++        (instantane / nom).write_text("x", encoding="utf-8")
++    assert embedder_installe(REPO) is attendu
++
++
++def test_dossier_absent_ou_sans_instantane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
++    assert embedder_installe(REPO) is False
++    (tmp_path / "models--intfloat--multilingual-e5-small" / "snapshots").mkdir(parents=True)
++    assert embedder_installe(REPO) is False
+diff --git a/tests/unit/llm/test_preflight.py b/tests/unit/llm/test_preflight.py
+new file mode 100644
+index 0000000..0d8ffaa
+--- /dev/null
++++ b/tests/unit/llm/test_preflight.py
+@@ -0,0 +1,180 @@
++"""Story 1.12 : préflight et code 4 de `wl run` (transport Ollama simulé)."""
++
++from collections.abc import Callable, Iterator
++from pathlib import Path
++from typing import Annotated, Any
++
++import httpx
++import pytest
++import yaml
++from pydantic import BaseModel, ConfigDict
++from typer.testing import CliRunner
++
++from wavelibrarian import registry
++from wavelibrarian.cli import app
++from wavelibrarian.config.catalog import load_catalog
++from wavelibrarian.config.defaults import load_profile
++from wavelibrarian.core.types import ModelRefMeta
++from wavelibrarian.llm.preflight import preflight
++from wavelibrarian.llm.providers.ollama import OllamaProvider
++
++OLLAMA = load_profile("cpu").ollama
++CATALOGUE = load_catalog()
++URL = "http://localhost:11434"
++
++
++def _provider(handler: Callable[[httpx.Request], httpx.Response]) -> OllamaProvider:
++    return OllamaProvider(OLLAMA, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
++
++
++def _tags(*noms: str) -> OllamaProvider:
++    return _provider(lambda _r: httpx.Response(200, json={"models": [{"name": n} for n in noms]}))
++
++
++@pytest.fixture(autouse=True)
++def isole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.chdir(tmp_path)  # aucun `.env` du dépôt
++    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
++    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf"))
++
++
++def _leve(exc: type[httpx.RequestError]) -> Callable[[httpx.Request], httpx.Response]:
++    def handler(requete: httpx.Request) -> httpx.Response:
++        raise exc("panne", request=requete)
++
++    return handler
++
++
++@pytest.mark.parametrize(
++    "handler",
++    [
++        _leve(httpx.ConnectError),
++        _leve(httpx.ReadTimeout),
++        lambda _r: httpx.Response(500, text="boum"),
++        lambda _r: httpx.Response(200, text="pas du json"),
++        lambda _r: httpx.Response(200, json={"autre": []}),
++        lambda _r: httpx.Response(200, json={"models": [{"name": 3}]}),
++    ],
++)
++def test_ollama_en_panne_un_seul_probleme(
++    handler: Callable[[httpx.Request], httpx.Response],
++) -> None:
++    modeles = ["minicpm5:1b-q4_k_m", "granite4.2:3b"]
++    res = preflight(modeles, CATALOGUE, OLLAMA, ollama_provider=_provider(handler))
++    assert not res.ok
++    assert len(res.problems) == 1
++    assert URL in res.problems[0]
++
++
++def test_tous_les_manques_en_un_resultat(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
++    res = preflight(
++        ["minicpm5:1b-q4_k_m", "granite4.2:3b", "claude-haiku-5-5", "bge-m3"],
++        CATALOGUE,
++        OLLAMA,
++        ollama_provider=_tags("granite4.2:3b"),
++    )
++    assert len(res.problems) == 3
++    assert "minicpm5:1b-q4_k_m" in res.problems[0]
++    assert "ANTHROPIC_API_KEY" in res.problems[1]
++    assert "bge-m3" in res.problems[2] and "BAAI/bge-m3" in res.problems[2]
++
++
++def test_tout_present(tmp_path: Path) -> None:
++    env = tmp_path / "cles.env"
++    env.write_text("ANTHROPIC_API_KEY=sk-factice\n", encoding="utf-8")
++    instantane = tmp_path / "hf" / "models--BAAI--bge-m3" / "snapshots" / "a"
++    instantane.mkdir(parents=True)
++    (instantane / "config.json").write_text("{}", encoding="utf-8")
++    (instantane / "pytorch_model.bin").write_bytes(b"x")
++    res = preflight(
++        ["granite4.2:3b", "claude-haiku-5-5", "bge-m3"],
++        CATALOGUE,
++        OLLAMA,
++        ollama_provider=_tags("granite4.2:3b"),
++        env_file=env,
++    )
++    assert res.ok and res.problems == ()
++
++
++def test_nom_sans_tag_vaut_latest() -> None:
++    entree = CATALOGUE.get("granite4.2:3b").model_copy(update={"id": "nomic"})
++    catalogue = CATALOGUE.model_copy(update={"models": (entree,)})
++    assert preflight(["nomic"], catalogue, OLLAMA, ollama_provider=_tags("nomic:latest")).ok
++    assert not preflight(["nomic"], catalogue, OLLAMA, ollama_provider=_tags("nomic:v2")).ok
++
++
++@pytest.mark.parametrize("modeles", [[], ["fake-llm-a", "fake-embedder"]])
++def test_rien_a_verifier(modeles: list[str]) -> None:
++    def interdit(_r: httpx.Request) -> httpx.Response:
++        raise AssertionError("aucune requête attendue")
++
++    assert preflight(modeles, CATALOGUE, OLLAMA, ollama_provider=_provider(interdit)).ok
++
++
++# --- CLI ---
++
++
++class _Params(BaseModel):
++    model_config = ConfigDict(extra="forbid", frozen=True)
++
++    model: Annotated[str | None, ModelRefMeta("generator_models[0]", True)] = None
++
++
++@pytest.fixture
++def architecture() -> Iterator[None]:
++    sauve, decouvert = dict(registry._REGISTRE), registry._decouvert
++    registry._REGISTRE.clear()
++    registry._decouvert = True
++
++    @registry.register("architecture", "simple")
++    class Simple:
++        """Architecture de test."""
++
++        Params = _Params
++
++    yield
++    registry._REGISTRE.clear()
++    registry._REGISTRE.update(sauve)
++    registry._decouvert = decouvert
++
++
++def _experience(tmp_path: Path, **params: Any) -> str:
++    chemin = tmp_path / "exp.yaml"
++    donnees = {
++        "experiment_id": "exp",
++        "seed": 1,
++        "profile": "test",
++        "corpus": "c.yaml",
++        "questions": "q.yaml",
++        "configurations": [{"id": "a", "architecture": "simple", "params": params}],
++    }
++    chemin.write_text(yaml.safe_dump(donnees), encoding="utf-8")
++    return str(chemin)
++
++
++def test_cli_preflight_en_echec_code_4(architecture: None, tmp_path: Path, wl_home: Path) -> None:
++    res = CliRunner().invoke(app, ["run", _experience(tmp_path, model="claude-haiku-5-5")])
++    assert res.exit_code == 4
++    assert "Préflight en échec : 1 problème(s)." in res.stderr
++    assert "ANTHROPIC_API_KEY" in res.stderr
++    assert "Validation réussie" not in res.output
++
++
++def test_cli_controle_les_juges_du_panel(architecture: None, tmp_path: Path, wl_home: Path) -> None:
++    chemin = Path(_experience(tmp_path))  # Generator factice : seul le Panel cite Claude
++    juges = {"judges": {"pool": ["claude-haiku-5-5", "fake-llm-b"], "panel_size": 2}}
++    with chemin.open("a", encoding="utf-8") as f:
++        f.write(yaml.safe_dump(juges))
++    res = CliRunner().invoke(app, ["run", str(chemin)])
++    assert res.exit_code == 4, res.output
++    assert "claude-haiku-5-5" in res.stderr
++
++
++def test_cli_experience_invalide_sans_preflight(
++    architecture: None, tmp_path: Path, wl_home: Path
++) -> None:
++    chemin = _experience(tmp_path, model="claude-haiku-5-5", inconnu=1)
++    res = CliRunner().invoke(app, ["run", chemin])
++    assert res.exit_code == 2
++    assert "Préflight" not in res.output
+diff --git a/tests/unit/runner/test_installer.py b/tests/unit/runner/test_installer.py
+new file mode 100644
+index 0000000..5f5d32e
+--- /dev/null
++++ b/tests/unit/runner/test_installer.py
+@@ -0,0 +1,134 @@
++"""Story 1.12 : `wl installer`, téléchargements simulés."""
++
++import sys
++import types
++from collections.abc import Iterator
++from pathlib import Path
++from typing import Any
++
++import httpx
++import pytest
++from typer.testing import CliRunner
++
++from wavelibrarian import registry
++from wavelibrarian.cli import app
++from wavelibrarian.core.errors import ConfigError, ProviderError, WlError
++from wavelibrarian.measure.tokenizers import telecharger_encodage
++from wavelibrarian.runner import installer
++
++
++@pytest.fixture(autouse=True)
++def decouverte_isolee() -> Iterator[None]:
++    decouvert = registry._decouvert
++    yield
++    registry._decouvert = decouvert
++
++
++class _Listeur:
++    def __init__(self, *noms: str, erreur: Exception | None = None) -> None:
++        self.noms, self.erreur = set(noms), erreur
++
++    def list_models(self) -> set[str]:
++        if self.erreur:
++            raise self.erreur
++        return self.noms
++
++
++@pytest.mark.parametrize(
++    ("profil", "repo", "manquants"),
++    [
++        (
++            "cpu",
++            "intfloat/multilingual-e5-small",
++            ("minicpm5:1b-q4_k_m", "minicpm5:2b-q4_k_m", "granite4.2:3b"),
++        ),
++        ("gpu", "BAAI/bge-m3", ("qwen3.5:4b", "ministral-3:8b")),
++    ],
++)
++def test_profils(profil: str, repo: str, manquants: tuple[str, ...]) -> None:
++    demandes: list[str] = []
++    cr = installer.installer_profil(
++        profil,
++        telecharger_encodage=lambda: demandes.append("o200k_base"),
++        telecharger_embedder=demandes.append,
++        ollama_provider=_Listeur(),
++    )
++    assert demandes == ["o200k_base", repo]
++    assert cr.manquants == manquants
++    assert cr.ok  # un modèle Ollama manquant est un constat
++
++
++def test_modeles_presents_retires() -> None:
++    cr = installer.installer_profil(
++        "cpu",
++        telecharger_encodage=lambda: None,
++        telecharger_embedder=lambda _r: None,
++        ollama_provider=_Listeur("minicpm5:1b-q4_k_m", "granite4.2:3b"),
++    )
++    assert cr.manquants == ("minicpm5:2b-q4_k_m",)
++
++
++def test_echec_n_arrete_pas_les_etapes_suivantes() -> None:
++    demandes: list[str] = []
++
++    def casse() -> None:
++        raise OSError("réseau coupé")
++
++    cr = installer.installer_profil(
++        "cpu",
++        telecharger_encodage=casse,
++        telecharger_embedder=demandes.append,
++        ollama_provider=_Listeur(erreur=ProviderError("Ollama injoignable sur X")),
++    )
++    assert demandes == ["intfloat/multilingual-e5-small"]
++    assert [e.erreur for e in cr.etapes] == ["réseau coupé", None]
++    assert cr.erreur_ollama == "Ollama injoignable sur X"
++    assert not cr.ok
++
++
++@pytest.mark.parametrize("profil", ["test", "tpu"])
++def test_profil_refuse(profil: str) -> None:
++    with pytest.raises(ConfigError, match="non installable"):
++        installer.installer_profil(profil)
++    res = CliRunner().invoke(app, ["installer", "--profil", profil])
++    assert res.exit_code == 2
++    assert "non installable" in res.stderr
++
++
++def test_cli_echec_code_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    """Frontières seules remplacées : bibliothèques externes et transport HTTP."""
++    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path / "tk"))
++    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf"))
++
++    def hors_ligne(_nom: str) -> Any:
++        raise OSError("réseau coupé")
++
++    faux_tiktoken = types.ModuleType("tiktoken")
++    faux_tiktoken.get_encoding = hors_ligne  # type: ignore[attr-defined]
++    monkeypatch.setitem(sys.modules, "tiktoken", faux_tiktoken)
++    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
++    monkeypatch.setattr(
++        httpx.HTTPTransport,
++        "handle_request",
++        lambda _self, _r: httpx.Response(200, json={"models": [{"name": "granite4.2:3b"}]}),
++    )
++    res = CliRunner().invoke(app, ["installer"])
++    assert res.exit_code == 1
++    assert "réseau coupé" in res.stderr
++    assert "installer l'extra local" in res.stderr
++    assert "  - minicpm5:1b-q4_k_m" in res.stdout
++    assert "  - minicpm5:2b-q4_k_m" in res.stdout
++    assert "granite4.2:3b" not in res.stdout
++
++
++def test_telecharger_encodage_sans_fichier_en_cache(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    demandes: list[str] = []
++    faux = types.ModuleType("tiktoken")
++    faux.get_encoding = demandes.append  # type: ignore[attr-defined]
++    monkeypatch.setitem(sys.modules, "tiktoken", faux)
++    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
++    with pytest.raises(WlError, match="absent du cache après téléchargement"):
++        telecharger_encodage()
++    assert demandes == ["o200k_base"]

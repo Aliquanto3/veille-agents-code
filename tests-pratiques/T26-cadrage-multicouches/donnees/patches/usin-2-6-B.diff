@@ -1,0 +1,1230 @@
+diff --git a/src/usine/adaptateurs/composite/__init__.py b/src/usine/adaptateurs/composite/__init__.py
+new file mode 100644
+index 0000000..3e9d824
+--- /dev/null
++++ b/src/usine/adaptateurs/composite/__init__.py
+@@ -0,0 +1,241 @@
++"""Source composite : le Journal jusqu'à l'injection, puis Jira (FR-49, AD-3, AD-4).
++
++`SourceComposite` rend tout le Journal et les seuls événements Jira d'horodatage
++> `horodatage_fin_injection`. Jira fait foi : tout écart entre ce flux rejoué et l'état Jira
++devient un `Evenement` `alignement` (`DetecteurAlignements`), que l'étape `extraction` persiste.
++Fonctions sans I/O : les événements viennent des `SourceTickets` reçus.
++"""
++
++import hashlib
++import logging
++from collections.abc import Iterable, Iterator, Mapping
++from dataclasses import dataclass
++from datetime import datetime
++from types import MappingProxyType
++
++from usine.contrats.erreurs import UsineErreur
++from usine.contrats.evenements import Evenement, NatureEvenement, SourceEvenement
++from usine.contrats.tickets import CHAMPS_PAR_TYPE, Champ, TypeTicket, rang_cle
++from usine.ports import SourceTickets
++
++__all__ = [
++    "CHAMPS_ETAT",
++    "DetecteurAlignements",
++    "EtatTicket",
++    "SourceComposite",
++    "alignements",
++    "convertir_etat_jira",
++    "etats_tickets",
++    "id_alignement",
++]
++
++journal_application = logging.getLogger(__name__)
++
++CHAMPS_ETAT: tuple[Champ, ...] = (
++    Champ.entite,
++    Champ.vague,
++    Champ.domaine,
++    Champ.gravite,
++    Champ.phase,
++    Champ.statut,
++    Champ.statut_test,
++    Champ.statut_certification,
++)
++"""Champs alignés : ceux de `domaine.instantanes.CHAMPS_ETAT` (ni titre, ni description)."""
++
++
++@dataclass(frozen=True)
++class EtatTicket:
++    """État d'un ticket après rejeu d'un flux d'événements."""
++
++    cle_ticket: str
++    type_ticket: TypeTicket
++    creation: Evenement
++    source: SourceEvenement
++    valeurs: Mapping[Champ, str | None]
++
++
++def etats_tickets(evenements: Iterable[Evenement]) -> dict[str, EtatTicket]:
++    """État de chaque ticket créé dans le flux ; la dernière valeur `vers` reçue gagne.
++
++    L'ordre est celui du flux. Un ticket sans événement de création est ignoré.
++    """
++    creations: dict[str, Evenement] = {}
++    valeurs: dict[str, dict[Champ, str | None]] = {}
++    for evenement in evenements:
++        if evenement.nature is NatureEvenement.creation:
++            creations.setdefault(evenement.cle_ticket, evenement)
++        elif evenement.champ is not None:
++            valeurs.setdefault(evenement.cle_ticket, {})[evenement.champ] = evenement.vers
++    return {
++        cle: EtatTicket(
++            cle_ticket=cle,
++            type_ticket=creation.type_ticket,
++            creation=creation,
++            source=creation.source,
++            valeurs=MappingProxyType(valeurs.get(cle, {})),
++        )
++        for cle, creation in creations.items()
++    }
++
++
++def id_alignement(cle: str, champ: Champ, vers: str | None) -> str:
++    """`A-<cle>-<champ>-<sha8>` ; `vers` absent est haché comme une chaîne vide."""
++    sha8 = hashlib.sha256((vers or "").encode("utf-8")).hexdigest()[:8]
++    return f"A-{cle}-{champ.value}-{sha8}"
++
++
++def _alignement(
++    ticket: EtatTicket, champ: Champ, de: str | None, vers: str | None, horodatage: datetime
++) -> Evenement:
++    return Evenement(
++        id_evenement=id_alignement(ticket.cle_ticket, champ, vers),
++        cle_ticket=ticket.cle_ticket,
++        type_ticket=ticket.type_ticket,
++        horodatage=horodatage,
++        nature=NatureEvenement.alignement,
++        champ=champ,
++        de=de,
++        vers=vers,
++        source=ticket.source,
++    )
++
++
++def alignements(
++    rejoues: Mapping[str, EtatTicket],
++    jira: Mapping[str, EtatTicket],
++    horodatage: datetime,
++) -> list[Evenement]:
++    """Un `alignement` par champ d'état différent, pour les tickets présents des deux côtés.
++
++    `de` est la valeur rejouée, `vers` la valeur Jira. Ordre : `rang_cle`, puis `CHAMPS_ETAT`.
++    """
++    ecarts: list[Evenement] = []
++    for cle in sorted(set(rejoues) & set(jira), key=rang_cle):
++        ticket = jira[cle]
++        for champ in CHAMPS_ETAT:
++            if champ not in CHAMPS_PAR_TYPE[ticket.type_ticket]:
++                continue
++            de = rejoues[cle].valeurs.get(champ)
++            vers = ticket.valeurs.get(champ)
++            if de != vers:
++                ecarts.append(_alignement(ticket, champ, de, vers, horodatage))
++    return ecarts
++
++
++def _chronologique(evenements: Iterable[Evenement]) -> list[Evenement]:
++    """Tri stable par horodatage : à égalité, l'ordre reçu est gardé."""
++    return sorted(evenements, key=lambda e: e.horodatage)
++
++
++def convertir_etat_jira(
++    evenements_jira: Iterable[Evenement],
++    horodatage_fin_injection: datetime,
++    horodatage: datetime,
++) -> list[Evenement]:
++    """État Jira à la fin d'injection, en événements tous datés de `horodatage`.
++
++    Par ticket : sa création, puis un `alignement` par champ d'état renseigné. `horodatage`
++    doit être rattaché à la Date d'injection.
++    """
++    avant = (
++        e
++        for e in _chronologique(evenements_jira)
++        if e.horodatage <= horodatage_fin_injection and e.nature is not NatureEvenement.alignement
++    )
++    etats = etats_tickets(avant)
++    convertis: list[Evenement] = []
++    for cle in sorted(etats, key=rang_cle):
++        ticket = etats[cle]
++        convertis.append(ticket.creation.model_copy(update={"horodatage": horodatage}))
++        for champ in CHAMPS_ETAT:
++            vers = ticket.valeurs.get(champ)
++            if vers is not None:
++                convertis.append(_alignement(ticket, champ, None, vers, horodatage))
++    return convertis
++
++
++def _fusionner(
++    journal: Iterable[Evenement],
++    jira: Iterable[Evenement],
++    horodatage_fin_injection: datetime,
++) -> list[Evenement]:
++    """Journal puis Jira après la coupure, triés ; premier `id_evenement` rencontré gardé."""
++    apres = (e for e in jira if e.horodatage > horodatage_fin_injection)
++    vus: set[str] = set()
++    flux: list[Evenement] = []
++    for evenement in _chronologique([*journal, *apres]):
++        if evenement.id_evenement not in vus:
++            vus.add(evenement.id_evenement)
++            flux.append(evenement)
++    return flux
++
++
++class SourceComposite:
++    """Port `SourceTickets` sur le Journal et Jira, coupés à la fin d'injection."""
++
++    def __init__(
++        self,
++        journal: SourceTickets,
++        jira: SourceTickets,
++        horodatage_fin_injection: datetime,
++    ) -> None:
++        self._journal = journal
++        self._jira = jira
++        self._fin = horodatage_fin_injection
++
++    def evenements(self, depuis: datetime | None = None) -> Iterator[Evenement]:
++        """Événements d'horodatage ≥ `depuis` ; à égalité, ceux du Journal d'abord."""
++        if depuis is not None and (depuis.tzinfo is None or depuis.utcoffset() is None):
++            raise UsineErreur(f"SourceComposite : « depuis » sans fuseau : {depuis!r}")
++        yield from _fusionner(
++            self._journal.evenements(depuis), self._jira.evenements(depuis), self._fin
++        )
++
++
++class DetecteurAlignements:
++    """Écarts entre le flux composite rejoué et l'état Jira."""
++
++    def __init__(self, journal: SourceTickets, horodatage_fin_injection: datetime) -> None:
++        self._journal = journal
++        self._fin = horodatage_fin_injection
++
++    @property
++    def horodatage_fin_injection(self) -> datetime:
++        """Instant de coupure entre le Journal et Jira."""
++        return self._fin
++
++    def detecter(
++        self, evenements_jira: Iterable[Evenement], horodatage: datetime
++    ) -> list[Evenement]:
++        """Nouveaux `alignement`, datés de `horodatage`.
++
++        `evenements_jira` : tout ce qui est stocké et extrait, alignements compris. L'état Jira
++        ignore ces derniers. Un `horodatage` qui ne suit pas la fin d'injection lève une
++        `UsineErreur`.
++        """
++        if horodatage <= self._fin:
++            raise UsineErreur(
++                f"alignement impossible : repère {horodatage.isoformat()} non postérieur à la"
++                f" fin d'injection {self._fin.isoformat()}"
++            )
++        vus: dict[str, Evenement] = {}
++        for evenement in evenements_jira:
++            vus.setdefault(evenement.id_evenement, evenement)
++        connus = _chronologique(vus.values())
++        rejoues = etats_tickets(_fusionner(self._journal.evenements(), connus, self._fin))
++        jira = etats_tickets(e for e in connus if e.nature is not NatureEvenement.alignement)
++        for cle in sorted(set(jira) - set(rejoues), key=rang_cle):
++            journal_application.warning(
++                "ticket Jira %s antérieur à la fin d'injection et absent du Journal : non aligné",
++                cle,
++            )
++        nouveaux: list[Evenement] = []
++        for ecart in alignements(rejoues, jira, horodatage):
++            if ecart.id_evenement in vus:
++                journal_application.warning(
++                    "écart persistant, alignement %s déjà enregistré", ecart.id_evenement
++                )
++            else:
++                nouveaux.append(ecart)
++        return nouveaux
+diff --git a/src/usine/adaptateurs/entrepot_duckdb/extraction.py b/src/usine/adaptateurs/entrepot_duckdb/extraction.py
+index b6f9666..dde9d45 100644
+--- a/src/usine/adaptateurs/entrepot_duckdb/extraction.py
++++ b/src/usine/adaptateurs/entrepot_duckdb/extraction.py
+@@ -4,15 +4,21 @@ Le nouveau repère est l'instant `horloge()` pris avant l'appel à la source : t
+ modification faite pendant l'extraction est revue au Passage suivant. Événements et repère
+ sont validés ensemble par `EntrepotExtraction.enregistrer`, ou pas du tout.
+ 
++Avec un `DetecteurAlignements` (source composite), le lot extrait est comparé au Journal avant
++d'être enregistré, et les alignements détectés partent dans la même transaction, datés du repère.
++
+ `EtapeExtraction` (port `Etape`) est la seule à ouvrir l'entrepôt, avec la composition.
+ """
+ 
+-from collections.abc import Callable
++from collections.abc import Callable, Iterator
+ from dataclasses import dataclass
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+ 
++from usine.adaptateurs.composite import DetecteurAlignements
+ from usine.adaptateurs.entrepot_duckdb.entrepot import EntrepotDuckDB
++from usine.contrats.erreurs import UsineErreur
++from usine.contrats.evenements import Evenement, NatureEvenement
+ from usine.contrats.passage import ContextePassage, ResultatEtape, StatutEtape
+ from usine.ports import EntrepotExtraction, SourceTickets
+ from usine.ports.consultation import Consultation
+@@ -39,12 +45,19 @@ def extraire(
+     entrepot: EntrepotExtraction,
+     marge: timedelta,
+     horloge: Callable[[], datetime] = _maintenant,
++    detecteur: DetecteurAlignements | None = None,
+ ) -> ResultatExtraction:
+     """Stocke les événements de `source` depuis `repère − marge` et avance le repère."""
+     precedent = entrepot.repere()
+     repere = horloge()
+     depuis = None if precedent is None else precedent - marge
+-    ajouts = entrepot.enregistrer(source.evenements(depuis), repere)
++    if detecteur is None:
++        ajouts = entrepot.enregistrer(source.evenements(depuis), repere)
++    else:
++        stock = list(entrepot.evenements())
++        lot = list(source.evenements(depuis))
++        nouveaux = detecteur.detecter([*stock, *lot], repere)
++        ajouts = entrepot.enregistrer([*lot, *nouveaux], repere)
+     return ResultatExtraction(ajouts=ajouts, repere=repere, depuis=depuis)
+ 
+ 
+@@ -52,7 +65,8 @@ class EtapeExtraction:
+     """Étape `extraction` : ouvre l'entrepôt `chemin` et y verse la source.
+ 
+     `fermer` (ex. fermeture du client Jira de la source) est appelé après l'étape, qu'elle
+-    réussisse ou échoue.
++    réussisse ou échoue. Après une extraction validée, l'étape garde une copie du stock :
++    `evenements` en fait la source Jira de `SourceComposite`, sans rouvrir l'entrepôt.
+     """
+ 
+     def __init__(
+@@ -62,12 +76,15 @@ class EtapeExtraction:
+         marge: timedelta,
+         horloge: Callable[[], datetime] = _maintenant,
+         fermer: Callable[[], None] | None = None,
++        detecteur: DetecteurAlignements | None = None,
+     ) -> None:
+         self._source = source
+         self._chemin = chemin
+         self._marge = marge
+         self._horloge = horloge
+         self._fermer = fermer
++        self._detecteur = detecteur
++        self._stock: tuple[Evenement, ...] | None = None
+ 
+     @property
+     def source(self) -> SourceTickets:
+@@ -93,7 +110,32 @@ class EtapeExtraction:
+     def executer(self, ctx: ContextePassage[Consultation]) -> ResultatEtape:
+         """Extrait dans l'entrepôt ; une erreur laisse événements et repère inchangés."""
+         try:
+-            extraire(self._source, EntrepotDuckDB(self._chemin), self._marge, self._horloge)
++            entrepot = EntrepotDuckDB(self._chemin)
++            extraire(self._source, entrepot, self._marge, self._horloge, self._detecteur)
++            self._stock = tuple(entrepot.evenements())
+         finally:
+             self.fermer()
+         return ResultatEtape(StatutEtape.reussie)
++
++    def _stock_valide(self) -> tuple[Evenement, ...]:
++        if self._stock is None:
++            raise UsineErreur(
++                f"{self._chemin} : étape « extraction » non exécutée, aucun événement à lire"
++            )
++        return self._stock
++
++    def evenements(self, depuis: datetime | None = None) -> Iterator[Evenement]:
++        """Événements stockés d'horodatage ≥ `depuis`, après `executer` (port `SourceTickets`)."""
++        stock = self._stock_valide()
++        if depuis is not None and (depuis.tzinfo is None or depuis.utcoffset() is None):
++            raise UsineErreur(f"{self._chemin} : « depuis » sans fuseau : {depuis!r}")
++        return (e for e in stock if depuis is None or e.horodatage >= depuis)
++
++    @property
++    def nb_alignements(self) -> int:
++        """Alignements stockés postérieurs à la fin d'injection (0 sans détecteur)."""
++        stock = self._stock_valide()
++        if self._detecteur is None:
++            return 0
++        fin = self._detecteur.horodatage_fin_injection
++        return sum(e.nature is NatureEvenement.alignement and e.horodatage > fin for e in stock)
+diff --git a/src/usine/chaine/execution.py b/src/usine/chaine/execution.py
+index 6c10fca..30b4127 100644
+--- a/src/usine/chaine/execution.py
++++ b/src/usine/chaine/execution.py
+@@ -47,8 +47,13 @@ def executer_passage(
+     horloge: Callable[[], datetime],
+     alea: Callable[[], str],
+     donnees: DonneesPassage,
++    horodatage_extraction: datetime | None = None,
++    nb_alignements: Callable[[], int] = lambda: 0,
+ ) -> ManifestePassage:
+-    """Exécute toutes les étapes du registre et publie le Passage ; lève une `UsineErreur`."""
++    """Exécute toutes les étapes du registre et publie le Passage ; lève une `UsineErreur`.
++
++    `nb_alignements` est lu à la création du manifeste, après toutes les étapes.
++    """
+     manquantes = [etape.value for etape in Etape if etape not in registre]
+     if manquantes:
+         raise UsineErreur(f"étape(s) absente(s) du registre : {', '.join(manquantes)}")
+@@ -91,10 +96,11 @@ def executer_passage(
+             source=donnees.source,
+             horodatage_debut=debut,
+             horodatage_fin=horloge(),
++            horodatage_extraction=horodatage_extraction,
+             version_grille=donnees.version_grille,
+             version_donnees=donnees.version_donnees,
+             cout_llm_eur=Decimal(0),
+-            nb_alignements=0,
++            nb_alignements=nb_alignements(),
+             nb_tickets=nb_tickets,
+             etapes=tuple(executions),
+         )
+diff --git a/src/usine/composition.py b/src/usine/composition.py
+index 0a110db..0ab123b 100644
+--- a/src/usine/composition.py
++++ b/src/usine/composition.py
+@@ -16,9 +16,14 @@ L'étape `extraction` verse Jira dans `donnees/entrepot.duckdb` (`EtapeExtractio
+ `config/jira.yaml` existe, hors Mode repli, et que le secret de lecture de sa plateforme est
+ présent (`mode: cloud` : `JIRA_TOKEN_LECTURE`, puis `JIRA_EMAIL` exigé ; `mode: dc` :
+ `JIRA_DC_PAT`) ; l'adaptateur (`SourceJiraCloud` ou `SourceJiraDC`) suit `mode`. Sinon elle
+-reste un bouchon et le Journal est la seule source. `instantanes` lit toujours le Journal
+-(source composite : Story 2.6). Les services de l'UI vivent dans
+-`ui/cli.py`, l'écriture du Journal dans `generateur.journal.ecrire_journal`.
++reste un bouchon et le Journal est la seule source.
++
++Avec le manifeste d'injection et une `EtapeExtraction`, le Passage est composite :
++`instantanes` lit `SourceComposite` (Journal, puis Jira après la fin d'injection), l'étape
++`extraction` persiste les alignements, et un même instant `horloge()` sert de repère, de
++`horodatage_extraction` et d'entrée de `version_donnees`. Sinon `instantanes` lit le Journal
++seul. Les services de l'UI vivent dans `ui/cli.py`, l'écriture du Journal dans
++`generateur.journal.ecrire_journal`.
+ """
+ 
+ import secrets
+@@ -31,6 +36,7 @@ from types import MappingProxyType
+ 
+ from pydantic import SecretStr
+ 
++from usine.adaptateurs.composite import DetecteurAlignements, SourceComposite
+ from usine.adaptateurs.entrepot_duckdb import CHEMIN_ENTREPOT, EtapeExtraction
+ from usine.adaptateurs.jira_cloud import SourceJiraCloud
+ from usine.adaptateurs.jira_dc import SourceJiraDC
+@@ -89,6 +95,7 @@ from usine.ports.consultation import Consultation
+ from usine.ports.etape import Etape as PortEtape
+ from usine.ports.fournisseur_llm import FournisseurLLM
+ from usine.ports.pseudonymiseur import Pseudonymiseur
++from usine.ports.source_tickets import SourceTickets
+ from usine.rendu.etape import EtapeRendu
+ 
+ CHEMIN_GABARIT = Path("gabarits") / "rapport.pptx"
+@@ -111,6 +118,8 @@ class Rapport:
+     chemin_verrou: Path
+     url_jira: str | None = None
+     """URL du site Jira pour `url_ticket` ; `None` en Mode repli ou sans `config/jira.yaml`."""
++    horodatage_extraction: datetime | None = None
++    """Repère d'un Passage composite ; `None` quand le Journal est la seule source."""
+ 
+     def fabrique_consultation(self, date_arrete: date) -> Callable[[Path], Consultation]:
+         """Fabrique de la `Consultation` d'un Passage de ce rapport à la Date d'arrêté."""
+@@ -226,6 +235,8 @@ def _etape_extraction(
+     jira: ConfigJira | None,
+     secrets_usine: Secrets,
+     horloge: Callable[[], datetime],
++    detecteur: DetecteurAlignements | None,
++    repere: Callable[[], datetime],
+ ) -> PortEtape:
+     """Étape `extraction` : Jira (`mode` de `config/jira.yaml`) vers l'entrepôt, ou bouchon.
+ 
+@@ -253,8 +264,9 @@ def _etape_extraction(
+         source,
+         racine / CHEMIN_ENTREPOT,
+         timedelta(minutes=jira.marge_extraction_minutes),
+-        horloge,
++        repere,
+         fermer=client.fermer,
++        detecteur=detecteur,
+     )
+ 
+ 
+@@ -269,7 +281,8 @@ def construire_rapport(
+     En Palier 2, `fournisseur` est obligatoire ; sans `pseudonymiseur`, `PseudonymiseurHmac`
+     est construit et exige `USINE_CLE_PSEUDO`. Toute absence lève une `UsineErreur` avant tout
+     Passage. `horloge` date les traces LLM et l'extraction Jira (repère, restriction
+-    `updated`).
++    `updated`) ; avec le manifeste d'injection, le repère est pris une fois, à la
++    construction.
+     """
+     repertoire_config = racine / "config"
+     chaine = charger_yaml(repertoire_config / "chaine.yaml", ConfigChaine)
+@@ -291,13 +304,14 @@ def construire_rapport(
+     chemin_manifeste = racine / CHEMIN_MANIFESTE_INJECTION
+     manifeste = charger_manifeste(chemin_manifeste) if chemin_manifeste.exists() else None
+     source = SourceJournal(chemin_journal, manifeste)
+-    empreinte_donnees = version_donnees(_octets(chemin_journal, "Journal"), None)
++    octets_journal = _octets(chemin_journal, "Journal")
++    empreinte_donnees = version_donnees(octets_journal, None)
+     premier_jour = source.entete.ancrage_semaines
+     entites = [entite.code for entite in programme.entites]
+ 
++    passerelle: Passerelle | None = None
+     registre: dict[Etape, PortEtape] = {
+         Etape.extraction: EtapeBouchon(),
+-        Etape.instantanes: EtapeInstantanes(source, premier_jour),
+         Etape.kpi: EtapeBouchon(),
+         Etape.meteo: EtapeMeteo(grille, empreinte_grille, entites, premier_jour, programme),
+         Etape.prevision: EtapeBouchon(),
+@@ -318,16 +332,38 @@ def construire_rapport(
+         passerelle = Passerelle(
+             fournisseur, pseudonymiseur, CacheLLMSqlite(racine / CHEMIN_CACHE_LLM), horloge
+         )
++    detecteur: DetecteurAlignements | None = None
++    instant: datetime | None = None
++    repere = horloge
++    empreinte_composite = empreinte_donnees
++    if manifeste is not None:
++        detecteur = DetecteurAlignements(source, manifeste.horodatage_fin_injection)
++        instant_pris = horloge()
++        instant, repere = instant_pris, lambda: instant_pris
++        # Refuse un instant sans fuseau avant l'ouverture du client.
++        empreinte_composite = version_donnees(octets_journal, instant)
++    # Après toutes les validations : le client Jira n'est ouvert qu'à ce point.
++    extraction = _etape_extraction(racine, jira, secrets_usine, horloge, detecteur, repere)
++    registre[Etape.extraction] = extraction
++    source_instantanes: SourceTickets = source
++    nom_source = "journal"
++    horodatage_extraction: datetime | None = None
++    if manifeste is not None and isinstance(extraction, EtapeExtraction):
++        source_instantanes = SourceComposite(source, extraction, manifeste.horodatage_fin_injection)
++        nom_source = "composite"
++        horodatage_extraction = instant
++        empreinte_donnees = empreinte_composite
++    registre[Etape.instantanes] = EtapeInstantanes(source_instantanes, premier_jour)
++    if passerelle is not None:
+         registre[Etape.explications] = EtapeExplications(passerelle, empreinte_donnees)
+-    # En dernier : le client Jira n'est ouvert qu'une fois tout le reste validé.
+-    registre[Etape.extraction] = _etape_extraction(racine, jira, secrets_usine, horloge)
+     return Rapport(
+         configuration=configuration,
+         registre=MappingProxyType({etape: registre[etape] for etape in Etape}),
+-        donnees=DonneesPassage("journal", empreinte_grille, empreinte_donnees),
++        donnees=DonneesPassage(nom_source, empreinte_grille, empreinte_donnees),
+         racine_sorties=racine / REPERTOIRE_SORTIES,
+         chemin_verrou=racine / CHEMIN_VERROU,
+         url_jira=_url_jira(secrets_usine.usine_mode_repli, jira),
++        horodatage_extraction=horodatage_extraction,
+     )
+ 
+ 
+@@ -364,6 +400,13 @@ def lancer_rapport(
+     verifier_date_arrete(date_arrete)
+     with verrou_exclusif(racine / CHEMIN_VERROU):
+         rapport = construire_rapport(racine, fournisseur, pseudonymiseur, horloge)
++        extraction = rapport.registre[Etape.extraction]
++
++        def nb_alignements() -> int:
++            if rapport.horodatage_extraction is None or not isinstance(extraction, EtapeExtraction):
++                return 0
++            return extraction.nb_alignements
++
+         try:
+             ecrivain = EcrivainPassage(rapport.racine_sorties, horloge)
+             manifeste = executer_passage(
+@@ -375,10 +418,11 @@ def lancer_rapport(
+                 horloge,
+                 alea,
+                 rapport.donnees,
++                horodatage_extraction=rapport.horodatage_extraction,
++                nb_alignements=nb_alignements,
+             )
+         finally:
+             # Client Jira fermé même si le Passage échoue avant l'étape `extraction`.
+-            extraction = rapport.registre[Etape.extraction]
+             if isinstance(extraction, EtapeExtraction):
+                 extraction.fermer()
+     repertoire = ecrivain.repertoire_publie
+diff --git a/tests/contrat/source_tickets/fabriques.py b/tests/contrat/source_tickets/fabriques.py
+index 93b5217..721aa43 100644
+--- a/tests/contrat/source_tickets/fabriques.py
++++ b/tests/contrat/source_tickets/fabriques.py
+@@ -21,6 +21,7 @@ from tests.unit.adaptateurs.jira_dc.outils import (
+ )
+ from tests.unit.adaptateurs.jira_dc.outils import source_fixtures_dc
+ from tests.unit.adaptateurs.journal.outils import cle_jira, manifeste_pour
++from usine.adaptateurs.composite import SourceComposite
+ from usine.adaptateurs.journal import SourceJournal
+ from usine.config import charger_yaml
+ from usine.contrats.config import ConfigProgramme
+@@ -157,6 +158,25 @@ def fabrique_jira_dc() -> CasSourceTickets:
+     return CasSourceTickets(source_fixtures_dc(), evenements_attendus_dc())
+ 
+ 
++def fabrique_composite() -> CasSourceTickets:
++    """`SourceComposite` : mini-flux en Journal, puis un ticket Jira créé après la coupure.
++
++    Un événement Jira antérieur à la coupure doit être écarté.
++    """
++    journal = evenements_essai()
++    fin = T0 + timedelta(hours=100)
++    communs = {"cle_ticket": "DEMO-3", "source": SourceEvenement.jira_cloud}
++    apres = tuple(
++        e.model_copy(
++            update={**communs, "id_evenement": identifiant, "horodatage": fin + timedelta(hours=1)}
++        )
++        for e, identifiant in ((journal[0], "C-10003"), (journal[2], "C-10003-gravite"))
++    )
++    avant = journal[0].model_copy(update={**communs, "id_evenement": "C-10004"})
++    source = SourceComposite(SourceEnMemoire(journal), SourceEnMemoire((avant, *apres)), fin)
++    return CasSourceTickets(source, journal + apres)
++
++
+ FABRIQUES: list[tuple[str, Callable[[], CasSourceTickets]]] = [
+     ("source_en_memoire", fabrique_source_en_memoire),
+     ("journal_genere", fabrique_journal_genere),
+@@ -164,4 +184,5 @@ FABRIQUES: list[tuple[str, Callable[[], CasSourceTickets]]] = [
+     ("journal_correspondance", fabrique_journal_correspondance),
+     ("jira_cloud", fabrique_jira_cloud),
+     ("jira_dc", fabrique_jira_dc),
++    ("composite", fabrique_composite),
+ ]
+diff --git a/tests/unit/adaptateurs/composite/__init__.py b/tests/unit/adaptateurs/composite/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/unit/adaptateurs/composite/outils.py b/tests/unit/adaptateurs/composite/outils.py
+new file mode 100644
+index 0000000..433b7e6
+--- /dev/null
++++ b/tests/unit/adaptateurs/composite/outils.py
+@@ -0,0 +1,72 @@
++"""Outils des tests de la source composite : tickets Jira fictifs bâtis depuis un Journal."""
++
++from collections.abc import Iterable, Mapping
++from datetime import UTC, datetime, timedelta
++from typing import Any
++
++from tests.contrat.source_tickets.fabriques import evenements_essai
++from tests.unit.adaptateurs.jira_http.outils import config_jira
++from usine.adaptateurs.composite import CHAMPS_ETAT, EtatTicket, etats_tickets
++from usine.adaptateurs.jira_cloud import convertir_ticket
++from usine.contrats.evenements import Evenement, NatureEvenement, SourceEvenement
++from usine.contrats.tickets import CHAMPS_PAR_TYPE, Champ
++
++FIN = datetime(2026, 10, 12, 8, 20, tzinfo=UTC)
++"""Fin d'injection fictive, après le dernier événement du mini-Journal."""
++CREATION_JIRA = FIN - timedelta(minutes=10)
++"""Création des tickets dans Jira, pendant l'injection."""
++REPERE = FIN + timedelta(days=1)
++
++
++def ticket_jira(
++    identifiant: str,
++    etat: EtatTicket,
++    valeurs: Mapping[Champ, str | None] | None = None,
++    creation: datetime = CREATION_JIRA,
++) -> dict[str, Any]:
++    """Objet Jira d'un ticket dans l'état `etat`, surchargé par `valeurs`."""
++    config = config_jira("cloud")
++    courantes = {**etat.valeurs, **(valeurs or {})}
++    noms_types = {canonique: nom for nom, canonique in config.types_tickets.items()}
++    champs: dict[str, Any] = {
++        "issuetype": {"name": noms_types[etat.type_ticket]},
++        "created": creation.isoformat(),
++    }
++    for champ in CHAMPS_ETAT:
++        valeur = courantes.get(champ)
++        if champ not in CHAMPS_PAR_TYPE[etat.type_ticket] or valeur is None:
++            continue
++        noms = {canonique: nom for nom, canonique in config.valeurs.get(champ, {}).items()}
++        champs[config.champs[champ]] = {"value": noms.get(valeur, valeur)}
++    return {"id": identifiant, "key": etat.cle_ticket, "fields": champs}
++
++
++def evenements_jira(
++    valeurs: Mapping[str, Mapping[Champ, str | None]] | None = None,
++    journal: Iterable[Evenement] | None = None,
++) -> list[Evenement]:
++    """Événements Jira (sans changelog) des tickets dans l'état final de `journal`."""
++    etats = etats_tickets(evenements_essai() if journal is None else journal)
++    convertis: list[Evenement] = []
++    for rang, (cle, etat) in enumerate(etats.items(), start=1):
++        ticket = ticket_jira(str(9000 + rang), etat, (valeurs or {}).get(cle))
++        convertis += convertir_ticket(ticket, [], config_jira("cloud"), SourceEvenement.jira_cloud)
++    return convertis
++
++
++def transition_jira(
++    horodatage: datetime, de: str, vers: str, identifiant: str = "30001-1"
++) -> Evenement:
++    """Transition Jira de `DEMO-1`."""
++    modele = evenements_jira()[0]
++    return Evenement(
++        id_evenement=identifiant,
++        cle_ticket="DEMO-1",
++        type_ticket=modele.type_ticket,
++        horodatage=horodatage,
++        nature=NatureEvenement.transition,
++        champ=Champ.statut,
++        de=de,
++        vers=vers,
++        source=SourceEvenement.jira_cloud,
++    )
+diff --git a/tests/unit/adaptateurs/composite/test_composite.py b/tests/unit/adaptateurs/composite/test_composite.py
+new file mode 100644
+index 0000000..bd8ca3c
+--- /dev/null
++++ b/tests/unit/adaptateurs/composite/test_composite.py
+@@ -0,0 +1,215 @@
++"""Source composite, conversion de l'état Jira et détection des alignements (Story 2.6)."""
++
++import logging
++from collections.abc import Iterable
++from datetime import date, datetime, timedelta
++
++import polars as pl
++import pytest
++from polars.testing import assert_frame_equal
++
++from tests.contrat.source_tickets.fabriques import evenements_essai
++from tests.doublures import SourceEnMemoire
++from tests.unit.adaptateurs.composite.outils import (
++    CREATION_JIRA,
++    FIN,
++    REPERE,
++    evenements_jira,
++    transition_jira,
++)
++from usine.adaptateurs import composite
++from usine.adaptateurs.composite import (
++    DetecteurAlignements,
++    SourceComposite,
++    alignements,
++    convertir_etat_jira,
++    etats_tickets,
++    id_alignement,
++)
++from usine.contrats.erreurs import UsineErreur
++from usine.contrats.evenements import Evenement, NatureEvenement, SourceEvenement
++from usine.contrats.tickets import Champ, TypeTicket
++from usine.domaine import instantanes
++
++DATE_INJECTION = date(2026, 10, 9)
++
++
++def _detecter(jira: Iterable[Evenement], repere: datetime = REPERE) -> list[Evenement]:
++    return DetecteurAlignements(SourceEnMemoire(evenements_essai()), FIN).detecter(jira, repere)
++
++
++def test_champs_d_etat_identiques_a_ceux_du_domaine() -> None:
++    assert composite.CHAMPS_ETAT == instantanes.CHAMPS_ETAT
++
++
++def test_etats_tickets_derniere_valeur_dans_l_ordre_du_flux() -> None:
++    etats = etats_tickets(evenements_essai())
++    assert list(etats) == ["DEMO-1", "DEMO-2"]
++    assert etats["DEMO-1"].creation == evenements_essai()[0]
++    assert etats["DEMO-1"].source is SourceEvenement.journal
++    assert dict(etats["DEMO-1"].valeurs) == {
++        Champ.statut: "fermee",
++        Champ.gravite: "bloquante",
++        Champ.entite: "ENT-A",
++    }
++    # Sans création, le ticket n'a pas d'état.
++    assert etats_tickets(evenements_essai()[1:4]) == {}
++
++
++@pytest.mark.parametrize(
++    ("vers", "attendu"),
++    [
++        ("majeure", "A-DEMO-1-gravite-aa88d5f0"),
++        (None, "A-DEMO-1-gravite-e3b0c442"),
++        ("", "A-DEMO-1-gravite-e3b0c442"),
++    ],
++)
++def test_id_alignement(vers: str | None, attendu: str) -> None:
++    assert id_alignement("DEMO-1", Champ.gravite, vers) == attendu
++
++
++def _jira_a(horodatage: datetime, identifiant: str) -> Evenement:
++    return transition_jira(horodatage, "fermee", "rejetee", identifiant)
++
++
++def test_coupure_a_la_microseconde_et_ordre() -> None:
++    journal = evenements_essai()
++    egal = journal[-1].model_copy(
++        update={"id_evenement": "J-egal", "horodatage": FIN + timedelta(hours=1)}
++    )
++    jira = [
++        _jira_a(FIN - timedelta(minutes=1), "avant"),
++        _jira_a(FIN, "exact"),
++        _jira_a(FIN + timedelta(microseconds=1), "apres"),
++        _jira_a(FIN + timedelta(hours=1), "a-egalite"),
++        _jira_a(FIN + timedelta(hours=2), "J-9"),  # identifiant déjà porté par le Journal
++    ]
++    source = SourceComposite(SourceEnMemoire([*journal, egal]), SourceEnMemoire(jira), FIN)
++    ids = [e.id_evenement for e in source.evenements()]
++    assert ids == [*(f"J-{n}" for n in range(1, 10)), "apres", "J-egal", "a-egalite"]
++
++
++def test_depuis_filtre_les_deux_parts() -> None:
++    jira = [_jira_a(FIN + timedelta(hours=1), "j1"), _jira_a(FIN + timedelta(hours=2), "j2")]
++    source = SourceComposite(SourceEnMemoire(evenements_essai()), SourceEnMemoire(jira), FIN)
++    dernier = evenements_essai()[-1].horodatage
++    assert [e.id_evenement for e in source.evenements(dernier)] == ["J-9", "j1", "j2"]
++    assert [e.id_evenement for e in source.evenements(FIN + timedelta(hours=2))] == ["j2"]
++    with pytest.raises(UsineErreur, match="sans fuseau"):
++        list(source.evenements(datetime(2026, 10, 5, 8, 0)))  # noqa: DTZ001
++
++
++def _instantane(evenements: Iterable[Evenement]) -> pl.DataFrame:
++    return instantanes.instantane(instantanes.tickets_etats(evenements, [DATE_INJECTION]))
++
++
++def test_coherence_a_la_date_d_injection() -> None:
++    """FR-49 : l'état Jira converti donne le même Instantané que le Journal."""
++    horodatage = evenements_essai()[-1].horodatage
++    attendu = _instantane(evenements_essai())
++    assert attendu.height == 2
++    assert_frame_equal(
++        _instantane(convertir_etat_jira(evenements_jira(), FIN, horodatage)), attendu
++    )
++    modifie = evenements_jira({"DEMO-1": {Champ.gravite: "majeure"}})
++    with pytest.raises(AssertionError):
++        assert_frame_equal(_instantane(convertir_etat_jira(modifie, FIN, horodatage)), attendu)
++
++
++def test_convertir_etat_jira_arrete_a_la_fin_d_injection() -> None:
++    horodatage = evenements_essai()[-1].horodatage
++    apres = transition_jira(FIN + timedelta(seconds=1), "fermee", "rejetee")
++    convertis = convertir_etat_jira([*evenements_jira(), apres], FIN, horodatage)
++    assert {e.horodatage for e in convertis} == {horodatage}
++    assert [e.id_evenement for e in convertis if e.cle_ticket == "DEMO-1"] == [
++        "C-9001",
++        id_alignement("DEMO-1", Champ.entite, "ENT-A"),
++        id_alignement("DEMO-1", Champ.gravite, "bloquante"),
++        id_alignement("DEMO-1", Champ.statut, "fermee"),
++    ]
++    assert [e.nature for e in convertis[:2]] == [
++        NatureEvenement.creation,
++        NatureEvenement.alignement,
++    ]
++
++
++def test_un_ecart_donne_un_seul_alignement() -> None:
++    jira = evenements_jira({"DEMO-1": {Champ.gravite: "majeure"}})
++    assert _detecter(jira) == [
++        Evenement(
++            id_evenement="A-DEMO-1-gravite-aa88d5f0",
++            cle_ticket="DEMO-1",
++            type_ticket=TypeTicket.anomalie,
++            horodatage=REPERE,
++            nature=NatureEvenement.alignement,
++            champ=Champ.gravite,
++            de="bloquante",
++            vers="majeure",
++            source=SourceEvenement.jira_cloud,
++        )
++    ]
++
++
++def test_champ_vide_dans_jira() -> None:
++    (ecart,) = _detecter(evenements_jira({"DEMO-1": {Champ.gravite: None}}))
++    assert (ecart.champ, ecart.de, ecart.vers) == (Champ.gravite, "bloquante", None)
++
++
++def test_aucun_alignement_si_etats_egaux_ou_transition_posterieure() -> None:
++    assert _detecter(evenements_jira()) == []
++    reouverture = transition_jira(FIN + timedelta(hours=1), "fermee", "en_analyse")
++    assert _detecter([*evenements_jira(), reouverture]) == []
++
++
++def test_transition_avant_la_coupure_compte_dans_l_etat_jira() -> None:
++    avant = transition_jira(FIN - timedelta(minutes=1), "fermee", "en_analyse")
++    (ecart,) = _detecter([*evenements_jira(), avant])
++    assert (ecart.champ, ecart.de, ecart.vers) == (Champ.statut, "fermee", "en_analyse")
++
++
++def test_ticket_absent_d_un_cote(caplog: pytest.LogCaptureFixture) -> None:
++    # DEMO-2 manque dans Jira ; DEMO-7 manque dans le Journal.
++    inconnu = evenements_jira()[0].model_copy(
++        update={"id_evenement": "C-7", "cle_ticket": "DEMO-7", "horodatage": CREATION_JIRA}
++    )
++    jira = [e for e in evenements_jira() if e.cle_ticket == "DEMO-1"]
++    with caplog.at_level(logging.WARNING):
++        assert _detecter([*jira, inconnu]) == []
++    assert "DEMO-7" in caplog.text
++    assert "DEMO-2" not in caplog.text
++
++
++def test_ecart_persistant_deja_enregistre(caplog: pytest.LogCaptureFixture) -> None:
++    jira = evenements_jira({"DEMO-1": {Champ.gravite: "majeure"}})
++    (premier,) = _detecter(jira)
++    plus_tard = REPERE + timedelta(days=1)
++    # L'alignement stocké comble l'écart : rien de neuf, pas d'avertissement.
++    with caplog.at_level(logging.WARNING):
++        assert _detecter([*jira, premier], plus_tard) == []
++    assert caplog.text == ""
++    # Un alignement postérieur recouvre le premier : l'écart revient, sous le même identifiant.
++    masque = premier.model_copy(
++        update={
++            "id_evenement": "A-masque",
++            "horodatage": REPERE + timedelta(hours=1),
++            "de": "majeure",
++            "vers": "mineure",
++        }
++    )
++    with caplog.at_level(logging.WARNING):
++        assert _detecter([*jira, premier, masque], plus_tard) == []
++    assert premier.id_evenement in caplog.text
++
++
++@pytest.mark.parametrize("repere", [FIN, FIN - timedelta(seconds=1)])
++def test_repere_non_posterieur_a_la_fin_d_injection(repere: datetime) -> None:
++    with pytest.raises(UsineErreur) as erreur:
++        _detecter(evenements_jira(), repere)
++    assert repere.isoformat() in str(erreur.value)
++    assert FIN.isoformat() in str(erreur.value)
++
++
++def test_alignements_ignore_les_tickets_d_un_seul_cote() -> None:
++    etats = etats_tickets(evenements_essai())
++    assert alignements(etats, {}, REPERE) == []
++    assert alignements({}, etats, REPERE) == []
+diff --git a/tests/unit/adaptateurs/entrepot_duckdb/test_extraction.py b/tests/unit/adaptateurs/entrepot_duckdb/test_extraction.py
+index af41a5b..5f3c432 100644
+--- a/tests/unit/adaptateurs/entrepot_duckdb/test_extraction.py
++++ b/tests/unit/adaptateurs/entrepot_duckdb/test_extraction.py
+@@ -1,7 +1,7 @@
+ """Extraction incrémentale : repère, marge, atomicité et bout en bout sur Jira Cloud (Story 2.3)."""
+ 
+ import json
+-from collections.abc import Callable, Iterator
++from collections.abc import Callable, Iterable, Iterator
+ from datetime import UTC, date, datetime, timedelta
+ from pathlib import Path
+ from typing import cast
+@@ -10,12 +10,14 @@ import pytest
+ 
+ from tests.contrat.source_tickets.fabriques import evenements_essai
+ from tests.doublures import SourceEnMemoire
++from tests.unit.adaptateurs.composite.outils import FIN, REPERE, evenements_jira
+ from tests.unit.adaptateurs.jira_cloud.outils import (
+     CHEMIN_RECHERCHE,
+     ServeurFixtures,
+     evenements_attendus,
+ )
+ from tests.unit.adaptateurs.jira_http.outils import config_jira
++from usine.adaptateurs.composite import DetecteurAlignements
+ from usine.adaptateurs.entrepot_duckdb import (
+     EntrepotDuckDB,
+     EtapeExtraction,
+@@ -25,9 +27,10 @@ from usine.adaptateurs.entrepot_duckdb import (
+ from usine.adaptateurs.jira_cloud import SourceJiraCloud
+ from usine.contrats.config import ConfigChaine, ConfigUsine
+ from usine.contrats.erreurs import UsineErreur
+-from usine.contrats.evenements import Evenement
++from usine.contrats.evenements import Evenement, NatureEvenement
+ from usine.contrats.passage import ContextePassage, StatutEtape
+-from usine.ports import Etape
++from usine.contrats.tickets import Champ
++from usine.ports import Etape, SourceTickets
+ from usine.ports.consultation import Consultation
+ 
+ MARGE = timedelta(minutes=10)
+@@ -239,3 +242,86 @@ def test_etape_extraction_fermer_une_seule_fois(tmp_path: Path) -> None:
+     etape.fermer()
+     etape.fermer()
+     assert fermetures == ["fermé"]
++
++
++# --- Alignements de la source composite (Story 2.6) ---
++
++
++def _detecteur() -> DetecteurAlignements:
++    return DetecteurAlignements(SourceEnMemoire(evenements_essai()), FIN)
++
++
++class _SourceEnPanne:
++    def evenements(self, depuis: datetime | None = None) -> Iterator[Evenement]:
++        raise UsineErreur("panne fictive")
++
++
++def _etape_alignee(
++    chemin: Path,
++    repere: datetime,
++    fermetures: list[str] | None = None,
++    detecteur: DetecteurAlignements | None = None,
++    source: SourceTickets | None = None,
++) -> EtapeExtraction:
++    jira = evenements_jira({"DEMO-1": {Champ.gravite: "majeure"}})
++    return EtapeExtraction(
++        source or SourceEnMemoire(jira),
++        chemin,
++        MARGE,
++        lambda: repere,
++        fermer=None if fermetures is None else lambda: fermetures.append("fermé"),
++        detecteur=detecteur or _detecteur(),
++    )
++
++
++def _alignements(evenements: Iterable[Evenement]) -> list[tuple[str, datetime]]:
++    return [
++        (e.id_evenement, e.horodatage) for e in evenements if e.nature is NatureEvenement.alignement
++    ]
++
++
++def test_alignement_persiste_une_seule_fois(tmp_path: Path) -> None:
++    chemin = tmp_path / "entrepot.duckdb"
++    attendu = [("A-DEMO-1-gravite-aa88d5f0", REPERE)]
++    for repere in (REPERE, REPERE + timedelta(days=1)):
++        etape = _etape_alignee(chemin, repere)
++        etape.executer(_contexte())
++        assert etape.nb_alignements == 1
++        assert _alignements(etape.evenements()) == attendu
++        entrepot = EntrepotDuckDB(chemin)
++        assert _alignements(entrepot.evenements()) == attendu
++        assert entrepot.repere() == repere
++    assert [e.id_evenement for e in etape.evenements(REPERE)] == [attendu[0][0]]
++    with pytest.raises(UsineErreur, match="sans fuseau"):
++        etape.evenements(datetime(2026, 10, 13, 8, 0))  # noqa: DTZ001
++
++
++def test_evenements_avant_execution_refuses(tmp_path: Path) -> None:
++    etape = _etape_alignee(tmp_path / "entrepot.duckdb", REPERE)
++    with pytest.raises(UsineErreur, match="non exécutée"):
++        etape.evenements()
++    with pytest.raises(UsineErreur, match="non exécutée"):
++        _ = etape.nb_alignements
++
++
++@pytest.mark.parametrize("panne", ["source", "detection", "repere"])
++def test_echec_avec_detecteur_ne_change_rien(tmp_path: Path, panne: str) -> None:
++    chemin = tmp_path / "entrepot.duckdb"
++    entrepot = EntrepotDuckDB(chemin)
++    entrepot.enregistrer(evenements_essai()[:1], T1)
++    fermetures: list[str] = []
++    detecteur = None
++    if panne == "detection":
++        detecteur = DetecteurAlignements(_SourceEnPanne(), FIN)
++    etape = _etape_alignee(
++        chemin,
++        FIN if panne == "repere" else REPERE,
++        fermetures,
++        detecteur,
++        _SourceEnPanne() if panne == "source" else None,
++    )
++    with pytest.raises(UsineErreur, match=r"alignement impossible|panne fictive"):
++        etape.executer(_contexte())
++    assert tuple(entrepot.evenements()) == evenements_essai()[:1]
++    assert entrepot.repere() == T1
++    assert fermetures == ["fermé"]
+diff --git a/tests/unit/chaine/test_execution.py b/tests/unit/chaine/test_execution.py
+index ff51a5b..8dda0a9 100644
+--- a/tests/unit/chaine/test_execution.py
++++ b/tests/unit/chaine/test_execution.py
+@@ -621,3 +621,31 @@ def test_palier_2_deux_reconnaisseurs_du_meme_type(
+         assert NUMERO_COMPTE not in entree
+         assert autre_compte not in entree
+         assert len(set(re.findall(r"\bCOMPTE_[0-9a-f]{6}\b", entree))) >= 2
++
++
++@pytest.mark.parametrize("fourni", [False, True])
++def test_manifeste_porte_extraction_et_alignements(rapport: Rapport, fourni: bool) -> None:
++    horloge = horloge_pas_a_pas()
++    ecrivain = EcrivainPassage(rapport.racine_sorties, horloge)
++    etapes_ecrites: list[int] = []
++
++    def nb_alignements() -> int:
++        etapes_ecrites.append(len(_progression(ecrivain)))
++        return 3
++
++    options = {"horodatage_extraction": INSTANT, "nb_alignements": nb_alignements} if fourni else {}
++    manifeste = executer_passage(
++        rapport.registre,
++        rapport.configuration,
++        DATE_ARRETE,
++        ecrivain,
++        ConsultationPassage,
++        horloge,
++        lambda: "abc123",
++        rapport.donnees,
++        **options,  # type: ignore[arg-type]
++    )
++    assert manifeste.horodatage_extraction == (INSTANT if fourni else None)
++    assert manifeste.nb_alignements == (3 if fourni else 0)
++    # Lu une fois, après le début et la fin de chacune des étapes.
++    assert etapes_ecrites == ([2 * len(Etape)] if fourni else [])
+diff --git a/tests/unit/test_composition.py b/tests/unit/test_composition.py
+index 5a1e686..918d403 100644
+--- a/tests/unit/test_composition.py
++++ b/tests/unit/test_composition.py
+@@ -1,6 +1,6 @@
+ """Racine de composition : secrets, URL Jira et sélection de l'extraction Jira (Story 2.4)."""
+ 
+-from datetime import date, timedelta
++from datetime import UTC, date, datetime, time, timedelta
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -8,14 +8,23 @@ import httpx
+ import polars as pl
+ import pytest
+ 
++from tests.unit.adaptateurs.composite.outils import ticket_jira
+ from tests.unit.adaptateurs.jira_dc.outils import ServeurFixturesDC
+ from tests.unit.adaptateurs.jira_dc.outils import (
+     evenements_attendus as evenements_attendus_dc,
+ )
+ from tests.unit.adaptateurs.jira_http.outils import Attentes
+ from tests.unit.adaptateurs.journal.outils import couper_reseau, manifeste_pour
+-from tests.unit.chaine.environnement import DATE_ARRETE, INSTANT, horloge_figee, preparer_racine
++from tests.unit.chaine.environnement import (
++    DATE_ARRETE,
++    DATE_GENERATION,
++    INSTANT,
++    horloge_figee,
++    horloge_pas_a_pas,
++    preparer_racine,
++)
+ from usine import composition
++from usine.adaptateurs.composite import etats_tickets
+ from usine.adaptateurs.entrepot_duckdb import EntrepotDuckDB, EtapeExtraction
+ from usine.adaptateurs.jira_cloud import SourceJiraCloud
+ from usine.adaptateurs.jira_dc import SourceJiraDC
+@@ -25,7 +34,10 @@ from usine.chaine.etapes import EtapeBouchon
+ from usine.config import charger_yaml
+ from usine.contrats.config import ConfigJira, ConfigProgramme
+ from usine.contrats.erreurs import UsineErreur
++from usine.contrats.evenements import ManifesteInjection, NatureEvenement
+ from usine.contrats.passage import Etape
++from usine.contrats.tickets import Champ, TypeTicket
++from usine.contrats.versions import version_donnees
+ from usine.ports.etape import Etape as PortEtape
+ 
+ _VARIABLES_JIRA = ("USINE_MODE_REPLI", "JIRA_EMAIL", "JIRA_TOKEN_LECTURE", "JIRA_DC_PAT")
+@@ -290,3 +302,121 @@ def test_client_ferme_si_le_passage_echoue_avant_l_extraction(
+         composition.lancer_rapport(racine_journal, DATE_ARRETE, horloge_figee())
+     assert fermetures == ["fermé"]
+     assert serveur.requetes == []
++
++
++# --- Passage composite (Story 2.6) ---
++
++
++def _ecrire_manifeste(racine: Path) -> tuple[SourceJournal, ManifesteInjection]:
++    """Manifeste fictif dont la coupure (11 h 20) suit le dernier événement du Journal."""
++    brut = SourceJournal(racine / "donnees" / "journal.jsonl")
++    debut = datetime.combine(brut.entete.date_injection, time(11, 0), tzinfo=UTC)
++    manifeste = manifeste_pour(brut.entete, brut.evenements()).model_copy(
++        update={"debut_injection": debut, "horodatage_fin_injection": debut + timedelta(minutes=20)}
++    )
++    assert max(e.horodatage for e in brut.evenements()) < manifeste.horodatage_fin_injection
++    chemin = racine / CHEMIN_MANIFESTE_INJECTION
++    chemin.parent.mkdir(parents=True)
++    chemin.write_text(manifeste.model_dump_json(indent=2), encoding="utf-8")
++    return SourceJournal(racine / "donnees" / "journal.jsonl", manifeste), manifeste
++
++
++def test_passage_composite_de_bout_en_bout(
++    racine_journal: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    _passer_en_dc(racine_journal)
++    monkeypatch.setenv("JIRA_DC_PAT", "pat-fictif")
++    journal, manifeste = _ecrire_manifeste(racine_journal)
++    etat = next(
++        e
++        for e in etats_tickets(journal.evenements()).values()
++        if e.type_ticket is TypeTicket.anomalie and e.valeurs[Champ.statut] == "en_analyse"
++    )
++    # Jira : création à l'injection, transition tracée ensuite, Domaine changé sans trace.
++    ticket = ticket_jira(
++        "70001",
++        etat,
++        {Champ.statut: "en_correction", Champ.domaine: "Domaine fictif"},
++        manifeste.debut_injection,
++    )
++    apres = manifeste.horodatage_fin_injection + timedelta(minutes=30)
++    item = {
++        "field": "status",
++        "fieldtype": "jira",
++        "fromString": "En analyse",
++        "toString": "En correction",
++    }
++    histoire = {"id": "80001", "created": apres.isoformat(), "items": [item]}
++    ticket["changelog"] = {"startAt": 0, "maxResults": 1, "total": 1, "histories": [histoire]}
++    page = {"startAt": 0, "maxResults": 2, "total": 1, "issues": [ticket]}
++    serveurs: list[ServeurFixturesDC] = []
++
++    def construire_simule(*args: Any, **kwargs: Any) -> Any:
++        serveurs.append(ServeurFixturesDC({"recherche": page}))
++        return construire_client_lecture(
++            *args, **kwargs, attendre=Attentes(), transport_http=httpx.MockTransport(serveurs[-1])
++        )
++
++    monkeypatch.setattr(composition, "construire_client_lecture", construire_simule)
++    premier = composition.lancer_rapport(racine_journal, DATE_GENERATION, horloge_pas_a_pas())
++    entrepot = EntrepotDuckDB(racine_journal / "donnees" / "entrepot.duckdb")
++    assert premier.manifeste.source == "composite"
++    assert premier.manifeste.horodatage_extraction == entrepot.repere() == INSTANT
++    assert premier.manifeste.nb_alignements == 1
++    octets = (racine_journal / "donnees" / "journal.jsonl").read_bytes()
++    assert premier.manifeste.version_donnees == version_donnees(octets, INSTANT)
++    lignes = (
++        pl.read_parquet(premier.repertoire / "tickets_etats.parquet")
++        .filter(
++            (pl.col("cle_ticket") == etat.cle_ticket)
++            & pl.col("date").is_in([DATE_ARRETE, DATE_GENERATION])
++        )
++        .select("date", pl.col("statut", "domaine").cast(pl.Utf8))
++    )
++    # La transition compte dès son jour ; l'alignement, à partir de sa détection.
++    assert lignes.rows() == [
++        (DATE_ARRETE, "en_correction", etat.valeurs[Champ.domaine]),
++        (DATE_GENERATION, "en_correction", "Domaine fictif"),
++    ]
++
++    rejeu = composition.lancer_rapport(
++        racine_journal, DATE_GENERATION, horloge_figee(INSTANT + timedelta(days=1))
++    )
++    assert rejeu.manifeste.nb_alignements == 1
++    assert rejeu.manifeste.horodatage_extraction == INSTANT + timedelta(days=1)
++    assert [s.inattendues for s in serveurs] == [[], []]
++    assert [
++        (e.champ, e.vers, e.horodatage)
++        for e in entrepot.evenements()
++        if e.nature is NatureEvenement.alignement
++    ] == [(Champ.domaine, "Domaine fictif", INSTANT)]
++
++
++@pytest.mark.parametrize("cas", ["repli", "sans_secret"])
++def test_manifeste_sans_extraction_journal_seul(
++    racine_journal: Path, monkeypatch: pytest.MonkeyPatch, cas: str
++) -> None:
++    _ecrire_manifeste(racine_journal)
++    if cas == "repli":
++        _passer_en_dc(racine_journal)
++        monkeypatch.setenv("JIRA_DC_PAT", "pat-fictif")
++        monkeypatch.setenv("USINE_MODE_REPLI", "1")
++    _interdire_le_client(monkeypatch)
++    lance = composition.lancer_rapport(racine_journal, DATE_ARRETE, horloge_figee())
++    assert lance.manifeste.source == "journal"
++    assert lance.manifeste.nb_alignements == 0
++    assert lance.manifeste.horodatage_extraction is None
++    assert not (racine_journal / "donnees" / "entrepot.duckdb").exists()
++
++
++def test_horloge_sans_fuseau_refusee_avant_l_ouverture_du_client(
++    racine_journal: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    _passer_en_dc(racine_journal)
++    monkeypatch.setenv("JIRA_DC_PAT", "pat-fictif")
++    _ecrire_manifeste(racine_journal)
++    _interdire_le_client(monkeypatch)
++    with pytest.raises(UsineErreur, match="sans fuseau"):
++        composition.construire_rapport(
++            racine_journal, horloge=horloge_figee(INSTANT.replace(tzinfo=None))
++        )

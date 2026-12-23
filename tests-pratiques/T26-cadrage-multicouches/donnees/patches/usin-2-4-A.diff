@@ -1,0 +1,1458 @@
+diff --git a/src/usine/adaptateurs/jira_cloud/source.py b/src/usine/adaptateurs/jira_cloud/source.py
+index 582ecd5..5ab8ef8 100644
+--- a/src/usine/adaptateurs/jira_cloud/source.py
++++ b/src/usine/adaptateurs/jira_cloud/source.py
+@@ -49,10 +49,13 @@ def minutes_depuis(depuis: datetime, maintenant: datetime) -> int:
+     return max(1, -((depuis - maintenant) // timedelta(minutes=1)))
+ 
+ 
+-def requete_jql(config: ConfigJira, minutes: int | None = None) -> str:
++def requete_jql(
++    config: ConfigJira, minutes: int | None = None, *, apres_cle: str | None = None
++) -> str:
+     """JQL des tickets du Programme : projet et types Jira de la table, par clé croissante.
+ 
+     Avec `minutes`, seuls les tickets modifiés depuis `minutes` minutes (`updated >= "-<n>m"`).
++    Avec `apres_cle`, seuls les tickets de clé supérieure (tranches Data Center).
+     """
+     types = ", ".join(_chaine_jql(nom) for nom in config.types_tickets)
+     filtre = f"project = {_chaine_jql(config.cle_projet)} AND issuetype in ({types})"
+@@ -60,6 +63,8 @@ def requete_jql(config: ConfigJira, minutes: int | None = None) -> str:
+         if minutes < 1:
+             raise UsineErreur(f"Jira : restriction « updated » d'au moins 1 minute, pas {minutes}")
+         filtre += f' AND updated >= "-{minutes}m"'
++    if apres_cle is not None:
++        filtre += f" AND key > {_chaine_jql(apres_cle)}"
+     return f"{filtre} ORDER BY key ASC"
+ 
+ 
+diff --git a/src/usine/adaptateurs/jira_dc/__init__.py b/src/usine/adaptateurs/jira_dc/__init__.py
+new file mode 100644
+index 0000000..8b03b1a
+--- /dev/null
++++ b/src/usine/adaptateurs/jira_dc/__init__.py
+@@ -0,0 +1,6 @@
++"""Adaptateur Jira Data Center (API REST v2) du port `SourceTickets`, en lecture seule."""
++
++from usine.adaptateurs.jira_dc.champs import identifiants_par_nom, resoudre_items
++from usine.adaptateurs.jira_dc.source import TAILLE_PAGE_RECHERCHE, SourceJiraDC
++
++__all__ = ["TAILLE_PAGE_RECHERCHE", "SourceJiraDC", "identifiants_par_nom", "resoudre_items"]
+diff --git a/src/usine/adaptateurs/jira_dc/champs.py b/src/usine/adaptateurs/jira_dc/champs.py
+new file mode 100644
+index 0000000..749d428
+--- /dev/null
++++ b/src/usine/adaptateurs/jira_dc/champs.py
+@@ -0,0 +1,76 @@
++"""Résolution des champs personnalisés d'un changelog Data Center par leur nom d'affichage.
++
++Hypothèse de format à confirmer sur un vrai site : les items du changelog v2 portent le nom
++d'affichage du champ (`field`), sans `fieldId`. La liste `GET /rest/api/2/field` donne les
++identifiants ; elle distingue un champ connu mais non mappé (ignoré) d'un nom inconnu (erreur).
++"""
++
++from collections.abc import Iterable, Mapping, Set
++from typing import Any
++
++from usine.contrats.erreurs import UsineErreur
++
++
++def identifiants_par_nom(champs: Iterable[Mapping[str, Any]]) -> dict[str, tuple[str, ...]]:
++    """Nom d'affichage → identifiants des champs personnalisés (tous les homonymes).
++
++    `champs` est la réponse de `/field`. Un élément sans `id` ou `name` lève une `UsineErreur`.
++    """
++    par_nom: dict[str, tuple[str, ...]] = {}
++    for champ in champs:
++        element: Mapping[str, Any] = champ if isinstance(champ, Mapping) else {}
++        identifiant, nom = element.get("id"), element.get("name")
++        if not (isinstance(identifiant, str) and identifiant and isinstance(nom, str) and nom):
++            raise UsineErreur(f"Jira : liste des champs : élément sans id ou name ({champ!r})")
++        if element.get("custom") is True:
++            par_nom[nom] = (*par_nom.get(nom, ()), identifiant)
++    return par_nom
++
++
++def _resoudre_item(
++    item: Any,
++    identifiants: Mapping[str, tuple[str, ...]],
++    suivis: Set[str],
++    contexte: str,
++) -> Any:
++    if not isinstance(item, Mapping) or item.get("fieldtype") != "custom" or item.get("fieldId"):
++        return item
++    nom = item.get("field")
++    if not isinstance(nom, str) or not nom:
++        return item
++    candidats = identifiants.get(nom, ())
++    if not candidats:
++        raise UsineErreur(
++            f"{contexte} : champ personnalisé « {nom} » inconnu de Jira (renommé ou supprimé ?)"
++        )
++    if len(candidats) > 1 and not suivis.isdisjoint(candidats):
++        raise UsineErreur(
++            f"{contexte} : nom de champ « {nom} » ambigu (identifiants {', '.join(candidats)})"
++        )
++    return {**item, "fieldId": candidats[0]}
++
++
++def resoudre_items(
++    historiques: Iterable[Mapping[str, Any]],
++    identifiants: Mapping[str, tuple[str, ...]],
++    suivis: Iterable[str],
++    contexte: str,
++) -> list[Mapping[str, Any]]:
++    """Copies des `historiques` dont les items personnalisés portent leur `fieldId`.
++
++    Ordre et nombre d'items sont conservés (le rang entre dans `id_evenement`). `suivis` sont
++    les identifiants de `config.champs`. Une forme illisible est laissée telle quelle : la
++    conversion la refuse.
++    """
++    mappes = frozenset(suivis)
++    resolus: list[Mapping[str, Any]] = []
++    for historique in historiques:
++        items = historique.get("items") if isinstance(historique, Mapping) else None
++        if not isinstance(items, list):
++            resolus.append(historique)
++            continue
++        ou = f"{contexte} : historique {historique.get('id')}"
++        resolus.append(
++            {**historique, "items": [_resoudre_item(i, identifiants, mappes, ou) for i in items]}
++        )
++    return resolus
+diff --git a/src/usine/adaptateurs/jira_dc/source.py b/src/usine/adaptateurs/jira_dc/source.py
+new file mode 100644
+index 0000000..93e647d
+--- /dev/null
++++ b/src/usine/adaptateurs/jira_dc/source.py
+@@ -0,0 +1,131 @@
++"""`SourceJiraDC` : port `SourceTickets` sur l'API REST v2 de Jira Data Center (AD-3, AD-5).
++
++Lecture seule, par `ClientJiraLecture` (liste blanche), en GET :
++
++1. `/rest/api/2/field`, une fois par appel : identifiants des champs par nom d'affichage ;
++2. `/rest/api/2/search` (`expand=changelog`), paginé par position, en tranches de
++   `FENETRE_RESULTATS` tickets (`key > "<dernière clé>"`) pour rester sous la fenêtre de
++   10 000 résultats du serveur ;
++3. `/rest/api/2/issue/{cle}` (`expand=changelog`) pour un changelog en ligne tronqué.
++
++La conversion canonique est celle de l'adaptateur Cloud. Avec `depuis`, même restriction
++relative `updated >= "-<n>m"` et même filtre client.
++
++Risque résiduel : la fenêtre relative `updated` glisse entre deux pages. Un ticket qui en sort
++décale `startAt` et peut en masquer un autre ; il faut pour cela plus d'une page de tickets
++modifiés entre deux Passages (`TAILLE_PAGE_RECHERCHE`, ou moins si le serveur plafonne).
++"""
++
++from collections.abc import Callable, Iterator, Mapping
++from datetime import UTC, datetime
++from itertools import islice
++from typing import Any
++
++from usine.adaptateurs.jira_cloud.conversion import convertir_ticket, trier_evenements
++from usine.adaptateurs.jira_cloud.source import (
++    champs_demandes,
++    changelog_tronque,
++    minutes_depuis,
++    requete_jql,
++)
++from usine.adaptateurs.jira_dc.champs import identifiants_par_nom, resoudre_items
++from usine.adaptateurs.jira_http import ClientJiraLecture
++from usine.contrats.config import ConfigJira
++from usine.contrats.erreurs import UsineErreur
++from usine.contrats.evenements import Evenement, SourceEvenement
++
++CHEMIN_RECHERCHE = "/rest/api/2/search"
++CHEMIN_CHAMPS = "/rest/api/2/field"
++TAILLE_PAGE_RECHERCHE = 100
++"""Tickets demandés par page de recherche ; le serveur peut plafonner."""
++FENETRE_RESULTATS = 9_000
++"""Tickets lus par tranche, sous la fenêtre de 10 000 résultats d'une recherche."""
++
++
++def _maintenant() -> datetime:
++    return datetime.now(UTC)
++
++
++class SourceJiraDC:
++    """Rend les `Evenement` canoniques des tickets du projet `config.cle_projet`."""
++
++    source = SourceEvenement.jira_dc
++
++    def __init__(
++        self,
++        client: ClientJiraLecture,
++        config: ConfigJira,
++        horloge: Callable[[], datetime] = _maintenant,
++    ) -> None:
++        self._client = client
++        self._config = config
++        self._horloge = horloge
++
++    def evenements(self, depuis: datetime | None = None) -> Iterator[Evenement]:
++        """Événements d'horodatage ≥ `depuis` (tous si `None`), par horodatage croissant."""
++        if depuis is not None and (depuis.tzinfo is None or depuis.utcoffset() is None):
++            raise UsineErreur(f"Jira Data Center : « depuis » sans fuseau : {depuis!r}")
++        minutes = None if depuis is None else minutes_depuis(depuis, self._horloge())
++        identifiants = identifiants_par_nom(self._client.requete_liste("GET", CHEMIN_CHAMPS))
++        suivis = frozenset(self._config.champs.values())
++        par_ticket = []
++        for cle, ticket in self._tickets(minutes):
++            historiques = resoudre_items(
++                self._historiques(cle, ticket), identifiants, suivis, f"Jira : ticket {cle}"
++            )
++            par_ticket.append(convertir_ticket(ticket, historiques, self._config, self.source))
++        for evenement in trier_evenements(par_ticket):
++            if depuis is None or evenement.horodatage >= depuis:
++                yield evenement
++
++    def _tickets(self, minutes: int | None) -> Iterator[tuple[str, Mapping[str, Any]]]:
++        """`(clé, ticket)` de toutes les tranches, chaque clé une seule fois."""
++        champs = ",".join(champs_demandes(self._config))
++        vues: set[str] = set()
++        apres: str | None = None
++        while True:
++            jql = requete_jql(self._config, minutes, apres_cle=apres)
++            page = self._client.paginer_par_position(
++                CHEMIN_RECHERCHE,
++                "issues",
++                params={"jql": jql, "fields": champs, "expand": "changelog"},
++                taille_page=TAILLE_PAGE_RECHERCHE,
++            )
++            recus = 0
++            cle = ""
++            for ticket in islice(page, FENETRE_RESULTATS):
++                lue = ticket.get("key") if isinstance(ticket, Mapping) else None
++                if not isinstance(lue, str) or not lue:
++                    raise UsineErreur(
++                        f"Jira GET {CHEMIN_RECHERCHE} : ticket illisible ou sans clé ({ticket!r})"
++                    )
++                recus += 1
++                cle = lue
++                if cle not in vues:
++                    vues.add(cle)
++                    yield cle, ticket
++            if recus < FENETRE_RESULTATS:
++                return
++            if cle == apres:
++                raise UsineErreur(
++                    f"Jira GET {CHEMIN_RECHERCHE} : la recherche n'avance pas (requête {jql})"
++                )
++            apres = cle
++
++    def _historiques(self, cle: str, ticket: Mapping[str, Any]) -> list[Mapping[str, Any]]:
++        changelog = ticket.get("changelog")
++        en_ligne = changelog.get("histories") if isinstance(changelog, Mapping) else None
++        historiques: list[Mapping[str, Any]] = list(en_ligne) if isinstance(en_ligne, list) else []
++        if changelog_tronque(ticket):
++            fiche = self._client.requete(
++                "GET",
++                f"/rest/api/2/issue/{cle}",
++                params={"fields": "created", "expand": "changelog"},
++            )
++            if changelog_tronque(fiche):
++                raise UsineErreur(
++                    f"Jira : ticket {cle} : changelog encore tronqué à la relecture du ticket"
++                )
++            # Doublons entre changelog en ligne et fiche : `convertir_ticket` les écarte.
++            historiques += fiche["changelog"]["histories"]
++        return historiques
+diff --git a/src/usine/adaptateurs/jira_http/clients.py b/src/usine/adaptateurs/jira_http/clients.py
+index 777ccf7..264ee79 100644
+--- a/src/usine/adaptateurs/jira_http/clients.py
++++ b/src/usine/adaptateurs/jira_http/clients.py
+@@ -115,6 +115,17 @@ class _ClientJira:
+         self._verifier(methode, chemin)
+         return self._transport.requete(methode, chemin, params=params, corps=corps)
+ 
++    def requete_liste(
++        self,
++        methode: str,
++        chemin: str,
++        *,
++        params: Mapping[str, Any] | None = None,
++    ) -> list[Any]:
++        """Envoie une requête et rend le tableau JSON de la réponse."""
++        self._verifier(methode, chemin)
++        return self._transport.requete_liste(methode, chemin, params=params)
++
+     def paginer_par_jeton(
+         self,
+         methode: str,
+diff --git a/src/usine/adaptateurs/jira_http/transport.py b/src/usine/adaptateurs/jira_http/transport.py
+index 7e843eb..a7d70b8 100644
+--- a/src/usine/adaptateurs/jira_http/transport.py
++++ b/src/usine/adaptateurs/jira_http/transport.py
+@@ -107,7 +107,7 @@ def _attente_retry_after(valeur: str | None) -> float | None:
+ 
+ 
+ class TransportJira:
+-    """Envoie les requêtes REST à un site Jira et rend la réponse JSON (objet) décodée."""
++    """Envoie les requêtes REST à un site Jira et rend la réponse JSON décodée."""
+ 
+     def __init__(
+         self,
+@@ -150,6 +150,39 @@ class TransportJira:
+         Une réponse sans contenu (204, corps vide) rend `{}`. Un chemin qui n'est pas relatif
+         au site (URL absolue, `//hôte`) est refusé avant envoi : le jeton ne quitte pas le site.
+         """
++        contexte, reponse = self._envoyer(methode, chemin, params=params, corps=corps)
++        return self._decoder(contexte, reponse)
++
++    def requete_liste(
++        self,
++        methode: str,
++        chemin: str,
++        *,
++        params: Mapping[str, Any] | None = None,
++    ) -> list[Any]:
++        """Comme `requete`, pour un point d'accès qui rend un tableau JSON.
++
++        Un objet JSON ou une réponse sans contenu est refusé.
++        """
++        contexte, reponse = self._envoyer(methode, chemin, params=params)
++        donnees = self._json(contexte, reponse)
++        if not isinstance(donnees, list):
++            vide = reponse.status_code == 204 or not reponse.content.strip()
++            recu = "réponse sans contenu" if vide else type(donnees).__name__
++            raise UsineErreur(
++                f"{contexte} : statut HTTP {reponse.status_code}, tableau JSON attendu, reçu {recu}"
++            )
++        return donnees
++
++    def _envoyer(
++        self,
++        methode: str,
++        chemin: str,
++        *,
++        params: Mapping[str, Any] | None = None,
++        corps: Mapping[str, Any] | None = None,
++    ) -> tuple[str, httpx.Response]:
++        """Envoi commun, avec reprise sur 429 : `(contexte des erreurs, réponse)`."""
+         methode = methode.upper()
+         contexte = f"Jira {methode} {chemin}"
+         if not chemin.startswith("/") or chemin.startswith("//") or "://" in chemin:
+@@ -183,11 +216,24 @@ class TransportJira:
+                 attente = demande if demande is not None else exponentielle
+                 self._attendre(min(attente, ATTENTE_MAX_SECONDES))
+                 continue
+-            return self._decoder(contexte, reponse)
++            return contexte, reponse
+         raise AssertionError("inaccessible : la boucle rend ou lève")  # pragma: no cover
+ 
++    @classmethod
++    def _decoder(cls, contexte: str, reponse: httpx.Response) -> dict[str, Any]:
++        donnees = cls._json(contexte, reponse)
++        if reponse.status_code == 204 or not reponse.content.strip():
++            return {}
++        if not isinstance(donnees, dict):
++            raise UsineErreur(
++                f"{contexte} : statut HTTP {reponse.status_code}, objet JSON attendu,"
++                f" reçu {type(donnees).__name__}"
++            )
++        return donnees
++
+     @staticmethod
+-    def _decoder(contexte: str, reponse: httpx.Response) -> dict[str, Any]:
++    def _json(contexte: str, reponse: httpx.Response) -> Any:
++        """JSON d'une réponse réussie ; `None` si elle est sans contenu."""
+         statut = reponse.status_code
+         if 300 <= statut < 400:
+             raise UsineErreur(f"{contexte} : statut HTTP {statut} (redirection non suivie)")
+@@ -195,17 +241,11 @@ class TransportJira:
+             precision = {401: " (authentification refusée)", 403: " (accès refusé)"}.get(statut, "")
+             raise UsineErreur(f"{contexte} : statut HTTP {statut}{precision}")
+         if statut == 204 or not reponse.content.strip():
+-            return {}
++            return None
+         try:
+-            donnees = reponse.json()
++            return reponse.json()
+         except ValueError:
+             raise UsineErreur(f"{contexte} : statut HTTP {statut}, réponse non JSON") from None
+-        if not isinstance(donnees, dict):
+-            raise UsineErreur(
+-                f"{contexte} : statut HTTP {statut}, objet JSON attendu,"
+-                f" reçu {type(donnees).__name__}"
+-            )
+-        return donnees
+ 
+     def fermer(self) -> None:
+         """Ferme les connexions HTTP."""
+diff --git a/src/usine/composition.py b/src/usine/composition.py
+index c4d52cb..a62c814 100644
+--- a/src/usine/composition.py
++++ b/src/usine/composition.py
+@@ -20,6 +20,11 @@ from functools import partial
+ from pathlib import Path
+ from types import MappingProxyType
+ 
++import httpx
++
++from usine.adaptateurs.jira_cloud import SourceJiraCloud
++from usine.adaptateurs.jira_dc import SourceJiraDC
++from usine.adaptateurs.jira_http import construire_client_lecture
+ from usine.adaptateurs.journal import SourceJournal
+ from usine.adaptateurs.pseudonymisation import (
+     MOTIFS_PAR_DEFAUT,
+@@ -70,6 +75,7 @@ from usine.ports.consultation import Consultation
+ from usine.ports.etape import Etape as PortEtape
+ from usine.ports.fournisseur_llm import FournisseurLLM
+ from usine.ports.pseudonymiseur import Pseudonymiseur
++from usine.ports.source_tickets import SourceTickets
+ from usine.rendu.etape import EtapeRendu
+ 
+ CHEMIN_GABARIT = Path("gabarits") / "rapport.pptx"
+@@ -182,6 +188,29 @@ def _config_jira(racine: Path) -> ConfigJira | None:
+     return charger_yaml(chemin, ConfigJira) if chemin.exists() else None
+ 
+ 
++def construire_source_jira(
++    config: ConfigJira,
++    secrets_usine: Secrets,
++    *,
++    transport_http: httpx.BaseTransport | None = None,
++) -> SourceTickets:
++    """Source Jira de la plateforme `config.mode`, sur un client de lecture seule (AD-5).
++
++    Cloud : `JIRA_EMAIL` et `JIRA_TOKEN_LECTURE` ; Data Center : `JIRA_DC_PAT`. Une variable
++    absente lève une `UsineErreur` qui la nomme, avant toute requête.
++    """
++    client = construire_client_lecture(
++        config,
++        email=secrets_usine.jira_email,
++        jeton_lecture=secrets_usine.jira_token_lecture,
++        pat=secrets_usine.jira_dc_pat,
++        transport_http=transport_http,
++    )
++    if config.mode == "dc":
++        return SourceJiraDC(client, config)
++    return SourceJiraCloud(client, config)
++
++
+ def url_jira(racine: Path) -> str | None:
+     """URL du site Jira pour `url_ticket` (AD-11), seule résolution du dépôt.
+ 
+diff --git a/tests/contrat/source_tickets/fabriques.py b/tests/contrat/source_tickets/fabriques.py
+index 23d1cd0..baba91b 100644
+--- a/tests/contrat/source_tickets/fabriques.py
++++ b/tests/contrat/source_tickets/fabriques.py
+@@ -16,6 +16,8 @@ from tests.unit.adaptateurs.jira_cloud.outils import (
+     evenements_attendus as evenements_attendus_cloud,
+ )
+ from tests.unit.adaptateurs.jira_cloud.outils import source_fixtures
++from tests.unit.adaptateurs.jira_dc.outils import evenements_attendus as evenements_attendus_dc
++from tests.unit.adaptateurs.jira_dc.outils import source_fixtures as source_fixtures_dc
+ from usine.adaptateurs.journal import SourceJournal
+ from usine.config import charger_yaml
+ from usine.contrats.config import ConfigProgramme
+@@ -129,9 +131,15 @@ def fabrique_jira_cloud() -> CasSourceTickets:
+     return CasSourceTickets(source_fixtures(), evenements_attendus_cloud())
+ 
+ 
++def fabrique_jira_dc() -> CasSourceTickets:
++    """`SourceJiraDC` sur les fixtures `tests/fixtures/jira_dc/source_*`, sans réseau."""
++    return CasSourceTickets(source_fixtures_dc(), evenements_attendus_dc())
++
++
+ FABRIQUES: list[tuple[str, Callable[[], CasSourceTickets]]] = [
+     ("source_en_memoire", fabrique_source_en_memoire),
+     ("journal_genere", fabrique_journal_genere),
+     ("journal", fabrique_journal),
+     ("jira_cloud", fabrique_jira_cloud),
++    ("jira_dc", fabrique_jira_dc),
+ ]
+diff --git a/tests/fixtures/jira_dc/source_champs.json b/tests/fixtures/jira_dc/source_champs.json
+new file mode 100644
+index 0000000..4707202
+--- /dev/null
++++ b/tests/fixtures/jira_dc/source_champs.json
+@@ -0,0 +1,57 @@
++[
++  {
++    "id": "status",
++    "name": "Statut",
++    "custom": false
++  },
++  {
++    "id": "summary",
++    "name": "Résumé",
++    "custom": false
++  },
++  {
++    "id": "description",
++    "name": "Description",
++    "custom": false
++  },
++  {
++    "id": "customfield_10001",
++    "name": "Entité",
++    "custom": true
++  },
++  {
++    "id": "customfield_10002",
++    "name": "Vague",
++    "custom": true
++  },
++  {
++    "id": "customfield_10003",
++    "name": "Domaine",
++    "custom": true
++  },
++  {
++    "id": "customfield_10004",
++    "name": "Gravité",
++    "custom": true
++  },
++  {
++    "id": "customfield_10005",
++    "name": "Phase",
++    "custom": true
++  },
++  {
++    "id": "customfield_10006",
++    "name": "Statut du test",
++    "custom": true
++  },
++  {
++    "id": "customfield_10007",
++    "name": "Statut de certification",
++    "custom": true
++  },
++  {
++    "id": "customfield_10099",
++    "name": "Équipe fictive",
++    "custom": true
++  }
++]
+diff --git a/tests/fixtures/jira_dc/source_recherche_page_1.json b/tests/fixtures/jira_dc/source_recherche_page_1.json
+new file mode 100644
+index 0000000..5feafd3
+--- /dev/null
++++ b/tests/fixtures/jira_dc/source_recherche_page_1.json
+@@ -0,0 +1,177 @@
++{
++  "startAt": 0,
++  "maxResults": 2,
++  "total": 4,
++  "issues": [
++    {
++      "id": "10001",
++      "key": "DEMO-1",
++      "self": "https://jira.example.invalid/rest/api/2/issue/10001",
++      "fields": {
++        "status": {
++          "name": "En correction"
++        },
++        "customfield_10001": {
++          "value": "ENT-A",
++          "id": "11001"
++        },
++        "customfield_10002": {
++          "value": "V1",
++          "id": "11011"
++        },
++        "customfield_10003": {
++          "value": "Comptabilité",
++          "id": "11021"
++        },
++        "customfield_10004": {
++          "value": "Majeure",
++          "id": "11032"
++        },
++        "customfield_10005": {
++          "value": "Recette",
++          "id": "11042"
++        },
++        "summary": "Écart de solde après reprise",
++        "description": "Le solde du compte diffère.\nÉcart constaté en recette.",
++        "customfield_10006": null,
++        "customfield_10007": null,
++        "issuetype": {
++          "name": "Anomalie"
++        },
++        "created": "2026-09-01T09:00:00.000+0000"
++      },
++      "changelog": {
++        "startAt": 0,
++        "maxResults": 3,
++        "total": 3,
++        "histories": [
++          {
++            "id": "20001",
++            "created": "2026-09-02T10:00:00.000+0200",
++            "items": [
++              {
++                "field": "status",
++                "fieldtype": "jira",
++                "from": "1",
++                "fromString": "Nouvelle",
++                "to": "2",
++                "toString": "En analyse"
++              },
++              {
++                "field": "assignee",
++                "fieldtype": "jira",
++                "from": null,
++                "fromString": null,
++                "to": "abc",
++                "toString": "Analyste fictif"
++              },
++              {
++                "field": "Gravité",
++                "fieldtype": "custom",
++                "from": "11031",
++                "fromString": "Bloquante",
++                "to": "11032",
++                "toString": "Majeure"
++              }
++            ]
++          },
++          {
++            "id": "20002",
++            "created": "2026-09-03T14:30:00.000+0000",
++            "items": [
++              {
++                "field": "status",
++                "fieldtype": "jira",
++                "from": "2",
++                "fromString": "En analyse",
++                "to": "3",
++                "toString": "En correction"
++              }
++            ]
++          },
++          {
++            "id": "20003",
++            "created": "2026-09-04T09:15:00.000+0000",
++            "items": [
++              {
++                "field": "summary",
++                "fieldtype": "jira",
++                "from": null,
++                "fromString": "Écart de solde",
++                "to": null,
++                "toString": "Écart de solde après reprise"
++              }
++            ]
++          }
++        ]
++      }
++    },
++    {
++      "id": "10002",
++      "key": "DEMO-2",
++      "self": "https://jira.example.invalid/rest/api/2/issue/10002",
++      "fields": {
++        "status": {
++          "name": "À faire"
++        },
++        "customfield_10001": {
++          "value": "ENT-A",
++          "id": "11001"
++        },
++        "customfield_10002": {
++          "value": "V1",
++          "id": "11011"
++        },
++        "customfield_10003": {
++          "value": "Comptabilité",
++          "id": "11021"
++        },
++        "customfield_10004": null,
++        "customfield_10005": {
++          "value": "Recette",
++          "id": "11042"
++        },
++        "summary": "Contrôle des soldes repris",
++        "description": null,
++        "customfield_10006": {
++          "value": "KO",
++          "id": "11052"
++        },
++        "customfield_10007": null,
++        "issuetype": {
++          "name": "Cas de test"
++        },
++        "created": "2026-09-01T11:00:00.000+0000"
++      },
++      "changelog": {
++        "startAt": 0,
++        "maxResults": 1,
++        "total": 1,
++        "histories": [
++          {
++            "id": "20004",
++            "created": "2026-09-05T16:00:00.000+0000",
++            "items": [
++              {
++                "field": "status",
++                "fieldtype": "jira",
++                "from": "10",
++                "fromString": "À faire",
++                "to": "11",
++                "toString": "Terminé"
++              },
++              {
++                "field": "Statut du test",
++                "fieldtype": "custom",
++                "from": "11053",
++                "fromString": "Non exécuté",
++                "to": "11052",
++                "toString": "KO"
++              }
++            ]
++          }
++        ]
++      }
++    }
++  ]
++}
+diff --git a/tests/fixtures/jira_dc/source_recherche_page_2.json b/tests/fixtures/jira_dc/source_recherche_page_2.json
+new file mode 100644
+index 0000000..78137ab
+--- /dev/null
++++ b/tests/fixtures/jira_dc/source_recherche_page_2.json
+@@ -0,0 +1,144 @@
++{
++  "startAt": 2,
++  "maxResults": 2,
++  "total": 4,
++  "issues": [
++    {
++      "id": "10003",
++      "key": "DEMO-3",
++      "self": "https://jira.example.invalid/rest/api/2/issue/10003",
++      "fields": {
++        "status": {
++          "name": "Fermée"
++        },
++        "customfield_10001": {
++          "value": "ENT-B",
++          "id": "11002"
++        },
++        "customfield_10002": {
++          "value": "V2",
++          "id": "11012"
++        },
++        "customfield_10003": {
++          "value": "Paie",
++          "id": "11022"
++        },
++        "customfield_10004": {
++          "value": "Mineure",
++          "id": "11033"
++        },
++        "customfield_10005": {
++          "value": "Migration à blanc",
++          "id": "11041"
++        },
++        "summary": "Rubrique de paie absente",
++        "description": "La rubrique 1200 est absente après migration.",
++        "customfield_10006": null,
++        "customfield_10007": null,
++        "issuetype": {
++          "name": "Anomalie"
++        },
++        "created": "2026-09-02T09:00:00.000+0000"
++      },
++      "changelog": {
++        "startAt": 0,
++        "maxResults": 2,
++        "total": 4,
++        "histories": [
++          {
++            "id": "20005",
++            "created": "2026-09-03T08:00:00.000+0000",
++            "items": [
++              {
++                "field": "status",
++                "fieldtype": "jira",
++                "from": "1",
++                "fromString": "Nouvelle",
++                "to": "2",
++                "toString": "En analyse"
++              }
++            ]
++          },
++          {
++            "id": "20006",
++            "created": "2026-09-04T08:00:00.000+0000",
++            "items": [
++              {
++                "field": "status",
++                "fieldtype": "jira",
++                "from": "2",
++                "fromString": "En analyse",
++                "to": "3",
++                "toString": "En correction"
++              }
++            ]
++          }
++        ]
++      }
++    },
++    {
++      "id": "10004",
++      "key": "DEMO-4",
++      "self": "https://jira.example.invalid/rest/api/2/issue/10004",
++      "fields": {
++        "status": {
++          "name": "Ouvert"
++        },
++        "customfield_10001": {
++          "value": "ENT-A",
++          "id": "11001"
++        },
++        "customfield_10002": {
++          "value": "V1",
++          "id": "11011"
++        },
++        "customfield_10003": {
++          "value": "Paie",
++          "id": "11022"
++        },
++        "customfield_10004": null,
++        "customfield_10005": null,
++        "summary": "Certification ENT-A, vague V1",
++        "description": null,
++        "customfield_10006": null,
++        "customfield_10007": {
++          "value": "Accordée",
++          "id": "11061"
++        },
++        "issuetype": {
++          "name": "Certification"
++        },
++        "created": "2026-09-10T09:00:00.000+0000"
++      },
++      "changelog": {
++        "startAt": 0,
++        "maxResults": 1,
++        "total": 1,
++        "histories": [
++          {
++            "id": "20009",
++            "created": "2026-09-11T10:00:00.000+0000",
++            "items": [
++              {
++                "field": "Domaine",
++                "fieldtype": "custom",
++                "from": null,
++                "fromString": null,
++                "to": "11022",
++                "toString": "Paie"
++              },
++              {
++                "field": "Statut de certification",
++                "fieldtype": "custom",
++                "from": "11062",
++                "fromString": "Réservée",
++                "to": "11061",
++                "toString": "Accordée"
++              }
++            ]
++          }
++        ]
++      }
++    }
++  ]
++}
+diff --git a/tests/fixtures/jira_dc/source_ticket_DEMO-3.json b/tests/fixtures/jira_dc/source_ticket_DEMO-3.json
+new file mode 100644
+index 0000000..ec0058b
+--- /dev/null
++++ b/tests/fixtures/jira_dc/source_ticket_DEMO-3.json
+@@ -0,0 +1,79 @@
++{
++  "id": "10003",
++  "key": "DEMO-3",
++  "self": "https://jira.example.invalid/rest/api/2/issue/10003",
++  "fields": {
++    "created": "2026-09-02T09:00:00.000+0000"
++  },
++  "changelog": {
++    "startAt": 0,
++    "maxResults": 4,
++    "total": 4,
++    "histories": [
++      {
++        "id": "20005",
++        "created": "2026-09-03T08:00:00.000+0000",
++        "items": [
++          {
++            "field": "status",
++            "fieldtype": "jira",
++            "from": "1",
++            "fromString": "Nouvelle",
++            "to": "2",
++            "toString": "En analyse"
++          }
++        ]
++      },
++      {
++        "id": "20006",
++        "created": "2026-09-04T08:00:00.000+0000",
++        "items": [
++          {
++            "field": "status",
++            "fieldtype": "jira",
++            "from": "2",
++            "fromString": "En analyse",
++            "to": "3",
++            "toString": "En correction"
++          }
++        ]
++      },
++      {
++        "id": "20007",
++        "created": "2026-09-08T08:00:00.000+0000",
++        "items": [
++          {
++            "field": "status",
++            "fieldtype": "jira",
++            "from": "3",
++            "fromString": "En correction",
++            "to": "4",
++            "toString": "À retester"
++          },
++          {
++            "field": "Gravité",
++            "fieldtype": "custom",
++            "from": "11032",
++            "fromString": "Majeure",
++            "to": "11033",
++            "toString": "Mineure"
++          }
++        ]
++      },
++      {
++        "id": "20008",
++        "created": "2026-09-09T08:00:00.000+0000",
++        "items": [
++          {
++            "field": "status",
++            "fieldtype": "jira",
++            "from": "4",
++            "fromString": "À retester",
++            "to": "5",
++            "toString": "Fermée"
++          }
++        ]
++      }
++    ]
++  }
++}
+diff --git a/tests/unit/adaptateurs/jira_cloud/test_source.py b/tests/unit/adaptateurs/jira_cloud/test_source.py
+index 8a1eecb..47a797e 100644
+--- a/tests/unit/adaptateurs/jira_cloud/test_source.py
++++ b/tests/unit/adaptateurs/jira_cloud/test_source.py
+@@ -237,3 +237,10 @@ def test_type_jira_inconnu_nomme_la_configuration() -> None:
+     assert "types_tickets" in message
+     assert "'Bug'" in message
+     assert "DEMO-2" in message
++
++
++def test_jql_apres_une_cle() -> None:
++    assert requete_jql(config_jira("cloud"), 25, apres_cle="DEMO-9") == (
++        'project = "DEMO" AND issuetype in ("Anomalie", "Cas de test", "Certification")'
++        ' AND updated >= "-25m" AND key > "DEMO-9" ORDER BY key ASC'
++    )
+diff --git a/tests/unit/adaptateurs/jira_dc/__init__.py b/tests/unit/adaptateurs/jira_dc/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/unit/adaptateurs/jira_dc/outils.py b/tests/unit/adaptateurs/jira_dc/outils.py
+new file mode 100644
+index 0000000..1ca7b42
+--- /dev/null
++++ b/tests/unit/adaptateurs/jira_dc/outils.py
+@@ -0,0 +1,90 @@
++"""Serveur simulé des fixtures `tests/fixtures/jira_dc/source_*` et flux attendu.
++
++Mêmes quatre tickets fictifs que les fixtures Cloud ; DEMO-3 est tronqué dans la recherche et
++complet dans sa fiche.
++"""
++
++import json
++from typing import Any
++
++import httpx
++from pydantic import SecretStr
++
++from tests.unit.adaptateurs.jira_cloud.outils import (
++    evenements_attendus as evenements_attendus_cloud,
++)
++from tests.unit.adaptateurs.jira_http.outils import FIXTURES, Attentes, config_jira, fixture
++from usine.adaptateurs.jira_dc import SourceJiraDC
++from usine.adaptateurs.jira_http import ClientJiraLecture, construire_client_lecture
++from usine.contrats.config import ConfigJira
++from usine.contrats.evenements import Evenement, SourceEvenement
++
++CHEMIN_CHAMPS = "/rest/api/2/field"
++CHEMIN_RECHERCHE = "/rest/api/2/search"
++CHEMIN_DEMO_3 = "/rest/api/2/issue/DEMO-3"
++PAT = "pat-fictif"
++
++
++def champs_fixtures() -> list[dict[str, Any]]:
++    """Réponse de `/field`."""
++    texte = (FIXTURES / "jira_dc" / "source_champs.json").read_text(encoding="utf-8")
++    champs: list[dict[str, Any]] = json.loads(texte)
++    return champs
++
++
++class ServeurFixtures:
++    """Répond par les fixtures et enregistre les requêtes ; toute autre requête rend 599."""
++
++    def __init__(self, reponses: dict[str, Any] | None = None) -> None:
++        self.reponses: dict[str, Any] = {
++            "champs": champs_fixtures(),
++            "recherche_0": fixture("jira_dc/source_recherche_page_1.json"),
++            "recherche_2": fixture("jira_dc/source_recherche_page_2.json"),
++            "fiche": fixture("jira_dc/source_ticket_DEMO-3.json"),
++            **(reponses or {}),
++        }
++        self.requetes: list[httpx.Request] = []
++        self.inattendues: list[str] = []
++
++    def _route(self, requete: httpx.Request) -> str | None:
++        chemin = requete.url.path
++        if chemin == CHEMIN_CHAMPS:
++            return "champs"
++        if chemin == CHEMIN_RECHERCHE:
++            return f"recherche_{requete.url.params.get('startAt')}"
++        if chemin == CHEMIN_DEMO_3:
++            return "fiche"
++        return None
++
++    def __call__(self, requete: httpx.Request) -> httpx.Response:
++        self.requetes.append(requete)
++        route = self._route(requete)
++        if requete.method != "GET" or route is None or route not in self.reponses:
++            self.inattendues.append(f"{requete.method} {requete.url}")
++            return httpx.Response(599)
++        return httpx.Response(200, json=self.reponses[route])
++
++    def client(self, config: ConfigJira | None = None) -> ClientJiraLecture:
++        """Client de lecture Data Center branché sur ce serveur."""
++        return construire_client_lecture(
++            config or config_jira("dc"),
++            email=None,
++            jeton_lecture=None,
++            pat=SecretStr(PAT),
++            attendre=Attentes(),
++            transport_http=httpx.MockTransport(self),
++        )
++
++
++def source_fixtures(serveur: ServeurFixtures | None = None, **options: Any) -> SourceJiraDC:
++    """`SourceJiraDC` sur les fixtures, avec `config/jira.yaml` en mode `dc`."""
++    config = config_jira("dc")
++    return SourceJiraDC((serveur or ServeurFixtures()).client(config), config, **options)
++
++
++def evenements_attendus() -> tuple[Evenement, ...]:
++    """Flux Cloud attendu, avec `source=jira_dc`."""
++    return tuple(
++        e.model_copy(update={"source": SourceEvenement.jira_dc})
++        for e in evenements_attendus_cloud()
++    )
+diff --git a/tests/unit/adaptateurs/jira_dc/test_champs.py b/tests/unit/adaptateurs/jira_dc/test_champs.py
+new file mode 100644
+index 0000000..6045e96
+--- /dev/null
++++ b/tests/unit/adaptateurs/jira_dc/test_champs.py
+@@ -0,0 +1,79 @@
++import copy
++from typing import Any
++
++import pytest
++
++from usine.adaptateurs.jira_dc import identifiants_par_nom, resoudre_items
++from usine.contrats.erreurs import UsineErreur
++
++GRAVITE = {"field": "Gravité", "fieldtype": "custom", "fromString": "A", "toString": "B"}
++
++
++def _historiques(*items: object) -> list[dict[str, Any]]:
++    return [{"id": "7", "items": list(items)}]
++
++
++def test_identifiants_des_seuls_champs_personnalises_avec_homonymes() -> None:
++    champs = [
++        {"id": "status", "name": "Statut", "custom": False},
++        {"id": "c1", "name": "Gravité", "custom": True},
++        {"id": "c2", "name": "Gravité", "custom": True},
++        {"id": "c3", "name": "Phase", "custom": True},
++    ]
++    assert identifiants_par_nom(champs) == {"Gravité": ("c1", "c2"), "Phase": ("c3",)}
++
++
++@pytest.mark.parametrize(
++    "element", [{"name": "X", "custom": True}, {"id": "c1", "custom": True}, {"id": "c1"}, "c1"]
++)
++def test_element_sans_id_ou_nom(element: Any) -> None:
++    with pytest.raises(UsineErreur, match="sans id ou name"):
++        identifiants_par_nom([element])
++
++
++def test_resolution_par_nom_sans_modifier_l_entree() -> None:
++    standard = {"field": "status", "fieldtype": "jira"}
++    identifie = {**GRAVITE, "fieldId": "deja"}
++    historiques = _historiques(standard, GRAVITE, identifie)
++    avant = copy.deepcopy(historiques)
++    resolus = resoudre_items(historiques, {"Gravité": ("c1",)}, {"c1"}, "Jira : ticket DEMO-1")
++    assert resolus == _historiques(standard, {**GRAVITE, "fieldId": "c1"}, identifie)
++    assert historiques == avant
++
++
++def test_homonymes_non_mappes_ignores() -> None:
++    resolus = resoudre_items(_historiques(GRAVITE), {"Gravité": ("c1", "c2")}, {"c9"}, "x")
++    assert resolus == _historiques({**GRAVITE, "fieldId": "c1"})
++
++
++def test_nom_ambigu() -> None:
++    with pytest.raises(UsineErreur) as erreur:
++        resoudre_items(
++            _historiques(GRAVITE), {"Gravité": ("c1", "c2")}, {"c2"}, "Jira : ticket DEMO-1"
++        )
++    assert str(erreur.value) == (
++        "Jira : ticket DEMO-1 : historique 7 : nom de champ « Gravité » ambigu"
++        " (identifiants c1, c2)"
++    )
++
++
++def test_nom_inconnu() -> None:
++    with pytest.raises(UsineErreur) as erreur:
++        resoudre_items(_historiques(GRAVITE), {}, set(), "Jira : ticket DEMO-1")
++    assert str(erreur.value).startswith(
++        "Jira : ticket DEMO-1 : historique 7 : champ personnalisé « Gravité » inconnu"
++    )
++
++
++@pytest.mark.parametrize(
++    "historiques",
++    [
++        ["texte"],
++        [{"id": "7"}],
++        [{"id": "7", "items": "texte"}],
++        _historiques("texte"),
++        _historiques({"fieldtype": "custom"}),
++    ],
++)
++def test_forme_illisible_laissee_telle_quelle(historiques: Any) -> None:
++    assert resoudre_items(historiques, {}, set(), "x") == historiques
+diff --git a/tests/unit/adaptateurs/jira_dc/test_garde.py b/tests/unit/adaptateurs/jira_dc/test_garde.py
+new file mode 100644
+index 0000000..62b548f
+--- /dev/null
++++ b/tests/unit/adaptateurs/jira_dc/test_garde.py
+@@ -0,0 +1,14 @@
++"""`adaptateurs/jira_dc` ne lit Jira que par `ClientJiraLecture` (mêmes interdits que Cloud)."""
++
++from tests.unit.adaptateurs.jira_cloud.test_garde import SRC, acces_interdits
++
++
++def test_adaptateur_dc_sans_acces_direct_au_transport() -> None:
++    fichiers = sorted((SRC / "adaptateurs" / "jira_dc").rglob("*.py"))
++    assert fichiers
++    fautifs = {
++        f.name: trouves
++        for f in fichiers
++        if (trouves := acces_interdits(f.read_text(encoding="utf-8")))
++    }
++    assert fautifs == {}
+diff --git a/tests/unit/adaptateurs/jira_dc/test_source.py b/tests/unit/adaptateurs/jira_dc/test_source.py
+new file mode 100644
+index 0000000..2726151
+--- /dev/null
++++ b/tests/unit/adaptateurs/jira_dc/test_source.py
+@@ -0,0 +1,160 @@
++import copy
++from datetime import UTC, datetime, timedelta
++from typing import Any
++
++import httpx
++import pytest
++
++from tests.unit.adaptateurs.jira_dc.outils import (
++    CHEMIN_CHAMPS,
++    CHEMIN_DEMO_3,
++    CHEMIN_RECHERCHE,
++    ServeurFixtures,
++    champs_fixtures,
++    evenements_attendus,
++    source_fixtures,
++)
++from usine.adaptateurs.jira_dc import TAILLE_PAGE_RECHERCHE, source
++from usine.contrats.erreurs import UsineErreur
++from usine.contrats.evenements import SourceEvenement
++from usine.ports import SourceTickets
++
++JQL = 'project = "DEMO" AND issuetype in ("Anomalie", "Cas de test", "Certification")'
++
++
++def _recherches(serveur: ServeurFixtures) -> list[httpx.QueryParams]:
++    return [r.url.params for r in serveur.requetes if r.url.path == CHEMIN_RECHERCHE]
++
++
++class _ServeurTranches(ServeurFixtures):
++    """Recherche qui applique la clause `key >` : au plus deux tickets par réponse."""
++
++    def __call__(self, requete: httpx.Request) -> httpx.Response:
++        if requete.url.path != CHEMIN_RECHERCHE:
++            return super().__call__(requete)
++        self.requetes.append(requete)
++        jql = requete.url.params["jql"]
++        tickets = [
++            *self.reponses["recherche_0"]["issues"],
++            *self.reponses["recherche_2"]["issues"],
++        ]
++        debut = 4 if 'key > "DEMO-4"' in jql else 2 if 'key > "DEMO-2"' in jql else 0
++        reste = tickets[debut : debut + 2]
++        return httpx.Response(200, json={"issues": reste, "total": len(tickets) - debut})
++
++
++def test_rend_le_flux_cloud_avec_la_source_dc() -> None:
++    lecteur = source_fixtures()
++    assert isinstance(lecteur, SourceTickets)
++    assert lecteur.source is SourceEvenement.jira_dc
++    assert tuple(lecteur.evenements()) == evenements_attendus()
++
++
++def test_requetes_emises_et_plafond_serveur() -> None:
++    serveur = ServeurFixtures()
++    list(source_fixtures(serveur).evenements())
++    assert serveur.inattendues == []
++    assert [(r.method, r.url.path) for r in serveur.requetes] == [
++        ("GET", CHEMIN_CHAMPS),
++        ("GET", CHEMIN_RECHERCHE),
++        ("GET", CHEMIN_RECHERCHE),
++        ("GET", CHEMIN_DEMO_3),
++    ]
++    premiere, seconde = _recherches(serveur)
++    assert dict(premiere) == {
++        "jql": f"{JQL} ORDER BY key ASC",
++        "fields": "status,customfield_10001,customfield_10002,customfield_10003,"
++        "customfield_10004,customfield_10005,summary,description,customfield_10006,"
++        "customfield_10007,issuetype,created",
++        "expand": "changelog",
++        "startAt": "0",
++        "maxResults": "100",
++    }
++    assert TAILLE_PAGE_RECHERCHE == 100
++    assert seconde["startAt"] == "2"
++    assert dict(serveur.requetes[-1].url.params) == {"fields": "created", "expand": "changelog"}
++
++
++def test_champ_non_mappe_ignore_mais_compte_dans_le_rang() -> None:
++    serveur = ServeurFixtures()
++    items = serveur.reponses["recherche_0"]["issues"][0]["changelog"]["histories"][0]["items"]
++    items.insert(0, {"field": "Équipe fictive", "fieldtype": "custom", "toString": "X"})
++    ids = {e.id_evenement for e in source_fixtures(serveur).evenements()}
++    assert {"20001-2", "20001-4"} <= ids
++    assert not {"20001-1", "20001-3"} & ids
++
++
++@pytest.mark.parametrize(
++    ("champs", "motif"),
++    [
++        (
++            [*champs_fixtures(), {"id": "customfield_2", "name": "Gravité", "custom": True}],
++            "DEMO-1 : historique 20001 : .*ambigu .*customfield_10004, customfield_2",
++        ),
++        (
++            [c for c in champs_fixtures() if c["name"] != "Gravité"],
++            "DEMO-1 : historique 20001 : champ personnalisé « Gravité » inconnu",
++        ),
++    ],
++)
++def test_nom_de_champ_non_resoluble(champs: list[dict[str, Any]], motif: str) -> None:
++    serveur = ServeurFixtures({"champs": champs})
++    with pytest.raises(UsineErreur, match=motif):
++        list(source_fixtures(serveur).evenements())
++
++
++def test_changelog_encore_tronque_apres_relecture() -> None:
++    serveur = ServeurFixtures()
++    serveur.reponses["fiche"]["changelog"]["total"] = 5
++    with pytest.raises(UsineErreur, match="ticket DEMO-3 : changelog encore tronqué"):
++        list(source_fixtures(serveur).evenements())
++
++
++def test_ticket_recu_deux_fois_converti_une_fois() -> None:
++    serveur = ServeurFixtures()
++    doublon = copy.deepcopy(serveur.reponses["recherche_0"]["issues"][1])
++    serveur.reponses["recherche_2"]["issues"].insert(0, doublon)
++    assert tuple(source_fixtures(serveur).evenements()) == evenements_attendus()
++
++
++@pytest.mark.parametrize("ticket", ["texte", {"id": "1"}, {"id": "1", "key": ""}])
++def test_ticket_illisible(ticket: object) -> None:
++    serveur = ServeurFixtures({"recherche_0": {"issues": [ticket], "total": 1}})
++    with pytest.raises(UsineErreur, match="ticket illisible ou sans clé"):
++        list(source_fixtures(serveur).evenements())
++
++
++def test_tranches_par_cle(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(source, "FENETRE_RESULTATS", 2)
++    serveur = _ServeurTranches()
++    assert tuple(source_fixtures(serveur).evenements()) == evenements_attendus()
++    assert [(p["jql"], p["startAt"]) for p in _recherches(serveur)] == [
++        (f"{JQL} ORDER BY key ASC", "0"),
++        (f'{JQL} AND key > "DEMO-2" ORDER BY key ASC', "0"),
++        (f'{JQL} AND key > "DEMO-4" ORDER BY key ASC', "0"),
++    ]
++
++
++def test_recherche_qui_n_avance_pas(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(source, "FENETRE_RESULTATS", 2)
++    serveur = ServeurFixtures()
++    with pytest.raises(UsineErreur, match="n'avance pas"):
++        list(source_fixtures(serveur).evenements())
++    assert len(_recherches(serveur)) == 2
++
++
++def test_depuis_restreint_la_recherche_et_filtre_cote_client() -> None:
++    serveur = ServeurFixtures()
++    depuis = datetime.fromisoformat("2026-09-04T10:00:00+02:00")
++    maintenant = depuis + timedelta(hours=2, seconds=1)
++    rendus = list(source_fixtures(serveur, horloge=lambda: maintenant).evenements(depuis))
++    assert rendus == [e for e in evenements_attendus() if e.horodatage >= depuis]
++    assert rendus[0].horodatage == datetime(2026, 9, 4, 8, 0, tzinfo=UTC)
++    assert _recherches(serveur)[0]["jql"] == f'{JQL} AND updated >= "-121m" ORDER BY key ASC'
++
++
++def test_depuis_sans_fuseau_refuse_avant_toute_requete() -> None:
++    serveur = ServeurFixtures()
++    with pytest.raises(UsineErreur, match="sans fuseau"):
++        list(source_fixtures(serveur).evenements(datetime(2026, 9, 4)))  # noqa: DTZ001
++    assert serveur.requetes == []
+diff --git a/tests/unit/adaptateurs/jira_http/test_liste_blanche.py b/tests/unit/adaptateurs/jira_http/test_liste_blanche.py
+index 102aa91..16476f4 100644
+--- a/tests/unit/adaptateurs/jira_http/test_liste_blanche.py
++++ b/tests/unit/adaptateurs/jira_http/test_liste_blanche.py
+@@ -177,3 +177,10 @@ def test_listes_blanches_par_plateforme() -> None:
+     assert not requete_autorisee("dc", "POST", "/rest/api/3/search/jql")
+     assert requete_autorisee("dc", "POST", "/rest/api/2/search")
+     assert not requete_autorisee("cloud", "POST", "/rest/api/2/search")
++
++
++def test_requete_liste_interdite_jamais_envoyee() -> None:
++    serveur = ServeurSimule()
++    with pytest.raises(RequeteJiraInterdite):
++        _client(serveur, "dc").requete_liste("GET", "/rest/api/2/project")
++    assert serveur.requetes == []
+diff --git a/tests/unit/adaptateurs/jira_http/test_transport.py b/tests/unit/adaptateurs/jira_http/test_transport.py
+index adc8f3c..0a63a0c 100644
+--- a/tests/unit/adaptateurs/jira_http/test_transport.py
++++ b/tests/unit/adaptateurs/jira_http/test_transport.py
+@@ -270,3 +270,34 @@ def test_corps_et_parametres_transmis() -> None:
+ def test_tentatives_max_invalide() -> None:
+     with pytest.raises(UsineErreur, match="tentatives_max"):
+         TransportJira(URL_SITE, _cloud(), 0)
++
++
++def test_requete_liste_rend_le_tableau_apres_429() -> None:
++    serveur = ServeurSimule(
++        httpx.Response(429, headers={"Retry-After": "3"}), httpx.Response(200, json=[{"id": 1}])
++    )
++    attentes = Attentes()
++    transport = TransportJira(
++        URL_SITE, _cloud(), 2, attendre=attentes, transport_http=serveur.transport
++    )
++    assert transport.requete_liste("GET", "/rest/api/2/field") == [{"id": 1}]
++    assert attentes.durees == [3.0]
++    assert len(serveur.requetes) == 2
++
++
++@pytest.mark.parametrize(
++    ("reponse", "recu"),
++    [
++        (httpx.Response(200, json={"a": 1}), "dict"),
++        (httpx.Response(200), "réponse sans contenu"),
++        (httpx.Response(200, content=b"null"), "NoneType"),
++    ],
++)
++def test_requete_liste_refuse_autre_chose_qu_un_tableau(reponse: httpx.Response, recu: str) -> None:
++    serveur = ServeurSimule(reponse)
++    transport = TransportJira(URL_SITE, _cloud(), 1, transport_http=serveur.transport)
++    with pytest.raises(UsineErreur) as erreur:
++        transport.requete_liste("GET", "/rest/api/2/field")
++    assert str(erreur.value) == (
++        f"Jira GET /rest/api/2/field : statut HTTP 200, tableau JSON attendu, reçu {recu}"
++    )
+diff --git a/tests/unit/test_composition.py b/tests/unit/test_composition.py
+index 4af5506..1d050e3 100644
+--- a/tests/unit/test_composition.py
++++ b/tests/unit/test_composition.py
+@@ -3,11 +3,16 @@
+ from datetime import date
+ from pathlib import Path
+ 
++import httpx
+ import pytest
+ 
++from tests.unit.adaptateurs.jira_dc.outils import PAT, ServeurFixtures, evenements_attendus
++from tests.unit.adaptateurs.jira_http.outils import config_jira
+ from tests.unit.chaine.environnement import preparer_racine
+ from usine import composition
+-from usine.config import charger_yaml
++from usine.adaptateurs.jira_cloud import SourceJiraCloud
++from usine.adaptateurs.jira_dc import SourceJiraDC
++from usine.config import Secrets, charger_secrets, charger_yaml
+ from usine.contrats.config import ConfigJira, ConfigProgramme
+ from usine.contrats.erreurs import UsineErreur
+ 
+@@ -56,3 +61,51 @@ def test_grille_incoherente_refusee_au_chargement(racine: Path) -> None:
+     assert str(chemin) in message
+     assert "IND-1" in message
+     assert "« >= 4 »" in message
++
++
++def _secrets(racine: Path, monkeypatch: pytest.MonkeyPatch, **variables: str) -> Secrets:
++    for nom in ("JIRA_EMAIL", "JIRA_TOKEN_LECTURE", "JIRA_TOKEN_INJECTION", "JIRA_DC_PAT"):
++        monkeypatch.delenv(nom, raising=False)
++    for nom, valeur in variables.items():
++        monkeypatch.setenv(nom, valeur)
++    return charger_secrets(racine)
++
++
++def test_source_jira_dc(racine: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    secrets_usine = _secrets(racine, monkeypatch, JIRA_DC_PAT=PAT)
++    serveur = ServeurFixtures()
++    lecteur = composition.construire_source_jira(
++        config_jira("dc"), secrets_usine, transport_http=httpx.MockTransport(serveur)
++    )
++    assert isinstance(lecteur, SourceJiraDC)
++    assert tuple(lecteur.evenements()) == evenements_attendus()
++    assert {r.headers["Authorization"] for r in serveur.requetes} == {f"Bearer {PAT}"}
++
++
++def test_source_jira_cloud(racine: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    secrets_usine = _secrets(
++        racine, monkeypatch, JIRA_EMAIL="a@example.invalid", JIRA_TOKEN_LECTURE="jeton"
++    )
++    lecteur = composition.construire_source_jira(config_jira("cloud"), secrets_usine)
++    assert isinstance(lecteur, SourceJiraCloud)
++
++
++@pytest.mark.parametrize(
++    ("mode", "variable"), [("dc", "JIRA_DC_PAT"), ("cloud", "JIRA_TOKEN_LECTURE")]
++)
++def test_source_jira_sans_secret(
++    racine: Path, monkeypatch: pytest.MonkeyPatch, mode: str, variable: str
++) -> None:
++    secrets_usine = _secrets(
++        racine,
++        monkeypatch,
++        JIRA_EMAIL="a@example.invalid",
++        JIRA_TOKEN_INJECTION="secret-injection",
++    )
++    serveur = ServeurFixtures()
++    with pytest.raises(UsineErreur, match=variable) as erreur:
++        composition.construire_source_jira(
++            config_jira(mode), secrets_usine, transport_http=httpx.MockTransport(serveur)
++        )
++    assert "secret-injection" not in str(erreur.value)
++    assert serveur.requetes == []

@@ -1,0 +1,941 @@
+diff --git a/src/evaldojo/adapters/db/measure_reader.py b/src/evaldojo/adapters/db/measure_reader.py
+index d7bbfa9..2e37890 100644
+--- a/src/evaldojo/adapters/db/measure_reader.py
++++ b/src/evaldojo/adapters/db/measure_reader.py
+@@ -1,4 +1,4 @@
+-"""Lecture des lots d'import, implémentation SQL de ``MeasureReader`` (AD-7, AD-9).
++"""Lecture des lots d'import et des verdicts, implémentation SQL de ``MeasureReader`` (AD-7, AD-9).
+ 
+ Lecture seule : chaque appel ouvre puis referme sa connexion.
+ """
+@@ -6,15 +6,19 @@ Lecture seule : chaque appel ouvre puis referme sa connexion.
+ from __future__ import annotations
+ 
+ import json
++from dataclasses import fields
+ from typing import Any
+ 
+ from sqlalchemy import Engine, select
+ 
+ from evaldojo.adapters.db import schema
+ from evaldojo.domain.import_batches import CompleteCommit, latest_complete
+-from evaldojo.domain.measure import ImportBatch
++from evaldojo.domain.measure import ImportBatch, InstrumentKey, Verdict
++from evaldojo.domain.metrics.noise import Pass
+ 
+ _BATCH = schema.import_batch
++_VERDICT = schema.verdict
++_VERDICT_FIELDS = tuple(field.name for field in fields(Verdict))
+ 
+ 
+ def _batch(row: Any) -> ImportBatch:
+@@ -24,6 +28,18 @@ def _batch(row: Any) -> ImportBatch:
+     return ImportBatch(**values)
+ 
+ 
++def _verdict(row: Any) -> Verdict:
++    return Verdict(**{name: row._mapping[name] for name in _VERDICT_FIELDS})
++
++
++def _of_judge(campaign_id: str, bench_commit: str, judge_id: str) -> tuple[Any, ...]:
++    return (
++        _VERDICT.c.campaign_id == campaign_id,
++        _VERDICT.c.bench_commit == bench_commit,
++        _VERDICT.c.judge_id == judge_id,
++    )
++
++
+ class SqlMeasureReader:
+     def __init__(self, engine: Engine) -> None:
+         self._engine = engine
+@@ -66,3 +82,49 @@ class SqlMeasureReader:
+     def latest_complete_commit(self, campaign_id: str) -> CompleteCommit | None:
+         """Dernier ``bench_commit`` où la campagne est complète, et sa date d'import."""
+         return latest_complete(self._batches(_BATCH.c.campaign_id == campaign_id))
++
++    def _verdicts(self, *conditions: Any, limit: int | None = None) -> list[Verdict]:
++        query = select(_VERDICT).where(*conditions).limit(limit)
++        query = query.order_by(_VERDICT.c.replay_index, _VERDICT.c.item_key)
++        with self._engine.connect() as connection:
++            return [_verdict(row) for row in connection.execute(query)]
++
++    def verdicts_for_metrics(
++        self, campaign_id: str, bench_commit: str, judge_id: str
++    ) -> list[Verdict]:
++        """Rang 0 seul, trié par ``item_key`` : lecture obligatoire de tout calcul hors bruit."""
++        return self._verdicts(
++            *_of_judge(campaign_id, bench_commit, judge_id), _VERDICT.c.replay_index == 0
++        )
++
++    def replay_passes(self, campaign_id: str, bench_commit: str, judge_id: str) -> dict[int, Pass]:
++        """Tous les passages, par rang : réservé au bruit et au compte de rejeux."""
++        by_rank: dict[int, list[Verdict]] = {}
++        for verdict in self._verdicts(*_of_judge(campaign_id, bench_commit, judge_id)):
++            by_rank.setdefault(verdict.replay_index, []).append(verdict)
++        return {
++            rank: Pass(
++                instrument_key=verdicts[0].instrument_key,
++                verdicts={verdict.item_key: verdict.value for verdict in verdicts},
++            )
++            for rank, verdicts in by_rank.items()
++        }
++
++    def original_instrument_key(
++        self, campaign_id: str, bench_commit: str, judge_id: str
++    ) -> InstrumentKey | None:
++        # Un seul verdict suffit : un dossier importé n'a qu'une clé, celle de son manifeste.
++        found = self._verdicts(
++            *_of_judge(campaign_id, bench_commit, judge_id), _VERDICT.c.replay_index == 0, limit=1
++        )
++        return found[0].instrument_key if found else None
++
++    def batch_placement(self, batch_id: str) -> tuple[str, int] | None:
++        query = (
++            select(_VERDICT.c.judge_id, _VERDICT.c.replay_index)
++            .where(_VERDICT.c.import_batch_id == batch_id)
++            .limit(1)
++        )
++        with self._engine.connect() as connection:
++            row = connection.execute(query).first()
++        return None if row is None else (row.judge_id, row.replay_index)
+diff --git a/src/evaldojo/adapters/ingest/bench.py b/src/evaldojo/adapters/ingest/bench.py
+index 6467b80..53d48db 100644
+--- a/src/evaldojo/adapters/ingest/bench.py
++++ b/src/evaldojo/adapters/ingest/bench.py
+@@ -21,7 +21,7 @@ from typing import Annotated, Any, Literal
+ from pydantic import BaseModel, ConfigDict, Field, ValidationError
+ 
+ from evaldojo.domain.hashing import canonical_json, sha256_canonical
+-from evaldojo.domain.measure import JudgmentManifest, Verdict
++from evaldojo.domain.measure import InstrumentKey, JudgmentManifest, Verdict
+ from evaldojo.ports.bench_source import BenchDataError, JudgmentFolderRead, JudgmentFolderRef
+ 
+ CAMPAIGNS_DIR = "campaigns"
+@@ -269,8 +269,8 @@ def verdict_from_line(
+         item_key=line.key,
+         origin="bench_import",
+         role="A",
+-        # Identifiant entier : ce lot est au rang 0. Le rangement d'un rejeu sous son juge de
+-        # base (suffixe retiré, rang N, clé d'instrument comparée) relève de CAP-10.
++        # Identifiant entier, rang 0 : le rangement d'un rejeu sous son juge de base dépend de
++        # l'original importé en base, ``app.ingest`` en décide.
+         judge_id=judge.id,
+         model_id=judge.model,
+         model_version=line.model_version if v2 else None,
+@@ -432,8 +432,15 @@ class _FolderReader:
+                 continue
+             seen[key] = number
+             verdicts.append(verdict)
++        judge = manifest.blocking.judge
++        assert judge is not None  # ``manifest_record`` l'a vérifié
+         return JudgmentFolderRead(
+             **base,
++            instrument_key=InstrumentKey(
++                judge.model,
++                instrument_prompt_hash(judge),
++                rubric_version(manifest.blocking.set),
++            ),
+             lines=len(lines),
+             manifest=record,
+             verdicts=tuple(verdicts),
+diff --git a/src/evaldojo/app/ingest/bench.py b/src/evaldojo/app/ingest/bench.py
+index f7c44bd..41a59a7 100644
+--- a/src/evaldojo/app/ingest/bench.py
++++ b/src/evaldojo/app/ingest/bench.py
+@@ -1,10 +1,16 @@
+ """Import des jugements d'une campagne du banc (CAP-8, AD-9, AD-19, AD-21).
+ 
+-Chaque dossier ``judgment-<juge>/`` qui n'est pas un rejeu forme un lot et une transaction :
++Chaque dossier ``judgment-<juge>/``, rejeux compris, forme un lot et une transaction :
+ le lot, la campagne (``dataset``), le manifeste, les items nés des lignes, puis les
+ verdicts. Un lot refusé entier est enregistré ``failed`` avec son motif, sans aucune
+ ligne ; les autres dossiers continuent. Un dossier déjà importé sous ce ``bench_commit`` est
+ ignoré, refusé ou remplacé selon ``app.ingest.reimport`` (story 8.5).
++
++Un rejeu (``<juge>-replay[-N]``) entre sous son juge de base, au rang N, si sa clé
++d'instrument égale celle de l'original importé en base au même ``bench_commit`` ; sinon il
++forme un juge à part, au rang 0, avec avertissement (story 10.1). Un rejeu inchangé dont le
++rang en base n'est plus le rang attendu est signalé, et reclassé avec ``--replace``. Le
++compte rendu signale un juge qui a moins de ``MIN_REPLAYS`` rejeux, sans rien refuser.
+ """
+ 
+ from __future__ import annotations
+@@ -22,7 +28,8 @@ from evaldojo.app.ingest.reimport import (
+     retry_warning,
+ )
+ from evaldojo.domain.ids import new_id
+-from evaldojo.domain.measure import Dataset, ImportBatch, Item
++from evaldojo.domain.measure import Dataset, ImportBatch, InstrumentKey, Item
++from evaldojo.domain.metrics.noise import MIN_REPLAYS
+ from evaldojo.ports.bench_source import (
+     BenchSource,
+     CommitAncestry,
+@@ -32,11 +39,9 @@ from evaldojo.ports.bench_source import (
+ from evaldojo.ports.measure_reader import MeasureReader
+ from evaldojo.ports.measure_store import MeasureConflictError, MeasureSession
+ 
+-# Contrat (texte exact) : un dossier de rejeu est sauté sans lot jusqu'à CAP-10 (story 10.1).
+-REPLAY_SKIPPED = "rejeu : pris en charge par CAP-10"
+ NULL_CODE_COMMIT = "code_commit nul : ascendance non vérifiable"
+ 
+-FolderStatus = Literal["committed", "failed", "skipped", "ignored", "refused"]
++FolderStatus = Literal["committed", "failed", "ignored", "refused"]
+ 
+ 
+ @dataclass(frozen=True, kw_only=True)
+@@ -65,6 +70,48 @@ def _ancestry_warnings(
+     return () if problem is None else (problem,)
+ 
+ 
++def _key_text(key: InstrumentKey) -> str:
++    return f"({', '.join(key)})"
++
++
++def _placement(
++    reader: MeasureReader,
++    folder: JudgmentFolderRef,
++    key: InstrumentKey,
++    *,
++    campaign_id: str,
++    bench_commit: str,
++) -> tuple[tuple[str, int], tuple[str, ...]]:
++    """``(judge_id, replay_index)`` attendu des verdicts du dossier, et l'avertissement si un
++    rejeu doit former un juge à part."""
++    apart = (folder.judge_id, 0)
++    if folder.replay_of is None:
++        return apart, ()
++    original = reader.original_instrument_key(campaign_id, bench_commit, folder.replay_of)
++    if original == key:
++        return (folder.replay_of, folder.replay_index), ()
++    head = (
++        f"rejeu « {folder.judge_id} » rangé comme juge à part : clé d'instrument {_key_text(key)}"
++    )
++    if original is None:
++        warning = (
++            f"{head}, original « {folder.replay_of} » non importé au commit {bench_commit} "
++            "(clé absente)"
++        )
++    else:
++        warning = (
++            f"{head} différente de celle de l'original « {folder.replay_of} » {_key_text(original)}"
++        )
++    return apart, (warning,)
++
++
++def _stale_warning(current: tuple[str, int], expected: tuple[str, int]) -> str:
++    return (
++        f"rangement périmé : importé sous « {current[0]} » au rang {current[1]}, attendu "
++        f"« {expected[0]} » au rang {expected[1]} ; relancez avec --replace"
++    )
++
++
+ def _failed(
+     session: MeasureSession,
+     folder: JudgmentFolderRef,
+@@ -113,8 +160,6 @@ def import_judgment_folder(
+     replace: bool = False,
+     retry_of: str | None = None,
+ ) -> FolderReport:
+-    if folder.replay_index > 0:
+-        return FolderReport(folder=folder.name, status="skipped", warnings=(REPLAY_SKIPPED,))
+     batch_id = new_id()
+     read = source.read_judgment_folder(folder, import_batch_id=batch_id)
+     decision = decide(
+@@ -125,12 +170,34 @@ def import_judgment_folder(
+         file_sha256=read.file_sha256,
+         replace=replace,
+     )
+-    if decision.action == "ignore":
+-        return FolderReport(folder=folder.name, status="ignored", message=decision.reason)
+     if decision.action == "refuse":
+         return FolderReport(folder=folder.name, status="refused", message=decision.reason)
++    placement: tuple[str, int] | None = None
++    placement_warnings: tuple[str, ...] = ()
++    if read.instrument_key is not None:
++        placement, placement_warnings = _placement(
++            reader,
++            folder,
++            read.instrument_key,
++            campaign_id=campaign_id,
++            bench_commit=bench_commit,
++        )
++    if decision.action == "ignore":
++        ignored = FolderReport(folder=folder.name, status="ignored", message=decision.reason)
++        if folder.replay_of is None or placement is None:
++            return ignored
++        *older, previous = reader.committed_batches(campaign_id, bench_commit, read.relative_path)
++        current = reader.batch_placement(previous.id)
++        if current is None or current == placement:
++            return ignored
++        if not replace:
++            return replace_fields(ignored, warnings=(_stale_warning(current, placement),))
++        # ``decide`` ignore un sha256 égal, même avec ``--replace`` : le reclassement
++        # remplace donc lui-même le lot.
++        decision = Decision(action="import", replaces=previous, replaces_older=tuple(older))
+     warnings = (
+         *read.warnings,
++        *placement_warnings,
+         *_ancestry_warnings(read, ancestry, bench_commit),
+         *(() if retry_of is None else (retry_warning(retry_of),)),
+     )
+@@ -152,7 +219,13 @@ def import_judgment_folder(
+         reasons=read.refusals,
+         warnings=warnings,
+     )
+-    item_keys = dict.fromkeys(verdict.item_key for verdict in read.verdicts)
++    assert placement is not None  # un dossier lu a sa clé
++    judge_id, replay_index = placement
++    verdicts = [
++        replace_fields(verdict, judge_id=judge_id, replay_index=replay_index)
++        for verdict in read.verdicts
++    ]
++    item_keys = dict.fromkeys(verdict.item_key for verdict in verdicts)
+     batch = _with_warnings(batch, decision)
+     try:
+         with batch_transaction(session, batch, decision) as writer:
+@@ -162,7 +235,7 @@ def import_judgment_folder(
+                 Item(dataset_id=campaign_id, item_key=key, import_batch_id=batch_id)
+                 for key in item_keys
+             )
+-            writer.add_verdicts(read.verdicts)
++            writer.add_verdicts(verdicts)
+     except MeasureConflictError as error:
+         reason = f"écriture refusée par la base, lot annulé : {error}"
+         return _failed(session, folder, read, batch_id, reason=reason, **common)
+@@ -182,6 +255,29 @@ def _with_warnings(batch: ImportBatch, decision: Decision) -> ImportBatch:
+     return replace_fields(batch, warnings=(*batch.warnings, *extra)) if extra else batch
+ 
+ 
++def _with_replay_count(
++    report: FolderReport,
++    reader: MeasureReader,
++    folder: JudgmentFolderRef,
++    *,
++    campaign_id: str,
++    bench_commit: str,
++) -> FolderReport:
++    """Ajoute au compte rendu d'un juge de rang 0 en base l'écart « moins de 3 rejeux ».
++    Il dépend de plusieurs lots : recalculé à chaque commande, jamais stocké."""
++    if folder.replay_of is not None:
++        return report
++    passes = reader.replay_passes(campaign_id, bench_commit, folder.judge_id)
++    if 0 not in passes:
++        return report
++    original = passes[0].instrument_key
++    count = sum(rank > 0 and run.instrument_key == original for rank, run in passes.items())
++    if count >= MIN_REPLAYS:
++        return report
++    warning = f"moins de {MIN_REPLAYS} rejeux : {count} sur {MIN_REPLAYS} requis"
++    return replace_fields(report, warnings=(*report.warnings, warning))
++
++
+ def import_bench_judgments(
+     source: BenchSource,
+     session: MeasureSession,
+@@ -192,8 +288,10 @@ def import_bench_judgments(
+     ancestry: CommitAncestry | None = None,
+     replace: bool = False,
+ ) -> list[FolderReport]:
+-    """Importe chaque dossier de jugement de la campagne, dans l'ordre de ``source``."""
+-    return [
++    """Importe chaque dossier de jugement de la campagne, dans l'ordre de ``source`` (un juge
++    avant ses rejeux), puis signale les juges qui manquent de rejeux."""
++    folders = source.judgment_folders()
++    reports = [
+         import_judgment_folder(
+             source,
+             session,
+@@ -204,7 +302,13 @@ def import_bench_judgments(
+             ancestry=ancestry,
+             replace=replace,
+         )
+-        for folder in source.judgment_folders()
++        for folder in folders
++    ]
++    return [
++        _with_replay_count(
++            report, reader, folder, campaign_id=campaign_id, bench_commit=bench_commit
++        )
++        for folder, report in zip(folders, reports, strict=True)
+     ]
+ 
+ 
+diff --git a/src/evaldojo/cli.py b/src/evaldojo/cli.py
+index c4d4954..b75293f 100644
+--- a/src/evaldojo/cli.py
++++ b/src/evaldojo/cli.py
+@@ -101,11 +101,11 @@ _FAILING = {"failed", "refused"}
+ def _print_folder_report(report: FolderReport) -> None:
+     if report.message is not None:
+         _print(f"{report.folder} : {_STATUS_LABELS[report.status]} ({report.message})")
+-        return
+-    _print(
+-        f"{report.folder} : {_STATUS_LABELS[report.status]}, "
+-        f"{report.accepted} acceptée(s), {report.refused} refusée(s)"
+-    )
++    else:
++        _print(
++            f"{report.folder} : {_STATUS_LABELS[report.status]}, "
++            f"{report.accepted} acceptée(s), {report.refused} refusée(s)"
++        )
+     for reason in report.reasons:
+         _print(f"  refus : {reason}")
+     for warning in report.warnings:
+@@ -277,7 +277,8 @@ def _add_import_commands(subparsers: argparse._SubParsersAction) -> None:
+     bench.add_argument(
+         "--replace",
+         action="store_true",
+-        help="remplace un lot importé dont les données ont changé sous le même --bench-commit",
++        help="remplace un lot importé dont les données ont changé sous le même --bench-commit, "
++        "et reclasse un rejeu au rangement périmé",
+     )
+     bench.set_defaults(handler=cmd_import_bench)
+ 
+diff --git a/src/evaldojo/domain/import_batches.py b/src/evaldojo/domain/import_batches.py
+index 8e1183a..9d286f7 100644
+--- a/src/evaldojo/domain/import_batches.py
++++ b/src/evaldojo/domain/import_batches.py
+@@ -5,7 +5,7 @@ relatif à la racine des données du banc, en POSIX (``campaigns/<c>/judgment-<j
+ ``calibration/labels.jsonl``, commun à toutes les campagnes, et
+ ``campaigns/<c>/calibration-report.json``). Une campagne est complète pour un commit quand
+ chaque dossier de jugement importé, ses étiquettes et son rapport ont un lot ``committed``.
+-Les dossiers de rejeu, sautés sans lot jusqu'à CAP-10, n'entrent pas dans ce compte.
++Les dossiers de rejeu sont des dossiers de jugement : ils entrent dans ce compte.
+ 
+ Date d'import d'un commit (AD-7, « le dernier importé ») : celle de son plus ancien lot
+ ``committed``, soit le premier import du commit. Un ``--replace`` ou une reprise ultérieurs
+diff --git a/src/evaldojo/domain/measure.py b/src/evaldojo/domain/measure.py
+index 26a754c..c7167e8 100644
+--- a/src/evaldojo/domain/measure.py
++++ b/src/evaldojo/domain/measure.py
+@@ -10,7 +10,7 @@ from __future__ import annotations
+ 
+ from dataclasses import dataclass, field
+ from datetime import datetime
+-from typing import Literal
++from typing import Literal, NamedTuple
+ 
+ from evaldojo.domain.dedup import dedup_key
+ from evaldojo.domain.ids import new_id, utc_now
+@@ -101,6 +101,14 @@ class JudgmentManifest:
+     id: str = field(default_factory=new_id)
+ 
+ 
++class InstrumentKey(NamedTuple):
++    """Clé d'instrument d'un verdict (AD-7) : une série n'en mélange pas deux."""
++
++    model_id: str
++    instrument_prompt_hash: str
++    rubric_version: str
++
++
+ @dataclass(frozen=True, kw_only=True)
+ class Verdict:
+     """Un verdict, colonnes d'AD-21."""
+@@ -135,6 +143,17 @@ class Verdict:
+     import_batch_id: str | None = None
+     id: str = field(default_factory=new_id)
+ 
++    @property
++    def instrument_key(self) -> InstrumentKey | None:
++        """``None`` si un des trois champs est nul (AD-8)."""
++        if (
++            self.model_id is None
++            or self.instrument_prompt_hash is None
++            or self.rubric_version is None
++        ):
++            return None
++        return InstrumentKey(self.model_id, self.instrument_prompt_hash, self.rubric_version)
++
+     @property
+     def dedup_key(self) -> str:
+         return dedup_key(
+diff --git a/src/evaldojo/ports/bench_source.py b/src/evaldojo/ports/bench_source.py
+index ef630c5..6277362 100644
+--- a/src/evaldojo/ports/bench_source.py
++++ b/src/evaldojo/ports/bench_source.py
+@@ -9,7 +9,7 @@ from __future__ import annotations
+ from dataclasses import dataclass
+ from typing import Protocol
+ 
+-from evaldojo.domain.measure import JudgmentManifest, Verdict
++from evaldojo.domain.measure import InstrumentKey, JudgmentManifest, Verdict
+ 
+ 
+ class BenchDataError(RuntimeError):
+@@ -48,6 +48,8 @@ class JudgmentFolderRead:
+     refusals: tuple[str, ...] = ()
+     warnings: tuple[str, ...] = ()
+     failure: str | None = None
++    # Clé du manifeste, connue même sans verdict accepté ; ``None`` si le dossier est illisible.
++    instrument_key: InstrumentKey | None = None
+ 
+ 
+ class BenchSource(Protocol):
+diff --git a/src/evaldojo/ports/measure_reader.py b/src/evaldojo/ports/measure_reader.py
+index f6a343e..ca7f871 100644
+--- a/src/evaldojo/ports/measure_reader.py
++++ b/src/evaldojo/ports/measure_reader.py
+@@ -1,4 +1,4 @@
+-"""Port de lecture des lots d'import et des commits complets d'une campagne (AD-7, AD-9).
++"""Port de lecture des lots d'import, des commits complets et des verdicts (AD-7, AD-9).
+ 
+ Lecture seule : ``app.ingest`` s'en sert pour décider du réimport d'un fichier, les
+ calculs pour choisir le commit d'une campagne (``latest_complete_commit``).
+@@ -9,7 +9,8 @@ from __future__ import annotations
+ from typing import Protocol
+ 
+ from evaldojo.domain.import_batches import CompleteCommit
+-from evaldojo.domain.measure import ImportBatch
++from evaldojo.domain.measure import ImportBatch, InstrumentKey, Verdict
++from evaldojo.domain.metrics.noise import Pass
+ 
+ 
+ class MeasureReader(Protocol):
+@@ -41,3 +42,26 @@ class MeasureReader(Protocol):
+         """Le dernier commit importé où la campagne est complète, avec sa date d'import ;
+         ``None`` si aucun ne l'est."""
+         ...
++
++    def verdicts_for_metrics(
++        self, campaign_id: str, bench_commit: str, judge_id: str
++    ) -> list[Verdict]:
++        """Les verdicts de rang 0 du juge à ce commit, triés par ``item_key``. Lecture
++        obligatoire de tout calcul hors bruit (ponctuel, série, comparaison)."""
++        ...
++
++    def replay_passes(self, campaign_id: str, bench_commit: str, judge_id: str) -> dict[int, Pass]:
++        """Les passages du juge à ce commit par ``replay_index``, chacun avec sa propre clé,
++        divergences comprises (``test_retest_noise`` les refuse). Réservé au bruit et au
++        compte de rejeux."""
++        ...
++
++    def original_instrument_key(
++        self, campaign_id: str, bench_commit: str, judge_id: str
++    ) -> InstrumentKey | None:
++        """La clé des verdicts de rang 0 du juge à ce commit, ``None`` s'il n'y en a aucun."""
++        ...
++
++    def batch_placement(self, batch_id: str) -> tuple[str, int] | None:
++        """``(judge_id, replay_index)`` des verdicts du lot, ``None`` s'il n'en a aucun."""
++        ...
+diff --git a/tests/test_import_bench.py b/tests/test_import_bench.py
+index 1765bd4..de8e9b6 100644
+--- a/tests/test_import_bench.py
++++ b/tests/test_import_bench.py
+@@ -13,7 +13,6 @@ import pytest
+ 
+ import evaldojo.cli as cli
+ from evaldojo.adapters.ingest.git_repo import GitAncestry
+-from evaldojo.app.ingest.bench import REPLAY_SKIPPED
+ from tests.bench_fixture import (
+     BENCH_COMMIT,
+     CAMPAIGN,
+@@ -83,8 +82,9 @@ def test_campaign_import_writes_one_batch_per_judge(
+         "campaign_id, bench_commit FROM import_batch ORDER BY relative_path",
+     )
+     judges = ["opus", "opus-rationale", *WHOLE_JUDGES]
++    folders = [*judges, *REPLAYS]
+     assert sorted(row[0] for row in batches) == sorted(
+-        f"campaigns/{CAMPAIGN}/judgment-{judge}" for judge in judges
++        f"campaigns/{CAMPAIGN}/judgment-{judge}" for judge in folders
+     )
+     assert {row[1] for row in batches} == {"committed"}
+     assert {row[6:] for row in batches} == {("bench", CAMPAIGN, BENCH_COMMIT)}
+@@ -99,7 +99,7 @@ def test_campaign_import_writes_one_batch_per_judge(
+     manifests = _rows(
+         migrated, "SELECT judge_id, manifest_hash, import_batch_id FROM judgment_manifest"
+     )
+-    assert sorted(row[0] for row in manifests) == sorted(judges)
++    assert sorted(row[0] for row in manifests) == sorted(folders)
+ 
+     verdicts = _rows(
+         migrated,
+@@ -107,9 +107,10 @@ def test_campaign_import_writes_one_batch_per_judge(
+         "v.judgment_manifest_id = m.id, v.import_batch_id = m.import_batch_id "
+         "FROM verdict v JOIN judgment_manifest m ON m.id = v.judgment_manifest_id",
+     )
+-    assert len(verdicts) == 3 * 4 + 2
++    assert len(verdicts) == 3 * 7 + 2
+     for judge_id, origin, role, replay_index, replay_group, same_manifest, same_batch in verdicts:
+-        assert (origin, role, replay_index, replay_group) == ("bench_import", "A", 0, judge_id)
++        assert (origin, role) == ("bench_import", "A")
++        assert replay_group == (judge_id if replay_index == 0 else REPLAYS[replay_index - 1])
+         assert same_manifest and same_batch
+     # CAP-8 : un juge jamais vu entre au rôle A, et les suffixes non-rejeu gardent l'id entier.
+     assert {row[0] for row in verdicts} == set(judges)
+@@ -121,16 +122,12 @@ def test_campaign_import_writes_one_batch_per_judge(
+     assert _rows(migrated, "SELECT id, kind FROM dataset") == [(CAMPAIGN, "bench")]
+ 
+     for replay in REPLAYS:
+-        assert f"judgment-{replay} : sauté, 0 acceptée(s), 0 refusée(s)" in out
+-    assert out.count(f"  avertissement : {REPLAY_SKIPPED}") == 3
++        assert f"judgment-{replay} : importé, 3 acceptée(s), 0 refusée(s)" in out
++    assert "CAP-10" not in out
+     assert "judgment-opus : importé, 3 acceptée(s), 0 refusée(s)" in out
+     assert '  refus : ligne 3 : verdict hors table : "oui"' in out
+ 
+ 
+-def test_replay_warning_is_the_exact_contract_text() -> None:
+-    assert REPLAY_SKIPPED == "rejeu : pris en charge par CAP-10"
+-
+-
+ def test_refused_folder_writes_no_line_and_others_continue(
+     migrated: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+ ) -> None:
+diff --git a/tests/test_import_replays.py b/tests/test_import_replays.py
+new file mode 100644
+index 0000000..94069e3
+--- /dev/null
++++ b/tests/test_import_replays.py
+@@ -0,0 +1,350 @@
++"""Import des rejeux au rang N et lectures des verdicts (story 10.1)."""
++
++from __future__ import annotations
++
++import json
++import shutil
++from collections.abc import Iterator
++from fractions import Fraction
++from pathlib import Path
++from typing import Any
++
++import pytest
++
++import evaldojo.cli as cli
++from evaldojo.adapters.db.engine import create_db_engine
++from evaldojo.adapters.db.measure_reader import SqlMeasureReader
++from evaldojo.domain.measure import InstrumentKey
++from evaldojo.domain.metrics.noise import test_retest_noise
++from tests.bench_fixture import (
++    BENCH_COMMIT,
++    CAMPAIGN,
++    KEYS,
++    MODEL,
++    SETTINGS,
++    line_v1,
++    manifest,
++    write_folder,
++    write_judge,
++)
++from tests.calibration_fixture import (
++    label_line,
++    report,
++    rows,
++    run_import,
++    write_labels,
++    write_report,
++)
++
++FOLDERS = ("opus", "opus-replay", "opus-replay-2", "opus-replay-3")
++OTHER_COMMIT = "0ddba11"
++PREFIX = f"campaigns/{CAMPAIGN}/judgment-"
++PLACEMENTS = "SELECT DISTINCT judge_id, replay_index, replay_group FROM verdict ORDER BY 3"
++MISSING = "  avertissement : moins de 3 rejeux : {} sur 3 requis"
++
++
++@pytest.fixture
++def migrated(data_dir: Path, capsys: pytest.CaptureFixture[str]) -> Path:
++    assert cli.main(["migrate"]) == 0
++    capsys.readouterr()
++    return data_dir / "evaldojo.sqlite3"
++
++
++@pytest.fixture
++def reader(migrated: Path) -> Iterator[SqlMeasureReader]:
++    engine = create_db_engine(migrated)
++    yield SqlMeasureReader(engine)
++    engine.dispose()
++
++
++@pytest.fixture
++def root(tmp_path: Path) -> Path:
++    return tmp_path / "bench"
++
++
++def _write(root: Path, judge_id: str, **judge: Any) -> None:
++    """Dossier du juge, remplacé s'il existe ; ``judge`` change sa clé d'instrument."""
++    shutil.rmtree(root / "campaigns" / CAMPAIGN / f"judgment-{judge_id}", ignore_errors=True)
++    document = manifest(judge_id)
++    document["blocking"]["judge"].update(judge)
++    write_folder(root, judge_id, [line_v1(key, judge_id) for key in KEYS], document)
++
++
++def _key(reader: SqlMeasureReader, judge_id: str) -> InstrumentKey:
++    key = reader.original_instrument_key(CAMPAIGN, BENCH_COMMIT, judge_id)
++    assert key is not None
++    return key
++
++
++def _text(key: InstrumentKey) -> str:
++    return f"({key.model_id}, {key.instrument_prompt_hash}, {key.rubric_version})"
++
++
++def _warnings(database: Path, judge_id: str) -> list[str]:
++    """Avertissements du dernier lot du dossier."""
++    found = rows(
++        database,
++        "SELECT warnings FROM import_batch "
++        f"WHERE relative_path = '{PREFIX}{judge_id}' ORDER BY created_at, id",
++    )
++    return json.loads(found[-1][0])
++
++
++def _block(out: str, judge_id: str) -> list[str]:
++    """Lignes du compte rendu d'un dossier : son titre puis ses refus et avertissements."""
++    lines = out.splitlines()
++    start = next(n for n, line in enumerate(lines) if line.startswith(f"judgment-{judge_id} : "))
++    block = [lines[start]]
++    for line in lines[start + 1 :]:
++        if not line.startswith("  "):
++            break
++        block.append(line)
++    return block
++
++
++def test_conforming_replays_go_under_their_base_judge(
++    migrated: Path, root: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    for judge in FOLDERS:
++        write_judge(root, judge)
++    write_labels(root, [label_line(key) for key in KEYS])
++    write_report(root, report())
++
++    assert run_import(root) == 0
++    out = capsys.readouterr().out
++
++    assert rows(migrated, PLACEMENTS) == [
++        ("opus", 0, "opus"),
++        ("opus", 1, "opus-replay"),
++        ("opus", 2, "opus-replay-2"),
++        ("opus", 3, "opus-replay-3"),
++    ]
++    assert rows(migrated, "SELECT judge_id FROM judgment_manifest ORDER BY judge_id") == [
++        (judge,) for judge in FOLDERS
++    ]
++    assert rows(migrated, "SELECT relative_path FROM import_batch ORDER BY created_at, id") == [
++        *((PREFIX + judge,) for judge in FOLDERS),
++        ("calibration/labels.jsonl",),
++        (f"campaigns/{CAMPAIGN}/calibration-report.json",),
++    ]
++    for judge in FOLDERS:
++        assert _warnings(migrated, judge) == []
++        assert _block(out, judge) == [f"judgment-{judge} : importé, 3 acceptée(s), 0 refusée(s)"]
++
++
++def test_different_key_makes_a_separate_judge_with_both_keys(
++    migrated: Path, reader: SqlMeasureReader, root: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    _write(root, "opus")
++    _write(root, "opus-replay", settings={**SETTINGS, "effort": "high"})
++
++    assert run_import(root) == 0
++
++    original, replay = _key(reader, "opus"), _key(reader, "opus-replay")
++    assert original.model_id == replay.model_id == MODEL
++    assert original.instrument_prompt_hash != replay.instrument_prompt_hash
++    expected = (
++        f"rejeu « opus-replay » rangé comme juge à part : clé d'instrument {_text(replay)} "
++        f"différente de celle de l'original « opus » {_text(original)}"
++    )
++    assert _warnings(migrated, "opus-replay") == [expected]
++    assert rows(migrated, PLACEMENTS) == [("opus", 0, "opus"), ("opus-replay", 0, "opus-replay")]
++    out = capsys.readouterr().out
++    assert f"  avertissement : {expected}" in _block(out, "opus-replay")
++    assert _block(out, "opus")[1:] == [MISSING.format(0)]
++
++
++@pytest.mark.parametrize("original", ["absent", "failed", "no-verdict"])
++def test_replay_without_imported_original_is_a_separate_judge(
++    migrated: Path, reader: SqlMeasureReader, root: Path, original: str
++) -> None:
++    write_judge(root, "opus-replay")
++    if original == "failed":
++        write_folder(root, "opus", [line_v1()], manifest("opus", campaign="x"))
++    if original == "no-verdict":
++        write_folder(root, "opus", [line_v1(verdict="oui")])
++
++    assert run_import(root) == (1 if original == "failed" else 0)
++
++    assert rows(migrated, PLACEMENTS) == [("opus-replay", 0, "opus-replay")]
++    assert _warnings(migrated, "opus-replay") == [
++        "rejeu « opus-replay » rangé comme juge à part : clé d'instrument "
++        f"{_text(_key(reader, 'opus-replay'))}, original « opus » non importé au commit "
++        f"{BENCH_COMMIT} (clé absente)"
++    ]
++
++
++def test_original_of_another_commit_is_not_used(migrated: Path, root: Path, tmp_path: Path) -> None:
++    write_judge(root, "opus")
++    assert run_import(root) == 0
++    write_judge(tmp_path / "rejeu", "opus-replay")
++
++    assert run_import(tmp_path / "rejeu", commit=OTHER_COMMIT) == 0
++
++    assert rows(
++        migrated,
++        f"SELECT DISTINCT judge_id, replay_index FROM verdict WHERE bench_commit='{OTHER_COMMIT}'",
++    ) == [("opus-replay", 0)]
++
++
++def test_missing_rank_is_kept_without_warning(
++    migrated: Path, root: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    write_judge(root, "x")
++    write_judge(root, "x-replay-3")
++
++    assert run_import(root) == 0
++
++    assert rows(migrated, PLACEMENTS) == [("x", 0, "x"), ("x", 3, "x-replay-3")]
++    assert _warnings(migrated, "x-replay-3") == []
++    assert _block(capsys.readouterr().out, "x")[1:] == [MISSING.format(1)]
++
++
++def test_other_suffixes_keep_the_whole_identifier(migrated: Path, root: Path) -> None:
++    judges = ["x", "x-replay-abc", "x-replay-end", "x-replay-start"]
++    for judge in judges:
++        write_judge(root, judge)
++
++    assert run_import(root) == 0
++
++    assert rows(migrated, PLACEMENTS) == [(judge, 0, judge) for judge in judges]
++
++
++def test_second_run_adds_nothing_and_counts_again(
++    migrated: Path, root: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    for judge in FOLDERS[:3]:
++        write_judge(root, judge)
++    assert run_import(root) == 0
++    first = capsys.readouterr().out
++    before = rows(migrated, "SELECT id, judge_id, replay_index FROM verdict ORDER BY id")
++
++    assert run_import(root) == 0
++    out = capsys.readouterr().out
++
++    assert rows(migrated, "SELECT id, judge_id, replay_index FROM verdict ORDER BY id") == before
++    assert rows(migrated, "SELECT count(*) FROM import_batch") == [(3,)]
++    for judge in FOLDERS[:3]:
++        assert _block(out, judge)[0].startswith(f"judgment-{judge} : ignoré (déjà importé")
++    for text in (first, out):
++        assert _block(text, "opus")[1:] == [MISSING.format(2)]
++    assert "rangement périmé" not in out
++    assert _warnings(migrated, "opus") == []
++
++
++def test_replay_with_another_key_is_not_counted(
++    migrated: Path, root: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    for judge in FOLDERS[:3]:
++        _write(root, judge)
++    _write(root, "opus-replay-3", model="autre-modele")
++
++    assert run_import(root) == 0
++
++    assert _block(capsys.readouterr().out, "opus")[1:] == [MISSING.format(2)]
++
++
++def test_original_imported_later_is_stale_until_replace(
++    migrated: Path, root: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    write_judge(root, "opus-replay")
++    assert run_import(root) == 0
++    write_judge(root, "opus")
++    capsys.readouterr()
++
++    assert run_import(root) == 0
++
++    assert _block(capsys.readouterr().out, "opus-replay")[1:] == [
++        "  avertissement : rangement périmé : importé sous « opus-replay » au rang 0, "
++        "attendu « opus » au rang 1 ; relancez avec --replace"
++    ]
++    assert rows(migrated, PLACEMENTS) == [("opus", 0, "opus"), ("opus-replay", 0, "opus-replay")]
++    assert rows(migrated, "SELECT count(*) FROM import_batch") == [(2,)]
++
++    assert run_import(root, "--replace") == 0
++
++    assert rows(migrated, PLACEMENTS) == [("opus", 0, "opus"), ("opus", 1, "opus-replay")]
++    assert rows(migrated, "SELECT count(*) FROM import_batch") == [(2,)]
++    assert rows(migrated, "SELECT count(*) FROM verdict") == [(6,)]
++    (warning,) = _warnings(migrated, "opus-replay")
++    assert warning.startswith("remplace le lot ")
++    out = capsys.readouterr().out
++    assert _block(out, "opus-replay")[0] == (
++        "judgment-opus-replay : importé, 3 acceptée(s), 0 refusée(s)"
++    )
++    assert _block(out, "opus")[0].startswith("judgment-opus : ignoré")
++
++
++def test_replaced_original_turns_its_replays_into_separate_judges(
++    migrated: Path, reader: SqlMeasureReader, root: Path
++) -> None:
++    for judge in FOLDERS:
++        _write(root, judge)
++    assert run_import(root) == 0
++    _write(root, "opus", model="autre-modele")
++
++    assert run_import(root, "--replace") == 0
++
++    assert rows(migrated, PLACEMENTS) == [(judge, 0, judge) for judge in FOLDERS]
++    assert list(reader.replay_passes(CAMPAIGN, BENCH_COMMIT, "opus")) == [0]
++    assert _key(reader, "opus").model_id == "autre-modele"
++    for judge in FOLDERS[1:]:
++        placement, replaced = _warnings(migrated, judge)
++        assert placement.startswith(f"rejeu « {judge} » rangé comme juge à part")
++        assert replaced.startswith("remplace le lot ")
++
++
++def test_failed_replay_blocks_completeness_until_retried(
++    migrated: Path, reader: SqlMeasureReader, root: Path
++) -> None:
++    write_judge(root, "opus")
++    write_folder(
++        root,
++        "opus-replay",
++        [line_v1(judge_id="opus-replay")],
++        manifest("opus-replay", campaign="x"),
++    )
++    write_labels(root, [label_line(key) for key in KEYS])
++    write_report(root, report())
++    assert run_import(root) == 1
++    assert reader.latest_complete_commit(CAMPAIGN) is None
++    ((batch_id,),) = rows(migrated, "SELECT id FROM import_batch WHERE status = 'failed'")
++    _write(root, "opus-replay")
++
++    assert cli.main(["import", "--retry", batch_id, "--data", str(root)]) == 0
++
++    complete = reader.latest_complete_commit(CAMPAIGN)
++    assert complete is not None and complete.bench_commit == BENCH_COMMIT
++    assert rows(migrated, PLACEMENTS) == [("opus", 0, "opus"), ("opus", 1, "opus-replay")]
++
++
++def test_reads_separate_rank_zero_from_passes_and_commits(
++    migrated: Path, reader: SqlMeasureReader, root: Path
++) -> None:
++    keys = tuple(f"{CAMPAIGN}|q-{n:03}|m1|think_off|c1|r1" for n in range(875))
++    for rank, judge in enumerate(FOLDERS):
++        # Au rang N, les N premiers items changent de verdict.
++        write_folder(
++            root, judge, [line_v1(key, judge, verdict=n >= rank) for n, key in enumerate(keys)]
++        )
++    assert run_import(root) == 0
++    assert run_import(root, commit=OTHER_COMMIT) == 0
++
++    for commit in (BENCH_COMMIT, OTHER_COMMIT):
++        verdicts = reader.verdicts_for_metrics(CAMPAIGN, commit, "opus")
++        assert [verdict.item_key for verdict in verdicts] == list(keys)
++        assert {(v.replay_index, v.bench_commit, v.value) for v in verdicts} == {
++            (0, commit, "true")
++        }
++
++        passes = reader.replay_passes(CAMPAIGN, commit, "opus")
++        assert list(passes) == [0, 1, 2, 3]
++        for rank, run in passes.items():
++            assert len(run.verdicts) == 875
++            assert sum(value == "false" for value in run.verdicts.values()) == rank
++        noise = test_retest_noise(passes)
++        assert noise is not None
++        assert (noise.n_replays, noise.n_items, noise.value) == (3, 875, Fraction(3, 875))
++
++    assert reader.verdicts_for_metrics(CAMPAIGN, "inconnu", "opus") == []
++    assert reader.replay_passes(CAMPAIGN, "inconnu", "opus") == {}

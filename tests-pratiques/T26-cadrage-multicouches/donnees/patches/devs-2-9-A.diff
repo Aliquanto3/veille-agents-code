@@ -1,0 +1,1054 @@
+diff --git a/src/wavedevsecops/config.py b/src/wavedevsecops/config.py
+index ada548b..731df96 100644
+--- a/src/wavedevsecops/config.py
++++ b/src/wavedevsecops/config.py
+@@ -75,8 +75,9 @@ class Settings(BaseModel):
+     max_pending_ops: int = Field(default=32, ge=1)
+     """Opérations en attente dans la file d'un espace avant de refuser une intention (409)."""
+ 
+-    watch_quiet_ms: int = Field(default=500, ge=0)
+-    """Silence après une commande avant que le surveillant de l'arbre reprenne (AD-1)."""
++    watch_quiet_ms: int = Field(default=300, ge=0)
++    """Silence exigé par le surveillant de l'arbre avant de proposer un changement : après le
++    dernier changement observé, et après la fin d'une opération (AD-1)."""
+ 
+     sse_heartbeat_s: float = Field(default=15.0, gt=0)
+     """Intervalle des lignes de maintien du flux SSE, en secondes."""
+diff --git a/src/wavedevsecops/engine/watcher.py b/src/wavedevsecops/engine/watcher.py
+index 764c0e3..1778625 100644
+--- a/src/wavedevsecops/engine/watcher.py
++++ b/src/wavedevsecops/engine/watcher.py
+@@ -1,7 +1,8 @@
+ """Surveillant de l'arbre de travail d'un espace (AD-1).
+ 
+ Il ne regarde que `repo/`, hors `.git/`. Il est suspendu pendant `command`, `setup` et
+-`restoring`, et reprend après `Settings.watch_quiet_ms` de silence. Il ne décide pas lui-même
++`restoring`. Il attend `Settings.watch_quiet_ms` de silence, après le dernier lot comme après
++la reprise ; un lot reçu entre-temps est retenu, puis proposé une fois. Il ne décide pas lui-même
+ d'un changement : il propose une opération « changement externe », que la file n'exécute que
+ si l'empreinte de l'arbre diffère de celle de la dernière projection.
+ """
+@@ -20,7 +21,7 @@ log = logging.getLogger("wavedevsecops")
+ 
+ 
+ class TreeWatcher:
+-    """Fil `watchfiles` sur `repo/` ; `on_change()` est appelé hors suspension."""
++    """Fil `watchfiles` sur `repo/` ; `on_change()` est appelé hors suspension et hors silence."""
+ 
+     def __init__(
+         self,
+@@ -42,6 +43,8 @@ class TreeWatcher:
+         self._lock = threading.Lock()
+         self._suspended = False
+         self._quiet_until = 0.0
++        self._pending = False
++        self._last_change = 0.0
+         self._thread: threading.Thread | None = None
+         self.ready = threading.Event()
+         """Posé quand le fil surveille (le premier lot peut alors arriver)."""
+@@ -73,13 +76,31 @@ class TreeWatcher:
+     def accepting(self) -> bool:
+         """Vrai si un changement observé maintenant doit être proposé à la file."""
+         with self._lock:
+-            return not self._suspended and time.monotonic() >= self._quiet_until
++            return self._accepting()
++
++    def _accepting(self) -> bool:
++        return not self._suspended and time.monotonic() >= self._quiet_until
+ 
+     def notify(self) -> None:
+         """Traite un lot de changements (appelé par le fil, ou directement par un test)."""
+         if self.accepting():
+             self._on_change()
+ 
++    def _record(self) -> None:
++        with self._lock:
++            self._pending = True
++            self._last_change = time.monotonic()
++
++    def _beat(self) -> None:
++        """Propose le lot retenu, après le silence et hors suspension."""
++        with self._lock:
++            if not self._pending or time.monotonic() - self._last_change < self._quiet_s:
++                return
++            if not self._accepting():
++                return  # le lot reste en attente
++            self._pending = False
++        self._on_change()
++
+     def _run(self) -> None:
+         watch_filter = watchfiles.DefaultFilter(ignore_dirs=(".git",), ignore_entity_patterns=())
+         try:
+@@ -89,7 +110,7 @@ class TreeWatcher:
+                 debounce=self._debounce_ms,
+                 step=50,
+                 stop_event=self._stop,
+-                rust_timeout=500,
++                rust_timeout=100,
+                 yield_on_timeout=True,
+                 raise_interrupt=False,
+                 force_polling=self._force_polling,
+@@ -99,10 +120,11 @@ class TreeWatcher:
+                 if self._stop.is_set():
+                     return
+                 if _changes:
+-                    try:
+-                        self.notify()
+-                    except Exception:  # noqa: BLE001 - le surveillant survit à un rappel en échec
+-                        log.exception("Surveillant de %s", self.repo)
++                    self._record()
++                try:
++                    self._beat()
++                except Exception:  # noqa: BLE001 - le surveillant survit à un rappel en échec
++                    log.exception("Surveillant de %s", self.repo)
+         except Exception:  # noqa: BLE001 - un surveillant en panne ne fait pas tomber l'espace
+             log.exception("Surveillant arrêté pour %s", self.repo)
+         finally:
+diff --git a/src/wavedevsecops/web/static/css/code.css b/src/wavedevsecops/web/static/css/code.css
+index ae1b810..042a128 100644
+--- a/src/wavedevsecops/web/static/css/code.css
++++ b/src/wavedevsecops/web/static/css/code.css
+@@ -114,6 +114,19 @@
+   margin-bottom: var(--space-2);
+ }
+ 
++.external-change-notice {
++  margin: 0 0 var(--space-2);
++  padding: var(--space-1) var(--space-3);
++  font: var(--font-weight-body-sm) var(--font-size-body-sm) / 1.3 var(--font-family-body-sm);
++  color: var(--color-ink);
++  background: var(--color-primary-soft);
++  border-radius: var(--radius-sm);
++}
++
++.external-change-notice:empty {
++  display: none;
++}
++
+ .code-conflict {
+   display: flex;
+   flex-wrap: wrap;
+diff --git a/src/wavedevsecops/web/static/js/code.js b/src/wavedevsecops/web/static/js/code.js
+index d5fb78a..9da8ff3 100644
+--- a/src/wavedevsecops/web/static/js/code.js
++++ b/src/wavedevsecops/web/static/js/code.js
+@@ -3,7 +3,8 @@
+ // diff avec les `element_id`, numéros et noms accessibles de chaque ligne. Le front met en forme et
+ // garde l'état d'édition (tampons non enregistrés). Toute écriture est l'intention `save_file` : elle
+ // passe par la file d'opérations, et un disque qui a changé la refuse (409), d'où le choix
+-// « Garder ma version » / « Recharger ».
++// « Garder ma version » / « Recharger ». Le disque est relu à chaque projection et à la reprise
++// d'un tampon : le conflit se voit sans attendre l'enregistrement.
+ import { el } from "./dom.js";
+ import { conflictLines, createEditor, CONFLICT_MARK } from "./editor.js";
+ import { selectionFor } from "./selection.js";
+@@ -12,7 +13,8 @@ export const MARKER = { added: "+", removed: "−", context: " " };
+ export const KIND_CLASS = { added: "is-added", removed: "is-removed", context: "is-context" };
+ export const UNSAVED_TEXT = "non enregistré";
+ export const SAVED_TEXT = "Enregistré";
+-export const CONFLICT_TEXT = "Le fichier a changé sur le disque depuis son ouverture.";
++export const CONFLICT_TEXT = "Le fichier a changé sur le disque.";
++export const EXTERNAL_TEXT = "Modifié hors de l'application";
+ export const KEEP_TEXT = "Garder ma version";
+ export const RELOAD_TEXT = "Recharger";
+ export const SAVE_TEXT = "Enregistrer";
+@@ -96,7 +98,8 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+   const base = () => `/api/ws/${encodeURIComponent(store.state.workspaceId)}`;
+ 
+   // État d'édition : un tampon par fichier ouvert, gardé tant que la vue vit.
+-  const buffers = new Map(); // chemin → { content, saved, hash, editable, note, conflict }
++  // chemin → { content, saved, hash, editable, note, conflict, reads, saving, missed }
++  const buffers = new Map();
+   let files = [];
+   let truncated = false;
+   let current = null; // chemin ouvert
+@@ -117,7 +120,9 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+   const filePanel = el("div", "code-panel code-file-panel");
+   const diffPanel = el("div", "code-panel code-diff-panel");
+   const status = el("p", "code-status", { "aria-live": "polite" });
+-  main.append(modes, status, filePanel, diffPanel);
++  // Toujours présente, vide quand elle ne dit rien : la région `aria-live` doit préexister.
++  const notice = el("p", "external-change-notice", { "aria-live": "polite" });
++  main.append(notice, modes, status, filePanel, diffPanel);
+ 
+   const editor = createEditor({ onChange: onEdit, onSave: save });
+   const title = el("div", "code-file-title");
+@@ -160,7 +165,9 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+   function drawFiles() {
+     const focusedPath = document.activeElement?.getAttribute?.("data-path");
+     const list = el("ul", "code-file-list");
+-    for (const path of files) {
++    // Supprimé du disque, un fichier à la saisie non enregistrée reste joignable.
++    const orphans = [...buffers.keys()].filter((path) => isDirty(path) && !files.includes(path));
++    for (const path of [...files, ...orphans]) {
+       const item = el("li", "code-file-item");
+       const open = el("button", `code-file${path === current ? " is-open" : ""}`, {
+         type: "button",
+@@ -216,7 +223,15 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+   }
+ 
+   // --- éditeur ---------------------------------------------------------------------------
++  /** La notice se tait quand la barre de conflit, visible, dit déjà que le disque a changé. */
++  function drawNotice() {
++    const conflict = mode === "file" && Boolean(buffers.get(current)?.conflict);
++    const message = store.state.externalChange && !conflict ? EXTERNAL_TEXT : "";
++    if (notice.textContent !== message) notice.textContent = message;
++  }
++
+   function drawFile() {
++    drawNotice();
+     const buffer = current && buffers.get(current);
+     empty.hidden = Boolean(buffer);
+     for (const node of [title, actions, editor.root]) node.hidden = !buffer;
+@@ -257,23 +272,48 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+       cache: "no-store",
+       credentials: "same-origin",
+     });
+-    if (!response.ok) throw new Error(await failure(response, "Ce fichier n'a pas pu être lu."));
++    if (!response.ok) {
++      const error = new Error(await failure(response, "Ce fichier n'a pas pu être lu."));
++      error.status = response.status;
++      throw error;
++    }
+     return response.json();
+   }
+ 
++  /** Le fichier du disque ; `null` s'il n'existe plus, `undefined` si la lecture a échoué. */
++  async function readDisk(path) {
++    try {
++      return await fetchFile(path);
++    } catch (err) {
++      return err.status === 404 ? null : undefined;
++    }
++  }
++
++  function fromDisk(file) {
++    return {
++      content: file.content,
++      saved: file.content,
++      hash: file.hash,
++      editable: file.editable,
++      note: file.note_text,
++      conflict: null,
++    };
++  }
++
++  /** Le conflit entre un tampon et le disque (`file` : `null` s'il a été supprimé). */
++  function conflictWith(buffer, file) {
++    if (file === null) return buffer.hash ? { gone: true, hash: "" } : null;
++    if (file.hash === buffer.hash) return null;
++    return { hash: file.hash, content: file.content, editable: file.editable, note: file.note_text };
++  }
++
+   async function openFile(path) {
+     setMode("file");
++    const reread = buffers.has(path);
+     if (!buffers.has(path)) {
+       try {
+-        const file = await fetchFile(path);
+-        buffers.set(path, {
+-          content: file.content,
+-          saved: file.content,
+-          hash: file.hash,
+-          editable: file.editable,
+-          note: file.note_text,
+-          conflict: null,
+-        });
++        const opened = fromDisk(await fetchFile(path));
++        buffers.set(path, { ...opened, reads: 0, saving: 0, missed: false });
+       } catch (err) {
+         say(err.message === "Failed to fetch" ? OFFLINE_TEXT : err.message);
+         return;
+@@ -285,6 +325,7 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+     say("");
+     drawFile();
+     drawFiles();
++    if (reread) await refresh(path);
+   }
+ 
+   async function post(intent, payload) {
+@@ -299,8 +340,10 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+   /** Attend que le disque porte `content` (la file écrit après le 202), puis aligne l'empreinte. */
+   async function settle(path, content) {
+     for (let attempt = 0; attempt < SETTLE_TRIES; attempt += 1) {
+-      const file = await fetchFile(path);
+-      if (file.content === content) return file;
++      const file = await readDisk(path);
++      if (file === undefined) throw new Error(OFFLINE_TEXT);
++      // `null` : fichier à recréer, que la file n'a pas encore écrit.
++      if (file && file.content === content) return file;
+       await new Promise((resolve) => setTimeout(resolve, settleMs));
+     }
+     return null;
+@@ -312,13 +355,16 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+     if (!buffer || !buffer.editable) return;
+     const sent = buffer.content;
+     say("");
++    buffer.saving += 1;
++    buffer.reads += 1; // une lecture partie avant l'écriture est dépassée
+     try {
+       const response = await post("save_file", { path, content: sent, base_hash: buffer.hash });
+       if (response.status === 409) {
+         const reason = await failure(response, CONFLICT_TEXT);
+-        const disk = await fetchFile(path).catch(() => null);
+-        if (disk && disk.hash !== buffer.hash) {
+-          buffer.conflict = { hash: disk.hash, content: disk.content };
++        const disk = await readDisk(path);
++        const conflict = disk === undefined ? null : conflictWith(buffer, disk);
++        if (conflict) {
++          buffer.conflict = conflict;
+           say("");
+         } else {
+           say(reason);
+@@ -333,8 +379,9 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+       const written = await settle(path, sent.replace(/\r\n?/g, "\n"));
+       if (!written) {
+         // La file a refusé l'écriture (le disque a bougé entre-temps) : on relit l'état réel.
+-        const disk = await fetchFile(path).catch(() => null);
+-        if (disk && disk.hash !== buffer.hash) buffer.conflict = { hash: disk.hash, content: disk.content };
++        const disk = await readDisk(path);
++        const conflict = disk === undefined ? null : conflictWith(buffer, disk);
++        if (conflict) buffer.conflict = conflict;
+         else say("L'enregistrement n'a pas abouti. Réessayez.");
+         drawFile();
+         return;
+@@ -348,13 +395,19 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+       drawFiles();
+     } catch (err) {
+       say(OFFLINE_TEXT);
++    } finally {
++      buffer.saving -= 1;
++      if (!buffer.saving && buffer.missed) {
++        buffer.missed = false;
++        await refresh(path);
++      }
+     }
+   }
+ 
+   function keepMine() {
+     const buffer = buffers.get(current);
+     if (!buffer || !buffer.conflict) return;
+-    buffer.hash = buffer.conflict.hash; // j'écrase en connaissance de cause
++    buffer.hash = buffer.conflict.hash; // j'écrase en connaissance de cause (vide : je recrée)
+     buffer.conflict = null;
+     drawFile();
+     save();
+@@ -363,14 +416,22 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+   function reloadTheirs() {
+     const buffer = buffers.get(current);
+     if (!buffer || !buffer.conflict) return;
+-    buffer.hash = buffer.conflict.hash;
+-    buffer.content = buffer.conflict.content;
+-    buffer.saved = buffer.conflict.content;
+-    buffer.conflict = null;
+-    editor.setValue(buffer.content);
+-    say(`Fichier rechargé depuis le disque : ${current}.`);
++    const { gone, content, hash, editable, note: noteText } = buffer.conflict;
++    buffer.reads += 1;
++    if (gone) {
++      buffers.delete(current);
++      say(`Fichier supprimé du disque, fermé : ${current}.`);
++      current = null;
++    } else {
++      Object.assign(buffer, { content, saved: content, hash, editable, note: noteText, conflict: null });
++      editor.setValue(content);
++      editor.setReadOnly(!editable);
++      say(`Fichier rechargé depuis le disque : ${current}.`);
++    }
+     drawFile();
+     drawFiles();
++    // Le conflit datait peut-être d'avant une relecture encore en cours, écartée ci-dessus.
++    refresh(current);
+   }
+ 
+   async function openExternal() {
+@@ -383,21 +444,37 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+     }
+   }
+ 
+-  /** Après une modification venue d'ailleurs (terminal, éditeur externe) : relit un fichier propre. */
+-  async function refreshOpen() {
+-    const path = current;
++  /**
++   * Relit le disque sous un tampon (projection, réouverture). Un tampon propre est rechargé ; un
++   * tampon modifié n'est jamais remplacé : il s'aligne sur un disque identique, sinon conflit.
++   */
++  async function refresh(path) {
+     const buffer = path && buffers.get(path);
+-    if (!buffer || isDirty(path)) return;
+-    try {
+-      const file = await fetchFile(path);
+-      if (file.hash !== buffer.hash && current === path && !isDirty(path)) {
+-        Object.assign(buffer, { content: file.content, saved: file.content, hash: file.hash });
+-        editor.setValue(file.content);
+-        drawFile();
++    if (!buffer) return;
++    // Pendant un enregistrement, le disque porte peut-être notre écriture : on relira après.
++    if (buffer.saving) {
++      buffer.missed = true;
++      return;
++    }
++    const token = (buffer.reads += 1);
++    const file = await readDisk(path);
++    if (file === undefined || token !== buffer.reads || buffers.get(path) !== buffer) return;
++    if (!isDirty(path)) {
++      // Supprimé sous un tampon propre : le tampon reste.
++      if (file === null || (file.hash === buffer.hash && !buffer.conflict)) return;
++      const changed = file.content !== buffer.content;
++      Object.assign(buffer, fromDisk(file));
++      if (current === path) {
++        if (changed) editor.setValue(file.content);
++        editor.setReadOnly(!file.editable);
+       }
+-    } catch (err) {
+-      // Fichier supprimé ou illisible : le tampon reste, l'enregistrement dira ce qui s'est passé.
++    } else if (file && file.editable && file.content === buffer.content) {
++      Object.assign(buffer, { saved: file.content, hash: file.hash, conflict: null });
++    } else {
++      buffer.conflict = conflictWith(buffer, file);
+     }
++    drawFile();
++    drawFiles();
+   }
+ 
+   // --- diff ------------------------------------------------------------------------------
+@@ -434,6 +511,7 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+     diffPanel.hidden = mode !== "diff";
+     fileTab.setAttribute("aria-pressed", String(mode === "file"));
+     diffTab.setAttribute("aria-pressed", String(mode === "diff"));
++    drawNotice();
+     if (mode === "diff") loadDiff();
+     settleRoving();
+   }
+@@ -445,11 +523,12 @@ export function renderCode(body, ctx, renderEmpty, options = {}) {
+   });
+ 
+   store.subscribe((state) => {
++    drawNotice();
+     if (state.views === drawnViews) return;
+     drawnViews = state.views;
+     if (!state.workspaceId) return;
+     loadTree();
+-    refreshOpen();
++    refresh(current);
+     if (mode === "diff") loadDiff();
+   });
+ 
+diff --git a/src/wavedevsecops/web/static/js/store.js b/src/wavedevsecops/web/static/js/store.js
+index 8d931cd..796fd9c 100644
+--- a/src/wavedevsecops/web/static/js/store.js
++++ b/src/wavedevsecops/web/static/js/store.js
+@@ -23,6 +23,7 @@ function initial() {
+     terminal: { entries: [], cleared: 0, version: 0 }, // sorties du terminal, dans l'ordre d'arrivée
+     stepPanel: null, // panneau Scénario écrit par le serveur (étapes, étape courante)
+     verdict: null, // dernier step_verdict de l'espace ; null après un rechargement
++    externalChange: false, // les dernières vues viennent d'un changement hors de l'application
+     announce: null, // { text, command } : dernière annonce de vues mises à jour (FR-4)
+     projectedOp: null, // op_id de la dernière state_projected (seconde projection d'une op)
+     restored: false, // vrai entre un rétablissement réussi et la commande suivante
+@@ -192,7 +193,10 @@ export function createStore() {
+         const text = (payload.views && payload.views.announce_text) || "";
+         // Une commande est une opération de l'apprenant : ni l'ouverture (sans op_id) ni un
+         // changement venu de l'extérieur (annoncé juste avant par `external_change`).
+-        const command = Boolean(envelope.op_id) && !externalOps.delete(envelope.op_id);
++        const external = externalOps.delete(envelope.op_id);
++        const command = Boolean(envelope.op_id) && !external;
++        const again = Boolean(envelope.op_id) && envelope.op_id === state.projectedOp;
++        patch.externalChange = again ? state.externalChange : external;
+         patch.announce = same ? state.announce : text ? { text, command } : null;
+       } else if (envelope.kind === "external_change") {
+         if (envelope.op_id) externalOps.add(envelope.op_id);
+diff --git a/tests/test_code_dom.py b/tests/test_code_dom.py
+index 3aacbd1..e025553 100644
+--- a/tests/test_code_dom.py
++++ b/tests/test_code_dom.py
+@@ -35,6 +35,7 @@ const {{ document, main }} = installDom({{ width: 1920, height: 1080 }});
+ const disk = new Map([["a.txt", "un\\n"], ["b.txt", "deux\\n"]]);
+ const hashOf = (s) => "h" + [...s].reduce((n, c) => (n * 31 + c.charCodeAt(0)) >>> 0, 7).toString(16);
+ const calls = [];
++const net = {{ file: null, save: null, queued: null }}; // pannes et retards injectés par un test
+ const json = (status, data) => ({{ ok: status < 300, status, json: async () => data }});
+ globalThis.fetch = async (url, options = {{}}) => {{
+   const u = new URL(url, "http://x");
+@@ -43,13 +44,18 @@ globalThis.fetch = async (url, options = {{}}) => {{
+   if (u.pathname.endsWith("/code/tree")) return json(200, {{ files: [...disk.keys()].sort(), truncated: false }});
+   if (u.pathname.endsWith("/code/file")) {{
+     const p = u.searchParams.get("path");
++    if (net.file) await net.file(p);
+     if (!disk.has(p)) return json(404, {{ reason_text: "absent" }});
+     return json(200, {{ path: p, content: disk.get(p), hash: hashOf(disk.get(p)), editable: true, note_text: "" }});
+   }}
+   if (u.pathname.endsWith("/code/diff")) return json(200, u.searchParams.get("target") === "worktree" ? DIFFS.worktree : DIFFS.commit);
+   if (u.pathname.endsWith("/save_file")) {{
+-    if (hashOf(disk.get(body.path)) !== body.base_hash) return json(409, {{ reason_text: "Le fichier a changé sur le disque." }});
+-    disk.set(body.path, body.content);
++    const current = disk.has(body.path) ? hashOf(disk.get(body.path)) : "";
++    if (current !== body.base_hash) return json(409, {{ reason_text: "Le fichier a changé sur le disque." }});
++    // Comme le vrai serveur : le 202 peut précéder l'écriture, faite plus tard par la file.
++    if (net.queued) net.queued.push(() => disk.set(body.path, body.content));
++    else disk.set(body.path, body.content);
++    if (net.save) await net.save();
+     return json(202, {{ op_id: "x" }});
+   }}
+   return json(202, {{ op_id: "y" }});
+@@ -175,7 +181,7 @@ console.log(JSON.stringify({ bar, reloaded, kept: disk.get("a.txt"), hiddenAfter
+     assert out["bar"] == {
+         "hidden": False,
+         "role": "alert",
+-        "text": "Le fichier a changé sur le disque depuis son ouverture.",
++        "text": "Le fichier a changé sur le disque.",
+         "buttons": ["Garder ma version", "Recharger"],
+         "disk": "version du disque\n",
+     }
+@@ -302,3 +308,319 @@ def test_aucune_url_externe_dans_le_composant_d_edition() -> None:
+     for name in ("editor.js", "code.js"):
+         source = (STATIC / "js" / name).read_text(encoding="utf-8")
+         assert not re.search(r"https?://", source), name
++
++
++# --- story 2.9 : le disque change hors de l'application --------------------------------------
++
++EVENTS = """
++let seq = 1;
++const apply = (kind, op_id, payload) => store.applyEvent({ kind, boot_id: "b", seq: ++seq, epoch: 0, op_id, payload });
++const project = async (op) => { apply("state_projected", op, { fingerprint: "f" + seq, views: {} }); await flush(); };
++const external = async (op) => { apply("external_change", op, {}); await project(op); };
++const open = async (i) => { $$(".code-file")[i].click(); await flush(); };
++const look = () => ({
++  value: $(".editor-area").value,
++  bar: !$(".code-conflict").hidden,
++  unsaved: $(".code-unsaved").textContent,
++  notice: $(".external-change-notice").textContent,
++});
++"""
++NOTICE = "Modifié hors de l'application"
++DIRTY = "● non enregistré"
++
++
++def _scene(tmp_path: Path, diffs: Path, body: str) -> dict:
++    return _js(tmp_path, diffs, EVENTS + body)
++
++
++def test_la_notice_suit_l_origine_de_la_projection(tmp_path: Path, diffs: Path) -> None:
++    out = _scene(
++        tmp_path,
++        diffs,
++        """
++const node = $(".external-change-notice");
++const out = { live: node.getAttribute("aria-live"), start: node.textContent, first: node.parentElement.className };
++await external("e1");
++out.noFile = node.textContent;
++await project("e1");
++out.again = node.textContent;
++$$(".code-mode")[1].click();
++out.diff = node.textContent;
++store.applySnapshot({ workspace_id: "w", boot_id: "b", seq, epoch: 0, state: "idle", views: {} });
++out.snapshot = node.textContent;
++await project("c1");
++out.command = node.textContent;
++await project("c1");
++out.commandAgain = node.textContent;
++console.log(JSON.stringify(out));
++""",
++    )
++    assert out == {
++        "live": "polite",
++        "start": "",
++        "first": "code-main",
++        "noFile": NOTICE,
++        "again": NOTICE,
++        "diff": NOTICE,
++        "snapshot": NOTICE,
++        "command": "",
++        "commandAgain": "",
++    }
++
++
++def test_tampon_propre_recharge_et_panne_sans_effet(tmp_path: Path, diffs: Path) -> None:
++    out = _scene(
++        tmp_path,
++        diffs,
++        """
++await open(0);
++disk.set("a.txt", "dehors\\n");
++await external("e1");
++const clean = look();
++net.file = async () => { throw new Error("Failed to fetch"); };
++disk.set("a.txt", "encore\\n");
++await external("e2");
++const offline = look();
++type("à moi\\n");
++await external("e3");
++const offlineDirty = look();
++console.log(JSON.stringify({ clean, offline, offlineDirty }));
++""",
++    )
++    assert out["clean"] == {"value": "dehors\n", "bar": False, "unsaved": "", "notice": NOTICE}
++    assert out["offline"] == out["clean"]
++    assert out["offlineDirty"] == {
++        "value": "à moi\n",
++        "bar": False,
++        "unsaved": DIRTY,
++        "notice": NOTICE,
++    }
++
++
++def test_conflit_immediat_qui_suit_le_disque(tmp_path: Path, diffs: Path) -> None:
++    out = _scene(
++        tmp_path,
++        diffs,
++        """
++await open(0);
++type("à moi\\n");
++disk.set("a.txt", "v1\\n");
++await external("e1");
++const first = { ...look(), text: $(".code-conflict-text").textContent };
++$$(".code-mode")[1].click();
++const inDiff = $(".external-change-notice").textContent;
++$$(".code-mode")[0].click();
++disk.set("a.txt", "v2\\n");
++await external("e2");
++$(".code-reload").click();
++const latest = look();
++type("à moi\\n");
++disk.set("a.txt", "v3\\n");
++await external("e3");
++disk.set("a.txt", "v2\\n");           // le disque revient à l'empreinte du tampon
++await external("e4");
++const back = look();
++disk.set("a.txt", "à moi\\n");        // le disque porte exactement la saisie
++await external("e5");
++const same = look();
++$(".code-save").click();
++await flush();
++console.log(JSON.stringify({ first, inDiff, latest, back, same, status: $(".code-status").textContent }));
++""",
++    )
++    assert out["first"] == {
++        "value": "à moi\n",
++        "bar": True,
++        "unsaved": DIRTY,
++        "notice": "",
++        "text": "Le fichier a changé sur le disque.",
++    }
++    assert out["inDiff"] == NOTICE
++    assert out["latest"]["value"] == "v2\n" and out["latest"]["bar"] is False
++    assert out["back"] == {"value": "à moi\n", "bar": False, "unsaved": DIRTY, "notice": NOTICE}
++    assert out["same"] == {"value": "à moi\n", "bar": False, "unsaved": "", "notice": NOTICE}
++    assert out["status"] == "Enregistré : a.txt."
++
++
++def test_tampon_non_affiche_relu_a_la_reouverture(tmp_path: Path, diffs: Path) -> None:
++    out = _scene(
++        tmp_path,
++        diffs,
++        """
++await open(0);
++type("à moi\\n");
++await open(1);
++disk.set("a.txt", "dehors\\n");
++await external("e1");
++const other = look();
++await open(0);
++console.log(JSON.stringify({ other, back: look() }));
++""",
++    )
++    assert out["other"]["bar"] is False and out["other"]["notice"] == NOTICE
++    assert out["back"] == {"value": "à moi\n", "bar": True, "unsaved": DIRTY, "notice": ""}
++
++
++def test_projection_pendant_l_enregistrement_ni_conflit_ni_notice(
++    tmp_path: Path, diffs: Path
++) -> None:
++    out = _scene(
++        tmp_path,
++        diffs,
++        """
++await open(0);
++type("à moi\\n");
++let release;
++net.save = () => new Promise((resolve) => { release = resolve; });
++$(".code-save").click();
++await flush();
++type("à moi, suite\\n");                // saisie pendant l'enregistrement
++const reads = () => calls.filter((c) => c.path === "file").length;
++const before = reads();
++await project("s1");
++const during = { ...look(), reads: reads() - before };
++release();
++await flush();
++console.log(JSON.stringify({ during, after: look(), reread: reads() - before }));
++""",
++    )
++    expected = {"value": "à moi, suite\n", "bar": False, "unsaved": DIRTY, "notice": ""}
++    assert out["during"] == {**expected, "reads": 0}
++    assert out["after"] == expected
++    assert out["reread"] == 2  # l'attente de l'écriture, puis la relecture sautée
++
++
++def test_reponse_depassee_ignoree(tmp_path: Path, diffs: Path) -> None:
++    out = _scene(
++        tmp_path,
++        diffs,
++        """
++await open(0);
++const held = [];
++net.file = () => new Promise((resolve) => held.push(resolve));
++disk.set("a.txt", "v1\\n");
++await external("e1");
++disk.set("a.txt", "v2\\n");
++await external("e2");
++net.file = null;
++held[1]();
++await flush();
++disk.set("a.txt", "périmée\\n");       // ce que rendrait la première lecture, arrivée en retard
++held[0]();
++await flush();
++console.log(JSON.stringify(look()));
++""",
++    )
++    assert out["value"] == "v2\n" and out["bar"] is False
++
++
++def test_fichier_supprime_sous_un_tampon(tmp_path: Path, diffs: Path) -> None:
++    out = _scene(
++        tmp_path,
++        diffs,
++        """
++await open(0);
++disk.delete("a.txt");
++await external("e1");
++const clean = look();
++type("à moi\\n");
++await external("e2");
++const gone = look();
++$(".code-keep").click();
++await flush();
++const kept = { disk: disk.get("a.txt"), base: calls.filter((c) => c.path === "save_file").pop().body.base_hash, ...look() };
++await project("k1");                   // la liste des fichiers suit l'enregistrement
++await open(1);
++type("à moi\\n");
++disk.delete("b.txt");
++await external("e3");
++$(".code-reload").click();
++await flush();
++console.log(JSON.stringify({ clean, gone, kept, closed: { empty: !$(".code-empty").hidden, editor: $(".editor").hidden, held: code.buffers.has("b.txt"), status: $(".code-status").textContent } }));
++""",
++    )
++    assert out["clean"] == {"value": "un\n", "bar": False, "unsaved": "", "notice": NOTICE}
++    assert out["gone"] == {"value": "à moi\n", "bar": True, "unsaved": DIRTY, "notice": ""}
++    assert out["kept"]["disk"] == "à moi\n" and out["kept"]["base"] == ""
++    assert out["kept"]["bar"] is False and out["kept"]["unsaved"] == ""
++    assert out["closed"]["empty"] is True and out["closed"]["held"] is False
++    assert out["closed"]["status"] == "Fichier supprimé du disque, fermé : b.txt."
++
++
++def test_garder_un_fichier_supprime_attend_l_ecriture_de_la_file(
++    tmp_path: Path, diffs: Path
++) -> None:
++    out = _scene(
++        tmp_path,
++        diffs,
++        """
++await open(0);
++type("à moi\\n");
++disk.delete("a.txt");
++await external("e1");
++net.queued = [];
++let missing = 0;
++net.file = async () => {               // la file n'écrit qu'à la troisième lecture
++  if (!disk.has("a.txt") && (missing += 1) === 3) net.queued.shift()();
++};
++$(".code-keep").click();
++await flush();
++await flush();
++console.log(JSON.stringify({ ...look(), missing, disk: disk.get("a.txt"), status: $(".code-status").textContent }));
++""",
++    )
++    assert out["status"] == "Enregistré : a.txt."
++    assert out["missing"] == 3 and out["disk"] == "à moi\n"
++    assert out["bar"] is False and out["unsaved"] == ""
++
++
++def test_recharger_pendant_une_relecture_prend_la_derniere_version(
++    tmp_path: Path, diffs: Path
++) -> None:
++    out = _scene(
++        tmp_path,
++        diffs,
++        """
++await open(0);
++type("à moi\\n");
++disk.set("a.txt", "v1\\n");
++await external("e1");
++const held = [];
++net.file = () => new Promise((resolve) => held.push(resolve));
++disk.set("a.txt", "v2\\n");
++await external("e2");                  // relecture en cours : la barre porte encore v1
++net.file = null;
++$(".code-reload").click();
++held.forEach((release) => release());
++await flush();
++console.log(JSON.stringify(look()));
++""",
++    )
++    assert out == {"value": "v2\n", "bar": False, "unsaved": "", "notice": NOTICE}
++
++
++def test_saisie_d_un_fichier_supprime_reste_accessible_dans_la_liste(
++    tmp_path: Path, diffs: Path
++) -> None:
++    out = _scene(
++        tmp_path,
++        diffs,
++        """
++await open(0);
++type("à moi\\n");
++await open(1);
++disk.delete("a.txt");
++await external("e1");
++const names = () => $$(".code-file").map((b) => b.getAttribute("data-path"));
++const listed = names();
++$$(".code-file").find((b) => b.getAttribute("data-path") === "a.txt")?.click();
++await flush();
++const back = look();
++$(".code-reload").click();
++await flush();
++console.log(JSON.stringify({ listed, back, closed: names() }));
++""",
++    )
++    assert sorted(out["listed"]) == ["a.txt", "b.txt"]
++    assert out["back"] == {"value": "à moi\n", "bar": True, "unsaved": DIRTY, "notice": ""}
++    assert out["closed"] == ["b.txt"]
+diff --git a/tests/test_external_change.py b/tests/test_external_change.py
+new file mode 100644
+index 0000000..339f1e1
+--- /dev/null
++++ b/tests/test_external_change.py
+@@ -0,0 +1,152 @@
++"""Story 2.9 : les vues suivent une modification faite hors de l'application, avec un vrai dépôt,
++la file d'opérations et le vrai surveillant."""
++
++from __future__ import annotations
++
++import threading
++import time
++from collections.abc import Callable, Iterator
++from pathlib import Path
++
++import pytest
++from test_terminal import FREE, WAIT, WS
++
++from wavedevsecops import terminal
++from wavedevsecops.config import Settings
++from wavedevsecops.engine import OpContext, Operation, WorkspaceManager, prepare_workspace
++from wavedevsecops.engine.watcher import TreeWatcher
++from wavedevsecops.events import Envelope, Kind
++from wavedevsecops.scenarios import load_scenario
++
++LIMIT_S = 2.0
++
++
++class Space:
++    def __init__(self, settings: Settings, git_path: Path) -> None:
++        self.quiet_s = settings.watch_quiet_ms / 1000
++        prepare_workspace(
++            load_scenario(FREE, settings), "llm", settings=settings, git_path=git_path
++        )
++        self.watchers: list[TreeWatcher] = []
++        self.proposals: list[float] = []
++
++        def factory(repo: Path, on_change: Callable[[], None]) -> TreeWatcher:
++            def proposed() -> None:
++                self.proposals.append(time.monotonic())
++                on_change()
++
++            watcher = TreeWatcher(repo, proposed, quiet_s=self.quiet_s)
++            self.watchers.append(watcher)
++            return watcher
++
++        self.manager = WorkspaceManager(settings, git_path=git_path, watcher_factory=factory)
++        self.engine = self.manager.get(WS)
++        self.repo = self.manager.layout(WS).repo
++        self.events: list[Envelope] = []
++        self.manager.events(WS).attach(None, self.events.append)
++
++    def wait(self, condition: Callable[[], object]) -> None:
++        deadline = time.monotonic() + WAIT
++        while not condition():
++            assert time.monotonic() < deadline, "condition jamais remplie"
++            time.sleep(0.01)
++
++    def of(self, kind: Kind) -> list[Envelope]:
++        return [e for e in list(self.events) if e.kind == kind]
++
++    def write(self, path: str, text: str) -> None:
++        (self.repo / path).write_text(text, encoding="utf-8", newline="\n")
++
++    def settle(self) -> None:
++        """Laisse passer le silence et une proposition éventuelle, puis vide la file."""
++        time.sleep(self.quiet_s * 3 + 0.3)
++        self.engine.submit(Operation("fin", lambda ctx: 0, writes=False)).result(WAIT)
++
++    def external_write(self, path: str, text: str) -> float:
++        """Écrit hors de l'application ; rend le délai jusqu'à la projection du nouvel état."""
++        seen = len(self.of(Kind.EXTERNAL_CHANGE))
++        start = time.monotonic()
++        self.write(path, text)
++
++        def projected() -> bool:
++            changes = self.of(Kind.EXTERNAL_CHANGE)
++            if len(changes) <= seen:
++                return False
++            op_id = changes[-1].op_id
++            return any(e.op_id == op_id for e in self.of(Kind.STATE_PROJECTED))
++
++        self.wait(projected)
++        return time.monotonic() - start
++
++
++@pytest.fixture
++def space(tmp_path: Path, git_path: Path) -> Iterator[Space]:
++    terminal.AFTER_COMMAND_HOOKS.clear()
++    s = Space(Settings(data_dir=tmp_path / "data"), git_path)
++    try:
++        s.wait(lambda: s.watchers and s.watchers[0].ready.is_set())
++        yield s
++    finally:
++        s.manager.close()
++
++
++def test_les_vues_suivent_en_deux_secondes_au_plus(space: Space) -> None:
++    delays = [space.external_write("note.txt", f"essai {i}\n") for i in range(3)]
++    assert all(space.quiet_s <= delay <= LIMIT_S for delay in delays), delays
++    changes = space.of(Kind.EXTERNAL_CHANGE)
++    assert len(changes) == 3
++    assert len({c.payload["fingerprint"] for c in changes}) == 3
++
++
++def test_une_reecriture_identique_ne_publie_rien(space: Space) -> None:
++    space.external_write("note.txt", "pareil\n")
++    space.settle()
++    seen = len(space.events)
++    proposed = len(space.proposals)
++    space.write("note.txt", "pareil\n")
++    space.wait(lambda: len(space.proposals) > proposed)
++    space.engine.submit(Operation("fin", lambda ctx: 0, writes=False)).result(WAIT)
++    witness = space.events[-1].op_id
++    # Tout ce qui suit la réécriture appartient à l'opération témoin.
++    assert {e.op_id for e in space.events[seen:]} == {witness}
++
++
++@pytest.mark.parametrize("state", ["command", "setup"])
++def test_un_changement_pendant_une_operation_est_propose_apres_le_silence(
++    space: Space, state: str
++) -> None:
++    entered, gate = threading.Event(), threading.Event()
++    ended: list[float] = []
++
++    def body(ctx: object) -> int:
++        entered.set()
++        assert gate.wait(WAIT)
++        ended.append(time.monotonic())
++        return 0
++
++    try:
++        running = space.engine.submit(Operation("longue", body, state=state, validate=False))
++        assert entered.wait(WAIT)
++        space.write("note.txt", "pendant\n")
++        time.sleep(space.quiet_s * 3)
++        assert space.proposals == []
++    finally:
++        gate.set()
++    running.result(WAIT)
++    space.wait(lambda: space.proposals)
++    space.settle()
++    assert len(space.proposals) == 1
++    assert space.proposals[0] - ended[0] >= space.quiet_s
++    # La projection de l'opération a déjà vu le fichier : la proposition est abandonnée.
++    assert space.of(Kind.EXTERNAL_CHANGE) == []
++
++
++def test_un_changement_en_etat_quiz_altere_garde_cet_etat(space: Space) -> None:
++    def alter(ctx: OpContext) -> int:
++        ctx.set_rest_state("quiz_altered")
++        return 0
++
++    space.engine.submit(Operation("quiz", alter, writes=False)).result(WAIT)
++    space.external_write("note.txt", "quiz\n")
++    space.settle()
++    assert space.of(Kind.ENGINE_STATE)[-1].payload["state"] == "quiz_altered"
+diff --git a/tests/test_workspace_manager.py b/tests/test_workspace_manager.py
+index 9e74bb3..d92a232 100644
+--- a/tests/test_workspace_manager.py
++++ b/tests/test_workspace_manager.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import threading
++import time
+ from collections.abc import Callable, Iterator
+ from pathlib import Path
+ 
+@@ -244,3 +245,61 @@ def test_watcher_suspendu_puis_silence() -> None:
+     watcher.resume()  # délai de silence d'une heure : toujours ignoré
+     watcher.notify()
+     assert calls == [1]
++
++
++def _watching(repo: Path, calls: list[float], quiet_s: float) -> TreeWatcher:
++    watcher = TreeWatcher(repo, lambda: calls.append(time.monotonic()), quiet_s=quiet_s)
++    watcher.start()
++    assert watcher.ready.wait(WAIT)
++    return watcher
++
++
++def _until(condition: Callable[[], object]) -> None:
++    deadline = time.monotonic() + WAIT
++    while not condition():
++        assert time.monotonic() < deadline
++        time.sleep(0.01)
++
++
++def test_une_rafale_ne_donne_qu_une_proposition_apres_le_dernier_lot(tmp_path: Path) -> None:
++    calls: list[float] = []
++    watcher = _watching(tmp_path, calls, quiet_s=0.6)
++    try:
++        for i in range(6):
++            last = time.monotonic()
++            (tmp_path / "a.txt").write_text(str(i), encoding="utf-8")
++            time.sleep(0.15)
++        _until(lambda: calls)
++        time.sleep(1.0)
++        assert len(calls) == 1 and calls[0] - last >= 0.6
++    finally:
++        watcher.stop()
++
++
++def test_lot_retenu_pendant_la_suspension_puis_le_silence(tmp_path: Path) -> None:
++    calls: list[float] = []
++    watcher = _watching(tmp_path, calls, quiet_s=0.3)
++    try:
++        watcher.suspend()
++        (tmp_path / "a.txt").write_text("x", encoding="utf-8")
++        time.sleep(0.8)
++        assert calls == []
++        resumed = time.monotonic()
++        watcher.resume()
++        _until(lambda: calls)
++        time.sleep(0.8)
++        assert len(calls) == 1 and calls[0] - resumed >= 0.3
++    finally:
++        watcher.stop()
++
++
++def test_git_seul_ne_propose_rien(tmp_path: Path) -> None:
++    (tmp_path / ".git").mkdir()
++    calls: list[float] = []
++    watcher = _watching(tmp_path, calls, quiet_s=0.1)
++    try:
++        (tmp_path / ".git" / "index").write_text("interne", encoding="utf-8")
++        time.sleep(0.8)
++        assert calls == []
++    finally:
++        watcher.stop()

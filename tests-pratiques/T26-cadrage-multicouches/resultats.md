@@ -18,6 +18,13 @@ Le lot 19 à 30 démarre avec un plafond provisoire de 400 $ : au rythme mesuré
 - **19 h 14, arrêt du lot 27 à 30** : dossier de travail verrouillé un instant par Windows après `devs-1-5` bras A, dont le résultat était déjà enregistré. La suppression est désormais retentée ; aucune session rejouée.
 - **Vers 20 h 50, jugement de `libr-9-5` bras B rejoué** : le juge a fini par un commentaire au lieu du JSON demandé. Réponse écartée sans être comptée, session rejouée à l'identique ; son coût compte dans le plafond.
 
+## Lecture à 30 stories (2026-12-23, 21 h 10), avant arbitrage
+
+- Défaut Important : BMAD 9 stories sur 30, fiche 17. Fiche seule 9, BMAD seul 1. Écart +27 points, borne basse unilatérale à 95 % +10, borne haute +40.
+- Gain de coût de la fiche 12 % (borne basse 9 %). Tests d'origine 51 % dans les deux bras. Régressions : BMAD 0, fiche 1. Coût total du test : 510,56 $.
+- 13 constats discutables, dont 5 de sévérité medium ; les 8 autres, mineurs, sont sans effet sur le critère. Selon les réponses, la borne basse va de -2,5 à +10 points : la règle d'arrêt (borne basse au-dessus de 0) tient dans 12 combinaisons sur 16 des 4 cas qui comptent, 3 tombent à la limite.
+- Réserve relevée après lecture : le même défaut peut exister dans les deux bras et n'être signalé ou retenu que dans un seul (`devs-4-7`, bouton « Recommencer » : confirmé chez BMAD, discutable mineur chez la fiche). À contrôler par une vérification croisée, exploratoire, hors protocole.
+
 ## Reprise après le redémarrage
 
 1. Mesurer la RAM libre et le pool non paginé (4,6 Go avant le redémarrage).

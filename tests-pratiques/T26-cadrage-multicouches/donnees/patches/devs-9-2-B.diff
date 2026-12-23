@@ -1,0 +1,1375 @@
+diff --git a/content/chain.yaml b/content/chain.yaml
+new file mode 100644
+index 0000000..861f392
+--- /dev/null
++++ b/content/chain.yaml
+@@ -0,0 +1,45 @@
++# Carte de la chaîne (Story 9.2) : stations, outils (ids de tools.toml) et barrières.
++schema_version: 1
++stations:
++  - name: Poste local
++    delivered: true
++    tools: [gitleaks, ruff, pre-commit]
++    barriers:
++      - id: gitleaks
++        label: gitleaks
++        tools: [gitleaks]
++        checks: [gitleaks]
++        hooks: [pre-commit]
++        terms: [secrets scanning]
++  - name: PR et CI
++    delivered: true
++    tools: [pytest]
++    barriers:
++      - id: review
++        label: Revue obligatoire
++        terms: [quatre yeux, traçabilité]
++      - id: main-protection
++        label: Protection de main
++        tools: [ruff, pytest, gitleaks]
++        checks: [ruff, pytest, gitleaks]
++        hooks: [pre-receive]
++        terms: [protection de branche, traçabilité]
++  - name: Sécurité et qualité
++    delivered: true
++    tools: [bandit, pip-audit, pytest-cov, coverage, diff-cover]
++    barriers:
++      - id: bandit
++        label: bandit
++        tools: [bandit]
++        terms: [SAST]
++      - id: pip-audit
++        label: pip-audit
++        tools: [pip-audit]
++        checks: [pip_audit]
++        terms: [SCA, SBOM]
++      - id: quality-gate
++        label: Quality gate
++        tools: [pytest-cov, coverage, diff-cover]
++        checks: [quality_gate]
++  - name: Livraison
++    delivered: false
+diff --git a/src/wavedevsecops/web/catalogue.py b/src/wavedevsecops/web/catalogue.py
+index 51ba39f..fd6e212 100644
+--- a/src/wavedevsecops/web/catalogue.py
++++ b/src/wavedevsecops/web/catalogue.py
+@@ -31,6 +31,7 @@ from wavedevsecops.engine import (
+     workspace_id_for,
+ )
+ from wavedevsecops.scenarios import LoadedScenario, ScenarioError, load_scenario, scenario_files
++from wavedevsecops.web.chain import chain_body
+ 
+ log = logging.getLogger("wavedevsecops")
+ 
+@@ -41,28 +42,6 @@ SOCLE_TITLE = "Socle git"
+ SOCLE_SUBTITLE = "Les gestes git de base, dans un dépôt qui ne risque rien."
+ 
+ 
+-CHAIN_STATIONS = ("Poste local", "PR et CI", "Sécurité et qualité", "Livraison")
+-CHAIN_BOUNDARY_AFTER = 3
+-"""La frontière CI | CD sépare la Station 3 de la Station 4."""
+-
+-
+-def chain_body(station: int | None) -> dict[str, Any] | None:
+-    """Texte du bandeau de la chaîne (Story 9.1) ; rien si le scénario ne déclare pas de station."""
+-    if station is None or not 1 <= station <= len(CHAIN_STATIONS):
+-        return None
+-    return {
+-        "label": "Chaîne de livraison",
+-        "current": station,
+-        "here_text": "Vous êtes ici",
+-        "boundary_text": "CI | CD",
+-        "boundary_after": CHAIN_BOUNDARY_AFTER,
+-        "stations": [
+-            {"number": n, "name": name, "text": f"Station {n} · {name}"}
+-            for n, name in enumerate(CHAIN_STATIONS, start=1)
+-        ],
+-    }
+-
+-
+ def _refusal(status: int, reason_text: str) -> JSONResponse:
+     return JSONResponse({"reason_text": reason_text}, status_code=status)
+ 
+@@ -200,6 +179,8 @@ def install_catalogue_routes(app: FastAPI, manager: WorkspaceManager, settings:
+             return _refusal(404, "Ce scénario n'existe pas. Revenez au catalogue.")
+         if not await asyncio.to_thread(known, workspace_id):
+             return _refusal(404, "Cet espace n'a pas encore été ouvert. Revenez au catalogue.")
++        # Les sondes d'outils de la carte bloquent (jusqu'à `probe_timeout_s` chacune).
++        chain = await asyncio.to_thread(chain_body, loaded.scenario.station, settings)
+         return JSONResponse(
+             {
+                 "workspace_id": workspace_id,
+@@ -207,6 +188,6 @@ def install_catalogue_routes(app: FastAPI, manager: WorkspaceManager, settings:
+                 "mode": mode,
+                 "track": track,
+                 "title": loaded.scenario.title_text,
+-                "chain": chain_body(loaded.scenario.station),
++                "chain": chain,
+             }
+         )
+diff --git a/src/wavedevsecops/web/chain.py b/src/wavedevsecops/web/chain.py
+new file mode 100644
+index 0000000..700e580
+--- /dev/null
++++ b/src/wavedevsecops/web/chain.py
+@@ -0,0 +1,135 @@
++"""Bandeau et carte de la chaîne (Stories 9.1 et 9.2), lus dans `content/chain.yaml`.
++
++Le serveur fournit textes, états des outils et liens (AD-2) ; le front dessine.
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Annotated, Any, Literal
++
++import yaml
++from pydantic import BaseModel, ConfigDict, Field, model_validator
++
++from wavedevsecops import toolrun
++from wavedevsecops.config import Settings, get_settings
++from wavedevsecops.contracts import element_id
++from wavedevsecops.contracts.github import JOB_ID_PATTERN
++from wavedevsecops.registry import load_registry
++
++log = logging.getLogger("wavedevsecops")
++
++STATION_COUNT = 4
++CHAIN_BOUNDARY_AFTER = 3
++"""La frontière CI | CD sépare la Station 3 de la Station 4."""
++SOON_TEXT = "Bientôt"
++LINK_TITLES = {"check": "Checks", "hook": "Hooks", "term": "Termes"}
++
++Text = Annotated[str, Field(min_length=1)]
++JobId = Annotated[str, Field(pattern=JOB_ID_PATTERN)]
++
++
++class _Model(BaseModel):
++    model_config = ConfigDict(extra="forbid", strict=True)
++
++
++class Barrier(_Model):
++    id: Text
++    label: Text
++    tools: list[Text] = Field(default_factory=list)
++    checks: list[JobId] = Field(default_factory=list)
++    hooks: list[Text] = Field(default_factory=list)
++    terms: list[Text] = Field(default_factory=list)
++
++
++class Station(_Model):
++    name: Text
++    delivered: bool
++    tools: list[Text] = Field(default_factory=list)
++    barriers: list[Barrier] = Field(default_factory=list)
++
++
++class Chain(_Model):
++    schema_version: Literal[1]
++    stations: list[Station] = Field(min_length=STATION_COUNT, max_length=STATION_COUNT)
++
++    @model_validator(mode="after")
++    def _coherent(self) -> Chain:
++        cited = {tool for station in self.stations for tool in station.tools}
++        ids: set[str] = set()
++        for barrier in (b for station in self.stations for b in station.barriers):
++            if barrier.id in ids:
++                raise ValueError(f"barrière en double : {barrier.id}")
++            ids.add(barrier.id)
++            unknown = sorted(set(barrier.tools) - cited)
++            if unknown:
++                raise ValueError(f"barrière {barrier.id} : outils sans station {unknown}")
++        return self
++
++
++def load_chain(settings: Settings) -> Chain:
++    """`content/chain.yaml` validé ; `OSError`, `ValueError`, `KeyError` ou `YAMLError` sinon."""
++    path = settings.content_path() / "chain.yaml"
++    chain = Chain.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
++    registry = load_registry(settings=settings)
++    for station in chain.stations:
++        for tool_id in station.tools:
++            registry.get(tool_id)  # `KeyError` : outil absent de tools.toml
++    return chain
++
++
++def _tool_body(tool_id: str, settings: Settings) -> dict[str, Any]:
++    status = toolrun.resolve(tool_id, settings)
++    return {
++        "id": tool_id,
++        "label_text": tool_id,
++        "available": status.ok,
++        "reason_text": "" if status.ok else status.reason,
++    }
++
++
++def _barrier_body(barrier: Barrier) -> dict[str, Any]:
++    groups = (("check", barrier.checks), ("hook", barrier.hooks), ("term", barrier.terms))
++    return {
++        "element_id": element_id("barrier", barrier.id),
++        "label_text": barrier.label,
++        "tools": barrier.tools,
++        "links": [{"kind": kind, "text": text} for kind, texts in groups for text in texts],
++        "links_text": " · ".join(
++            f"{LINK_TITLES[kind]} : {', '.join(texts)}" for kind, texts in groups if texts
++        ),
++    }
++
++
++def chain_body(station: int | None, settings: Settings | None = None) -> dict[str, Any] | None:
++    """Bandeau et carte ; rien sans station valide ou si `chain.yaml` est inutilisable.
++
++    Sonde les outils du poste (bloquant).
++    """
++    if station is None or not 1 <= station <= STATION_COUNT:
++        return None
++    settings = settings or get_settings()
++    try:
++        chain = load_chain(settings)
++    except (OSError, ValueError, KeyError, yaml.YAMLError) as error:
++        log.warning("Carte de la chaîne ignorée (chain.yaml) : %s", error)
++        return None
++    return {
++        "label": "Chaîne de livraison",
++        "current": station,
++        "here_text": "Vous êtes ici",
++        "boundary_text": "CI | CD",
++        "boundary_after": CHAIN_BOUNDARY_AFTER,
++        "stations": [
++            {
++                "number": number,
++                "name": entry.name,
++                "text": f"Station {number} · {entry.name}",
++                "delivered": entry.delivered,
++                "soon_text": "" if entry.delivered else SOON_TEXT,
++                "tools": [_tool_body(tool_id, settings) for tool_id in entry.tools],
++                "barriers": [_barrier_body(barrier) for barrier in entry.barriers],
++            }
++            for number, entry in enumerate(chain.stations, start=1)
++        ],
++    }
+diff --git a/src/wavedevsecops/web/static/css/workspace.css b/src/wavedevsecops/web/static/css/workspace.css
+index b27a971..5bb5e8d 100644
+--- a/src/wavedevsecops/web/static/css/workspace.css
++++ b/src/wavedevsecops/web/static/css/workspace.css
+@@ -86,9 +86,7 @@ main.is-workspace {
+ 
+ .chain-station {
+   display: inline-flex;
+-  align-items: center;
+-  gap: var(--space-2);
+-  padding: 0 var(--space-4);
++  align-items: stretch;
+   color: var(--color-ink);
+   font: var(--font-weight-body) var(--font-size-body) / 1.2 var(--font-family-body);
+   border-bottom: 3px solid transparent;
+@@ -100,6 +98,149 @@ main.is-workspace {
+   font-weight: 700;
+ }
+ 
++.chain-station-button {
++  display: inline-flex;
++  align-items: center;
++  gap: var(--space-2);
++  min-height: var(--hit-target-min);
++  padding: 0 var(--space-4);
++  color: inherit;
++  font: inherit;
++  background: none;
++  border: 0;
++  cursor: pointer;
++}
++
++.chain-map-toggle {
++  align-self: center;
++  min-height: var(--hit-target-min);
++  margin-inline: var(--space-2);
++  padding: 0 var(--space-3);
++  color: var(--color-ink);
++  font: var(--font-weight-label) var(--font-size-chat) / 1 var(--font-family-label);
++  background: var(--color-surface-raised);
++  border: 2px solid var(--color-muted);
++  border-radius: var(--radius-md);
++  cursor: pointer;
++}
++
++.chain-map-toggle[aria-expanded="true"] {
++  background: var(--color-primary-soft);
++  border-color: var(--color-primary);
++}
++
++/* Carte (Story 9.2) : même cellule que les vues, posée par-dessus. `contain: size` : son contenu
++   défile à l'intérieur et ne déplace rien. */
++.chain-map {
++  display: flex;
++  flex-wrap: wrap;
++  align-content: flex-start;
++  gap: var(--space-3);
++  z-index: 3;
++  contain: size;
++  min-width: 0;
++  min-height: 0;
++  overflow: auto;
++  padding: var(--pane-padding);
++  background: var(--color-surface);
++  border-radius: var(--radius-lg);
++  box-shadow: var(--shadow-relief);
++}
++
++.chain-map[hidden] {
++  display: none;
++}
++
++.chain-map-zone {
++  flex: 1 1 180px;
++  min-width: 0;
++  padding: var(--space-3);
++  background: var(--color-surface-raised);
++  border: 2px solid transparent;
++  border-radius: var(--radius-md);
++}
++
++.chain-map-zone.is-current {
++  border-color: var(--color-discipline-harness);
++}
++
++.chain-map-title {
++  margin: 0 0 var(--space-2);
++  font-size: var(--font-size-chat);
++}
++
++.chain-map-subtitle {
++  margin: var(--space-3) 0 var(--space-1);
++  font-size: var(--font-size-body-sm);
++}
++
++.chain-soon {
++  display: inline-block;
++  padding: 2px var(--space-2);
++  color: var(--color-ink);
++  font-size: var(--font-size-body-sm);
++  border: 2px dashed var(--color-muted);
++  border-radius: var(--radius-full);
++}
++
++.chain-nodes {
++  display: grid;
++  gap: var(--space-2);
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.chain-node {
++  padding: var(--space-1) var(--space-2);
++  color: var(--color-ink);
++  overflow-wrap: anywhere;
++  background: var(--color-surface-raised);
++  border: 2px solid var(--color-muted);
++  border-radius: var(--radius-sm);
++}
++
++.chain-barrier {
++  width: 100%;
++  min-height: var(--hit-target-min);
++  font: inherit;
++  text-align: left;
++  cursor: pointer;
++}
++
++.chain-barrier[aria-pressed="true"] {
++  background: var(--color-primary-soft);
++  border-color: var(--color-primary);
++  font-weight: 700;
++}
++
++.chain-tool.is-unavailable {
++  color: var(--color-ink-soft);
++  background: var(--color-discipline-neutral-soft);
++  border-style: dashed;
++}
++
++.chain-node-state {
++  font-weight: 700;
++}
++
++.chain-node-reason {
++  display: block;
++  font-size: var(--font-size-body-sm);
++}
++
++.chain-tool.is-linked {
++  color: var(--color-ink);
++  background: var(--color-primary-soft);
++  border-color: var(--color-primary);
++  border-width: 4px;
++}
++
++.chain-links {
++  margin: var(--space-1) 0 0;
++  font-size: var(--font-size-body-sm);
++}
++
+ .chain-here {
+   padding: 2px var(--space-2);
+   color: var(--color-ink);
+@@ -117,6 +258,29 @@ main.is-workspace {
+   border-inline: var(--stroke-min) solid var(--color-hosting-boundary);
+ }
+ 
++/* Placement explicite : la carte partage la cellule des vues, le placement automatique les
++   déplacerait. */
++.scenario-panel {
++  grid-column: 1;
++  grid-row: 1;
++}
++
++.views,
++.chain-map {
++  grid-column: 2;
++  grid-row: 1;
++}
++
++.has-chain-band .chain-band {
++  grid-row: 1;
++}
++
++.has-chain-band .scenario-panel,
++.has-chain-band .views,
++.has-chain-band .chain-map {
++  grid-row: 2;
++}
++
+ .scenario-panel {
+   min-height: 0;
+   overflow: auto;
+@@ -528,6 +692,21 @@ main.is-workspace {
+     overflow: visible;
+   }
+ 
++  .views,
++  .chain-map {
++    grid-column: 1;
++    grid-row: 2;
++  }
++
++  .has-chain-band .scenario-panel {
++    grid-row: 2;
++  }
++
++  .has-chain-band .views,
++  .has-chain-band .chain-map {
++    grid-row: 3;
++  }
++
+   .views-grid {
+     flex: none;
+     min-height: 520px;
+diff --git a/src/wavedevsecops/web/static/js/chain-map.js b/src/wavedevsecops/web/static/js/chain-map.js
+new file mode 100644
+index 0000000..80b4880
+--- /dev/null
++++ b/src/wavedevsecops/web/static/js/chain-map.js
+@@ -0,0 +1,122 @@
++// Contenu de la carte de la chaîne (Story 9.2). Textes, états et liens viennent du serveur
++// (AD-2) ; l'ouverture, le focus et `inert` sont portés par workspace.js.
++import { el } from "./dom.js";
++
++const TOOLS_TITLE = "Outils";
++const BARRIERS_TITLE = "Barrières";
++const UNAVAILABLE_TEXT = "Indisponible";
++
++function text(tag, className, value, attrs = {}) {
++  const node = el(tag, className, attrs);
++  node.textContent = value;
++  return node;
++}
++
++function toolNode(tool) {
++  const className = tool.available ? "chain-node chain-tool" : "chain-node chain-tool is-unavailable";
++  const item = el("li", className, { "data-tool": tool.id });
++  item.append(text("span", "chain-node-label", tool.label_text));
++  if (!tool.available) {
++    item.append(
++      " ",
++      text("span", "chain-node-state", UNAVAILABLE_TEXT),
++      " ",
++      text("span", "chain-node-reason", tool.reason_text),
++    );
++  }
++  return item;
++}
++
++/** Remplit `root` : une région par station, la frontière après `boundary_after`. */
++export function renderChainMap(root, chain) {
++  let pinned = null;
++  let hovered = null;
++  let focused = null;
++  const barriers = [];
++
++  // Un seul nœud montre ses liens : survol, sinon focus, sinon sélection fixée.
++  function refresh() {
++    const active = hovered || focused || pinned;
++    for (const barrier of barriers) {
++      barrier.button.setAttribute("aria-pressed", String(barrier === pinned));
++      barrier.links.hidden = barrier !== active;
++    }
++    for (const node of root.querySelectorAll(".chain-tool")) {
++      const linked = Boolean(active) && active.tools.includes(node.dataset.tool);
++      if (linked) node.classList.add("is-linked");
++      else node.classList.remove("is-linked");
++    }
++  }
++
++  function barrierNode(data) {
++    const item = el("li", "chain-barrier-item");
++    const linksId = `chain-links-${data.element_id}`;
++    const button = text("button", "chain-node chain-barrier", data.label_text, {
++      type: "button",
++      "data-element-id": data.element_id,
++      "aria-pressed": "false",
++      "aria-describedby": data.links_text ? linksId : false,
++    });
++    item.append(button);
++    const links = text("p", "chain-links", data.links_text, { id: linksId, hidden: true });
++    if (data.links_text) item.append(links);
++    const barrier = { button, links, tools: data.tools };
++    barriers.push(barrier);
++    button.addEventListener("click", () => {
++      pinned = pinned === barrier ? null : barrier;
++      refresh();
++    });
++    button.addEventListener("mouseenter", () => {
++      hovered = barrier;
++      refresh();
++    });
++    button.addEventListener("mouseleave", () => {
++      hovered = null;
++      refresh();
++    });
++    button.addEventListener("focusin", () => {
++      focused = barrier;
++      refresh();
++    });
++    button.addEventListener("focusout", () => {
++      focused = null;
++      refresh();
++    });
++    return item;
++  }
++
++  const zones = [];
++  for (const station of chain.stations) {
++    const current = station.number === chain.current;
++    const titleId = `chain-map-title-${station.number}`;
++    const zone = el("section", current ? "chain-map-zone is-current" : "chain-map-zone", {
++      "data-station": station.number,
++      "aria-labelledby": titleId,
++      "aria-current": current ? "step" : false,
++      "aria-describedby": station.number === chain.boundary_after + 1 ? "chain-map-boundary" : false,
++    });
++    zone.append(text("h3", "chain-map-title", station.text, { id: titleId, tabindex: "-1" }));
++    if (current) zone.append(text("span", "chain-here", chain.here_text));
++    if (station.soon_text) zone.append(text("span", "chain-soon", station.soon_text));
++    if (station.tools.length) {
++      const list = el("ul", "chain-nodes", { "aria-label": TOOLS_TITLE });
++      list.append(...station.tools.map(toolNode));
++      zone.append(text("h4", "chain-map-subtitle", TOOLS_TITLE), list);
++    }
++    if (station.barriers.length) {
++      const list = el("ul", "chain-nodes", { "aria-label": BARRIERS_TITLE });
++      list.append(...station.barriers.map(barrierNode));
++      zone.append(text("h4", "chain-map-subtitle", BARRIERS_TITLE), list);
++    }
++    zones.push(zone);
++    if (station.number === chain.boundary_after) {
++      zones.push(
++        text("div", "chain-boundary", chain.boundary_text, {
++          id: "chain-map-boundary",
++          "aria-hidden": "true",
++        }),
++      );
++    }
++  }
++  root.replaceChildren(...zones);
++}
+diff --git a/src/wavedevsecops/web/static/js/display.js b/src/wavedevsecops/web/static/js/display.js
+index 4a94924..710eb5f 100644
+--- a/src/wavedevsecops/web/static/js/display.js
++++ b/src/wavedevsecops/web/static/js/display.js
+@@ -58,7 +58,8 @@ export function initDisplayMenu() {
+   trigger.addEventListener("click", () => setOpen(popup.hidden, false));
+   document.addEventListener("keydown", (event) => {
+     if (event.key === "Escape" && !popup.hidden) {
+-      event.stopPropagation();
++      // L'espace de travail écoute aussi `document` : une pression ne ferme qu'un niveau.
++      event.stopImmediatePropagation();
+       setOpen(false, true);
+     }
+   });
+diff --git a/src/wavedevsecops/web/static/js/workspace.js b/src/wavedevsecops/web/static/js/workspace.js
+index 31ded88..6c77d54 100644
+--- a/src/wavedevsecops/web/static/js/workspace.js
++++ b/src/wavedevsecops/web/static/js/workspace.js
+@@ -2,6 +2,7 @@
+ // aucune vue en particulier : il lit le registre (panes.js) et la logique de disposition pure
+ // (layout.js). Le front ne mémorise que la disposition (AD-2).
+ import { bindAction } from "./actions.js";
++import { renderChainMap } from "./chain-map.js";
+ import { el, richText } from "./dom.js";
+ import * as L from "./layout.js";
+ import { listPanes } from "./panes.js";
+@@ -27,12 +28,14 @@ export function buildChainBand(chain) {
+       "aria-current": current ? "step" : false,
+       "aria-describedby": afterBoundary ? "chain-boundary" : false,
+     });
+-    item.append(station.text);
++    const button = el("button", "chain-station-button", { type: "button" });
++    button.append(station.text);
+     if (current) {
+       const pill = el("span", "chain-here");
+       pill.textContent = chain.here_text;
+-      item.append(" ", pill);
++      button.append(" ", pill);
+     }
++    item.append(button);
+     list.append(item);
+     if (station.number === chain.boundary_after) {
+       // Séparateur visuel, pas une station : masqué du décompte de la liste, lu comme
+@@ -42,7 +45,15 @@ export function buildChainBand(chain) {
+       list.append(boundary);
+     }
+   }
+-  band.append(list);
++  const toggle = el("button", "chain-map-toggle", {
++    type: "button",
++    "aria-controls": "chain-map",
++    "aria-expanded": "false",
++  });
++  const caret = el("span", "", { "aria-hidden": "true" });
++  caret.textContent = "▾";
++  toggle.append("Carte ", caret);
++  band.append(list, toggle);
+   return band;
+ }
+ 
+@@ -80,13 +91,57 @@ export function mountWorkspace(container, { title, store, storage, chain = null,
+   const announce = el("p", "visually-hidden", { role: "status", id: "layout-status" });
+   zone.append(chipBar, grid, announce);
+   // Bandeau de la chaîne : première rangée de la grille ; seule la rangée des vues rétrécit.
++  let chainMap = null;
++  let mapToggle = null;
+   if (chain) {
+     workspace.classList.add("has-chain-band");
+-    workspace.append(buildChainBand(chain));
++    const band = buildChainBand(chain);
++    workspace.append(band);
++    chainMap = el("div", "chain-map", {
++      id: "chain-map",
++      role: "group",
++      "aria-label": "Carte de la chaîne",
++      hidden: true,
++    });
++    mapToggle = band.querySelector(".chain-map-toggle");
++    mapToggle.addEventListener("click", () => {
++      if (chainMap.hidden) {
++        openMap(chain.current);
++      } else {
++        closeMap(true);
++      }
++    });
++    for (const button of band.querySelectorAll(".chain-station-button")) {
++      const station = Number(button.parentElement.dataset.station);
++      button.addEventListener("click", () => openMap(station));
++    }
+   }
+   workspace.append(panel, zone);
++  if (chainMap) workspace.append(chainMap);
+   container.replaceChildren(workspace);
+ 
++  // --- carte de la chaîne : par-dessus les vues, qui restent en place mais inertes -------
++  function openMap(station) {
++    if (chainMap.hidden) {
++      renderChainMap(chainMap, chain);
++      chainMap.hidden = false;
++      chainMap.setAttribute("data-zone", "chain-map");
++      zone.setAttribute("inert", "");
++      mapToggle.setAttribute("aria-expanded", "true");
++    }
++    chainMap.querySelector(`#chain-map-title-${station}`)?.focus();
++  }
++
++  function closeMap(returnFocus) {
++    if (!chainMap || chainMap.hidden) return;
++    chainMap.hidden = true;
++    chainMap.removeAttribute("data-zone");
++    zone.removeAttribute("inert");
++    mapToggle.setAttribute("aria-expanded", "false");
++    if (returnFocus) mapToggle.focus();
++    chainMap.replaceChildren();
++  }
++
+   // --- panneau Scénario, alimenté par le magasin -----------------------------------------
+   const unsubscribe = store.subscribe((state) => {
+     const preparing = state.engineState === LOADING || state.engineState === "setup";
+@@ -459,6 +514,11 @@ export function mountWorkspace(container, { title, store, storage, chain = null,
+   function onKeydown(event) {
+     if (event.key === "Escape") {
+       if (displayPopup && !displayPopup.hidden) return; // le menu Affichage se ferme d'abord
++      if (chainMap && !chainMap.hidden) {
++        event.preventDefault();
++        closeMap(true);
++        return;
++      }
+       const inTerminal = event.target.closest?.('[data-pane][data-terminal="true"]');
+       if (inTerminal) {
+         // Dans le terminal, Échap rend seulement le focus au titre de la vue.
+@@ -476,7 +536,7 @@ export function mountWorkspace(container, { title, store, storage, chain = null,
+     } else if (event.key === "F6") {
+       event.preventDefault();
+       const zones = [...document.querySelectorAll("[data-zone]")].filter(
+-        (node) => node.isConnected && !node.hidden,
++        (node) => node.isConnected && !node.hidden && !node.closest("[inert]"),
+       );
+       const current = zones.findIndex((node) => node.contains(document.activeElement));
+       const target = zones[L.nextZone(zones.length, current, event.shiftKey)];
+@@ -536,6 +596,7 @@ export function mountWorkspace(container, { title, store, storage, chain = null,
+       const box = el("input", "", { type: "checkbox", "data-action": "visible" });
+       label.append(box, pane.title);
+       box.addEventListener("change", () => {
++        closeMap(false); // le focus ne doit pas viser une vue inerte
+         if (box.checked) showById(pane.id);
+         else hideById(pane.id);
+         renderMenuState();
+diff --git a/tests/js/minidom.mjs b/tests/js/minidom.mjs
+index 779c0e9..75456b7 100644
+--- a/tests/js/minidom.mjs
++++ b/tests/js/minidom.mjs
+@@ -228,7 +228,9 @@ class Element extends Node {
+   }
+   focus() {
+     if (!this.focusable || doc.activeElement === this) return;
++    const previous = doc.activeElement;
+     doc.activeElement = this;
++    previous?.dispatchEvent(makeEvent("focusout", { bubbles: true }));
+     this.dispatchEvent(makeEvent("focusin", { bubbles: true }));
+   }
+   click() {
+diff --git a/tests/test_catalogue.py b/tests/test_catalogue.py
+index 3d8dfa1..e65ca9c 100644
+--- a/tests/test_catalogue.py
++++ b/tests/test_catalogue.py
+@@ -131,7 +131,7 @@ def test_ouvrir_un_mode_prepare_l_espace_puis_le_rouvre(
+         "mode": "A",
+         "track": "no_ai",
+         "title": "Bac à sable libre",
+-        "chain": chain_body(1),
++        "chain": chain_body(1, Settings(data_dir=instance.data_dir)),
+     }
+ 
+     status, page = call(instance, "GET", f"/espace/{workspace_id}", cookie)
+@@ -169,10 +169,14 @@ def test_refus_d_ouverture(instance: cli.Instance, cookie: dict) -> None:
+     conn.close()
+ 
+ 
+-def test_bandeau_de_la_chaine_fourni_par_le_serveur() -> None:
++def test_bandeau_de_la_chaine_fourni_par_le_serveur(tmp_path: Path) -> None:
+     assert chain_body(None) is None and chain_body(0) is None and chain_body(5) is None
+-    chain = chain_body(3)
++    chain = chain_body(3, Settings(data_dir=tmp_path))
+     assert chain is not None and chain["current"] == 3
++    # Vraie résolution : dossier de données vide, gitleaks n'y est donc pas installé.
++    gitleaks = chain["stations"][0]["tools"][0]
++    assert (gitleaks["id"], gitleaks["available"]) == ("gitleaks", False)
++    assert "n'est pas installé" in gitleaks["reason_text"]
+     assert [s["text"] for s in chain["stations"]] == [
+         "Station 1 · Poste local",
+         "Station 2 · PR et CI",
+diff --git a/tests/test_chain.py b/tests/test_chain.py
+new file mode 100644
+index 0000000..7949f7c
+--- /dev/null
++++ b/tests/test_chain.py
+@@ -0,0 +1,218 @@
++"""Carte de la chaîne (Story 9.2), côté serveur : contenu, états des outils, refus."""
++
++from __future__ import annotations
++
++import copy
++import http.client
++import json
++import logging
++import time
++from collections.abc import Callable
++from pathlib import Path
++from typing import Any
++
++import pytest
++import yaml
++from pydantic import ValidationError
++
++from wavedevsecops import cli, toolrun
++from wavedevsecops.config import Settings, project_root
++from wavedevsecops.registry import load_registry
++from wavedevsecops.web.chain import Chain, chain_body
++
++SOURCE = yaml.safe_load((project_root() / "content" / "chain.yaml").read_text(encoding="utf-8"))
++
++
++def _settings(tmp_path: Path, content: str | bytes | None) -> Settings:
++    folder = tmp_path / "content"
++    folder.mkdir()
++    if isinstance(content, str):
++        content = content.encode("utf-8")
++    if content is not None:
++        (folder / "chain.yaml").write_bytes(content)
++    return Settings(data_dir=tmp_path / "data", content_dir=folder)
++
++
++@pytest.fixture
++def statuses(monkeypatch: pytest.MonkeyPatch) -> list[str]:
++    """Double des outils du poste (frontière externe) : gitleaks absent, ruff abîmé."""
++    seen: list[str] = []
++
++    def resolve(tool_id: str, settings: Settings | None = None) -> toolrun.ToolStatus:
++        seen.append(tool_id)
++        if tool_id == "gitleaks":
++            return toolrun.ToolStatus(tool_id, "missing", reason="gitleaks est introuvable")
++        if tool_id == "ruff":
++            return toolrun.ToolStatus(tool_id, "mismatch", reason="version 1 au lieu de 2")
++        return toolrun.ToolStatus(tool_id, "ok", version="1.0")
++
++    monkeypatch.setattr(toolrun, "resolve", resolve)
++    return seen
++
++
++def test_contenu_du_depot_coherent_avec_le_registre() -> None:
++    chain = Chain.model_validate(SOURCE)
++    registry = load_registry(settings=Settings())
++    for station in chain.stations:
++        for tool_id in station.tools:
++            assert registry.get(tool_id).id == tool_id
++    assert [s.tools for s in chain.stations] == [
++        ["gitleaks", "ruff", "pre-commit"],
++        ["pytest"],
++        ["bandit", "pip-audit", "pytest-cov", "coverage", "diff-cover"],
++        [],
++    ]
++    assert [b.id for s in chain.stations for b in s.barriers] == [
++        "gitleaks",
++        "review",
++        "main-protection",
++        "bandit",
++        "pip-audit",
++        "quality-gate",
++    ]
++    assert [s.delivered for s in chain.stations] == [True, True, True, False]
++
++
++def _duplicate_id(data: dict[str, Any]) -> None:
++    data["stations"][1]["barriers"][0]["id"] = "gitleaks"
++
++
++def _bad_check(data: dict[str, Any]) -> None:
++    data["stations"][2]["barriers"][1]["checks"] = ["pip-audit"]
++
++
++def _uncited_tool(data: dict[str, Any]) -> None:
++    data["stations"][0]["barriers"][0]["tools"] = ["inconnu"]
++
++
++def _future_version(data: dict[str, Any]) -> None:
++    data["schema_version"] = 2
++
++
++def _three_stations(data: dict[str, Any]) -> None:
++    del data["stations"][3]
++
++
++def _extra_key(data: dict[str, Any]) -> None:
++    data["stations"][0]["couleur"] = "rouge"
++
++
++@pytest.mark.parametrize(
++    "fault",
++    [_duplicate_id, _bad_check, _uncited_tool, _future_version, _three_stations, _extra_key],
++)
++def test_exemple_fautif_refuse(fault: Callable[[dict[str, Any]], None]) -> None:
++    data = copy.deepcopy(SOURCE)
++    fault(data)
++    with pytest.raises(ValidationError):
++        Chain.model_validate(data)
++
++
++def _unknown_tool() -> str:
++    data = copy.deepcopy(SOURCE)
++    data["stations"][0]["tools"].append("outil-inconnu")
++    return yaml.safe_dump(data, allow_unicode=True)
++
++
++@pytest.mark.parametrize(
++    "content",
++    [None, "a: [", b"\xff\xfe\x00", "schema_version: 1\n", "", _unknown_tool()],
++    ids=["absent", "yaml", "encodage", "incomplet", "vide", "outil-inconnu"],
++)
++def test_contenu_inutilisable_avertit_et_ne_rend_rien(
++    tmp_path: Path,
++    content: str | bytes | None,
++    statuses: list[str],
++    caplog: pytest.LogCaptureFixture,
++) -> None:
++    with caplog.at_level(logging.WARNING, logger="wavedevsecops"):
++        assert chain_body(1, _settings(tmp_path, content)) is None
++    assert "chain.yaml" in caplog.text
++    assert statuses == []
++
++
++def test_station_hors_bornes_sans_sonde(statuses: list[str]) -> None:
++    assert [chain_body(n, Settings()) for n in (None, 0, 5)] == [None, None, None]
++    assert statuses == []
++
++
++def test_etats_liens_et_station_non_livree(statuses: list[str]) -> None:
++    body = chain_body(2, Settings())
++    assert body is not None
++    one, two, _three, four = body["stations"]
++    assert one["tools"] == [
++        {
++            "id": "gitleaks",
++            "label_text": "gitleaks",
++            "available": False,
++            "reason_text": "gitleaks est introuvable",
++        },
++        {
++            "id": "ruff",
++            "label_text": "ruff",
++            "available": False,
++            "reason_text": "version 1 au lieu de 2",
++        },
++        {"id": "pre-commit", "label_text": "pre-commit", "available": True, "reason_text": ""},
++    ]
++    review, protection = two["barriers"]
++    assert review["element_id"] == "barrier:review"
++    assert review["links_text"] == "Termes : quatre yeux, traçabilité"
++    assert protection["label_text"] == "Protection de main"
++    assert protection["links_text"] == (
++        "Checks : ruff, pytest, gitleaks · Hooks : pre-receive · "
++        "Termes : protection de branche, traçabilité"
++    )
++    assert protection["links"][3] == {"kind": "hook", "text": "pre-receive"}
++    assert [(s["delivered"], s["soon_text"]) for s in body["stations"]] == [
++        (True, ""),
++        (True, ""),
++        (True, ""),
++        (False, "Bientôt"),
++    ]
++    assert (four["tools"], four["barriers"]) == ([], [])
++
++
++def test_contenu_invalide_l_espace_s_ouvre_sans_bandeau(tmp_path: Path, git_path: Path) -> None:
++    """Le serveur répond 200 avec `chain: null`, sans erreur 500."""
++    folder = tmp_path / "content"
++    source = project_root() / "content"
++    for path in source.rglob("*"):
++        if path.is_file():
++            target = folder / path.relative_to(source)
++            target.parent.mkdir(parents=True, exist_ok=True)
++            target.write_bytes(path.read_bytes())
++    (folder / "chain.yaml").write_text("a: [", encoding="utf-8")
++    inst = cli.start_instance(Settings(data_dir=tmp_path / "data", content_dir=folder))
++    try:
++
++        def call(method: str, path: str, headers: dict, body: bytes | None = None):
++            conn = http.client.HTTPConnection(cli.HOST, inst.port, timeout=60)
++            conn.request(method, path, body=body, headers=headers)
++            resp = conn.getresponse()
++            raw = resp.read()
++            conn.close()
++            return resp, raw
++
++        first, _ = call("GET", f"/?t={inst.token}", {})
++        cookie = {"Cookie": first.getheader("Set-Cookie", "").split(";")[0]}
++        opened, _ = call(
++            "POST",
++            "/api/open",
++            {**cookie, "Origin": f"http://{cli.HOST}:{inst.port}"},
++            json.dumps({"scenario_id": "bac-a-sable-libre", "mode": "A"}).encode(),
++        )
++        assert opened.status == 202
++        url = "/api/workspaces/no_ai.bac-a-sable-libre.A"
++        info, raw = call("GET", url, cookie)
++        assert info.status == 200
++        assert json.loads(raw)["chain"] is None
++        # Laisser le `setup` finir avant d'arrêter l'instance.
++        deadline = time.monotonic() + 60
++        while True:
++            _, raw = call("GET", "/api/ws/no_ai.bac-a-sable-libre.A/state", cookie)
++            if json.loads(raw)["state"] == "idle" or time.monotonic() > deadline:
++                break
++            time.sleep(0.1)
++    finally:
++        inst.stop()
+diff --git a/tests/test_chain_band_dom.py b/tests/test_chain_band_dom.py
+index be245f0..46a97a2 100644
+--- a/tests/test_chain_band_dom.py
++++ b/tests/test_chain_band_dom.py
+@@ -11,6 +11,31 @@ from test_workspace_dom import NODE, _js
+ 
+ pytestmark = pytest.mark.skipif(NODE is None, reason="Node absent : comportement JS non exécuté")
+ 
++
++def _station(number: int, name: str, *tools: str) -> dict:
++    """Station au contrat de `chain_body` : une barrière du même nom par outil."""
++    return {
++        "number": number,
++        "name": name,
++        "text": f"Station {number} · {name}",
++        "delivered": bool(tools),
++        "soon_text": "" if tools else "Bientôt",
++        "tools": [
++            {"id": tool, "label_text": tool, "available": True, "reason_text": ""} for tool in tools
++        ],
++        "barriers": [
++            {
++                "element_id": f"barrier:{tool}",
++                "label_text": tool,
++                "tools": [tool],
++                "links": [{"kind": "check", "text": tool}],
++                "links_text": f"Checks : {tool}",
++            }
++            for tool in tools
++        ],
++    }
++
++
+ CHAIN = {
+     "label": "Chaîne de livraison",
+     "current": 2,
+@@ -18,10 +43,10 @@ CHAIN = {
+     "boundary_text": "CI | CD",
+     "boundary_after": 3,
+     "stations": [
+-        {"number": 1, "name": "Poste local", "text": "Station 1 · Poste local"},
+-        {"number": 2, "name": "PR et CI", "text": "Station 2 · PR et CI"},
+-        {"number": 3, "name": "Sécurité et qualité", "text": "Station 3 · Sécurité et qualité"},
+-        {"number": 4, "name": "Livraison", "text": "Station 4 · Livraison"},
++        _station(1, "Poste local", "gitleaks"),
++        _station(2, "PR et CI", "pytest"),
++        _station(3, "Sécurité et qualité", "bandit"),
++        _station(4, "Livraison"),
+     ],
+ }
+ 
+@@ -62,7 +87,7 @@ console.log(JSON.stringify({{
+     assert out["bare"]["band"] == 0 and "has-chain-band" not in out["bare"]["cls"]
+     # Le bandeau est la première rangée de la grille de l'espace, avant le panneau et les vues.
+     assert out["mainChildren"] == [out["workspaceClass"]]
+-    assert out["order"][0] == "chain-band" and len(out["order"]) == 3
++    assert out["order"] == ["chain-band", "scenario-panel", "views", "chain-map"]
+     assert out["label"] == "Chaîne de livraison"
+     assert out["items"] == [
+         "Station 1 · Poste local",
+diff --git a/tests/test_chain_map_dom.py b/tests/test_chain_map_dom.py
+new file mode 100644
+index 0000000..b889363
+--- /dev/null
++++ b/tests/test_chain_map_dom.py
+@@ -0,0 +1,298 @@
++# ruff: noqa: E501
++"""Carte de la chaîne (Story 9.2) exécutée sous Node, sur la doublure de DOM de l'espace de travail."""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++
++import pytest
++from test_workspace_dom import NODE, _js
++
++pytestmark = pytest.mark.skipif(NODE is None, reason="Node absent : comportement JS non exécuté")
++
++
++def _tool(tool_id: str, reason: str = "") -> dict:
++    return {"id": tool_id, "label_text": tool_id, "available": not reason, "reason_text": reason}
++
++
++def _barrier(key: str, links_text: str, tools: list[str]) -> dict:
++    return {
++        "element_id": f"barrier:{key}",
++        "label_text": key,
++        "tools": tools,
++        "links": [],
++        "links_text": links_text,
++    }
++
++
++def _station(number: int, tools: list, barriers: list, soon: str = "") -> dict:
++    return {
++        "number": number,
++        "name": f"N{number}",
++        "text": f"Station {number} · N{number}",
++        "delivered": not soon,
++        "soon_text": soon,
++        "tools": tools,
++        "barriers": barriers,
++    }
++
++
++CHAIN = {
++    "label": "Chaîne de livraison",
++    "current": 2,
++    "here_text": "Vous êtes ici",
++    "boundary_text": "CI | CD",
++    "boundary_after": 3,
++    "stations": [
++        _station(
++            1,
++            [_tool("gitleaks", "gitleaks est introuvable"), _tool("ruff")],
++            [_barrier("gitleaks", "Checks : gitleaks", ["gitleaks"])],
++        ),
++        _station(
++            2, [_tool("pytest")], [_barrier("main", "Checks : ruff, pytest", ["ruff", "pytest"])]
++        ),
++        _station(3, [], [_barrier("vide", "", [])]),
++        _station(4, [], [], soon="Bientôt"),
++    ],
++}
++
++SETUP = f"""
++const chain = {json.dumps(CHAIN)};
++const {{ makeEvent }} = await import("@MINIDOM@");
++mountWorkspace(main, {{ title: "Bac", store, storage, chain }});
++const toggle = $(".chain-map-toggle");
++const map = $("#chain-map");
++const views = $(".views");
++const stationButton = (n) => $(`.chain-station[data-station="${{n}}"] button`);
++const state = () => ({{ open: !map.hidden, expanded: toggle.getAttribute("aria-expanded"),
++  inert: views.hasAttribute("inert"), focus: document.activeElement === toggle ? "toggle" : focused() }});
++"""
++
++
++def _run(tmp_path: Path, body: str) -> dict:
++    from test_workspace_dom import MINIDOM
++
++    return _js(tmp_path, SETUP.replace("@MINIDOM@", MINIDOM) + body)
++
++
++def test_ouvrir_fermer_par_le_bouton_et_les_stations(tmp_path: Path) -> None:
++    out = _run(
++        tmp_path,
++        """
++const r = {};
++const layout = () => [shown(), storage.getItem("wds.layout")];
++r.controls = [toggle.getAttribute("aria-controls"), map.id, toggle.textContent, toggle.tagName];
++r.before = state();
++r.layoutBefore = layout();
++toggle.focus(); toggle.click();
++r.open = state();
++r.layoutOpen = layout();
++toggle.focus(); toggle.click();
++r.closed = state();
++stationButton(4).click();
++r.byStation = state();
++r.tabindex = $("#chain-map-title-4").getAttribute("tabindex");
++stationButton(1).click();
++r.other = state();
++press("Escape");
++r.escaped = state();
++r.zoneAfter = map.getAttribute("data-zone");
++console.log(JSON.stringify(r));
++""",
++    )
++    assert out["controls"] == ["chain-map", "chain-map", "Carte ▾", "BUTTON"]
++    assert out["before"] == {"open": False, "expanded": "false", "inert": False, "focus": ""}
++    assert out["open"] == {
++        "open": True,
++        "expanded": "true",
++        "inert": True,
++        "focus": "chain-map-title-2",
++    }
++    assert out["layoutOpen"] == out["layoutBefore"] and out["layoutBefore"][0]
++    assert out["closed"] == {"open": False, "expanded": "false", "inert": False, "focus": "toggle"}
++    assert out["byStation"]["focus"] == "chain-map-title-4" and out["byStation"]["open"]
++    assert out["tabindex"] == "-1"
++    assert out["other"] == {
++        "open": True,
++        "expanded": "true",
++        "inert": True,
++        "focus": "chain-map-title-1",
++    }
++    # Ouverte par une station, Échap rend quand même le focus à « Carte ▾ ».
++    assert out["escaped"] == {"open": False, "expanded": "false", "inert": False, "focus": "toggle"}
++    assert out["zoneAfter"] is None
++
++
++def test_ordre_d_echap_f6_et_menu_volets(tmp_path: Path) -> None:
++    out = _run(
++        tmp_path,
++        """
++const r = {};
++$('[data-pane="code"] [data-action="maximize"]').click();
++toggle.click();
++$("#pane-menu-trigger").click();
++const levels = () => [!map.hidden, !$("#pane-menu-popup").hidden, $(".workspace").dataset.mode];
++r.levels = [levels()];
++for (let i = 0; i < 3; i++) { press("Escape"); r.levels.push(levels()); }
++
++toggle.click();
++const zones = [];
++for (let i = 0; i < 4; i++) {
++  press("F6");
++  const a = document.activeElement;
++  zones.push({ inViews: views.contains(a), inMap: map.contains(a) });
++}
++r.zones = zones;
++
++const box = $('.pane-menu-item[data-pane="remote"] input');
++box.checked = false;
++box.dispatchEvent(makeEvent("change"));
++r.hide = { ...state(), shown: shown() };
++toggle.click();
++box.checked = true;
++box.dispatchEvent(makeEvent("change"));
++r.show = { ...state(), shown: shown() };
++console.log(JSON.stringify(r));
++""",
++    )
++    first, after_map, after_menu, after_max = out["levels"]
++    assert first[:2] == [True, True]
++    assert after_map == [False, True, first[2]]
++    assert after_menu == [False, False, first[2]]
++    assert after_max[2] != first[2]
++    assert not any(zone["inViews"] for zone in out["zones"])
++    assert any(zone["inMap"] for zone in out["zones"])
++    assert out["hide"]["open"] is False and out["hide"]["inert"] is False
++    assert "remote" not in out["hide"]["shown"]
++    assert out["show"]["open"] is False and out["show"]["inert"] is False
++    assert out["show"]["focus"] == "pane-remote-title"
++
++
++def test_contenu_de_la_carte(tmp_path: Path) -> None:
++    out = _run(
++        tmp_path,
++        """
++toggle.click();
++const zones = $$(".chain-map-zone");
++const ids = [...document.querySelectorAll("[id]")].map((n) => n.id);
++console.log(JSON.stringify({
++  regions: zones.map((z) => [z.tagName, document.getElementById(z.getAttribute("aria-labelledby")).textContent]),
++  current: zones.map((z) => z.getAttribute("aria-current")),
++  here: [...map.querySelectorAll(".chain-here")].map((n) => n.textContent),
++  soon: zones.map((z) => [...z.querySelectorAll(".chain-soon")].map((n) => n.textContent)),
++  order: [...map.children].map((c) => c.className),
++  lists: $$(".chain-nodes").every((l) => l.tagName === "UL" && [...l.children].every((c) => c.tagName === "LI")),
++  duplicates: ids.filter((id, i) => ids.indexOf(id) !== i),
++  tools: $$(".chain-tool").map((t) => [t.dataset.tool, t.classList.contains("is-unavailable"), t.textContent]),
++}));
++""",
++    )
++    assert out["regions"] == [["SECTION", f"Station {n} · N{n}"] for n in range(1, 5)]
++    assert out["current"] == [None, "step", None, None]
++    assert out["here"] == ["Vous êtes ici"]
++    assert out["soon"] == [[], [], [], ["Bientôt"]]
++    assert out["order"] == [
++        "chain-map-zone",
++        "chain-map-zone is-current",
++        "chain-map-zone",
++        "chain-boundary",
++        "chain-map-zone",
++    ]
++    assert out["lists"] is True
++    assert out["duplicates"] == []
++    assert out["tools"] == [
++        ["gitleaks", True, "gitleaks Indisponible gitleaks est introuvable"],
++        ["ruff", False, "ruff"],
++        ["pytest", False, "pytest"],
++    ]
++
++
++def test_survol_focus_et_selection_d_une_barriere(tmp_path: Path) -> None:
++    out = _run(
++        tmp_path,
++        """
++toggle.click();
++const [first, main_, empty] = $$(".chain-barrier");
++const view = () => ({
++  links: $$(".chain-links").filter((p) => !p.hidden).map((p) => p.textContent),
++  linked: $$(".chain-tool.is-linked").map((t) => t.dataset.tool),
++  pressed: $$(".chain-barrier").map((b) => b.getAttribute("aria-pressed")),
++});
++const r = { initial: view(), kind: [first.tagName, first.getAttribute("type")],
++  described: document.getElementById(first.getAttribute("aria-describedby")).textContent,
++  empty: [empty.getAttribute("aria-describedby"), $$(".chain-links").length] };
++first.dispatchEvent(makeEvent("mouseenter", { bubbles: false }));
++r.hover = view();
++first.dispatchEvent(makeEvent("mouseleave", { bubbles: false }));
++r.left = view();
++main_.focus();
++r.focus = view();
++$("#chain-map-title-1").focus();
++r.blur = view();
++first.click();
++r.pinned = view();
++main_.click();
++r.replaced = view();
++main_.click();
++r.cleared = view();
++console.log(JSON.stringify(r));
++""",
++    )
++    none = {"links": [], "linked": [], "pressed": ["false", "false", "false"]}
++    assert out["initial"] == none
++    assert out["kind"] == ["BUTTON", "button"]
++    assert out["described"] == "Checks : gitleaks"
++    assert out["empty"] == [None, 2]
++    assert out["hover"] == {**none, "links": ["Checks : gitleaks"], "linked": ["gitleaks"]}
++    assert out["left"] == none
++    assert out["focus"] == {
++        **none,
++        "links": ["Checks : ruff, pytest"],
++        "linked": ["ruff", "pytest"],
++    }
++    assert out["blur"] == none
++    assert out["pinned"] == {
++        "links": ["Checks : gitleaks"],
++        "linked": ["gitleaks"],
++        "pressed": ["true", "false", "false"],
++    }
++    assert out["replaced"] == {
++        "links": ["Checks : ruff, pytest"],
++        "linked": ["ruff", "pytest"],
++        "pressed": ["false", "true", "false"],
++    }
++    assert out["cleared"] == none
++
++
++def test_echap_ferme_le_menu_affichage_sans_fermer_la_carte(tmp_path: Path) -> None:
++    """Vrai `display.js`, initialisé avant l'espace comme dans `main.js` : un niveau par pression."""
++    out = _js(
++        tmp_path,
++        f"""
++const chain = {json.dumps(CHAIN)};
++const {{ el }} = await import("@JS@/dom.js");
++const {{ initDisplayMenu }} = await import("@JS@/display.js");
++document.documentElement = el("html");
++const menu = el("div", "menu", {{ id: "display-menu" }});
++const popup = el("div", "menu-popup", {{ id: "display-popup", hidden: true }});
++popup.append(el("select", "", {{ id: "theme-picker" }}), el("input", "", {{ id: "reduce-motion" }}));
++menu.append(el("button", "", {{ id: "display-trigger" }}), popup);
++$(".site-nav-tools").append(menu);
++initDisplayMenu();
++mountWorkspace(main, {{ title: "Bac", store, storage, chain }});
++$(".chain-map-toggle").click();
++$("#display-trigger").focus();
++$("#display-trigger").click();
++const state = () => [!popup.hidden, !$("#chain-map").hidden, focused()];
++const levels = [state()];
++for (let i = 0; i < 2; i++) {{ press("Escape"); levels.push(state()); }}
++console.log(JSON.stringify(levels));
++""",
++    )
++    assert out == [
++        [True, True, "display-trigger"],
++        [False, True, "display-trigger"],
++        [False, False, "chain-map-toggle"],
++    ]

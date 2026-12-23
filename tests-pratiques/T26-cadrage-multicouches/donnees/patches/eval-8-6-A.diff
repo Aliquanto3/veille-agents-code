@@ -1,0 +1,1897 @@
+diff --git a/src/evaldojo/adapters/db/measure_reader.py b/src/evaldojo/adapters/db/measure_reader.py
+index 2b01624..b5027c5 100644
+--- a/src/evaldojo/adapters/db/measure_reader.py
++++ b/src/evaldojo/adapters/db/measure_reader.py
+@@ -53,6 +53,15 @@ class SqlMeasureReader:
+             _BATCH.c.status == "committed",
+         )
+ 
++    def committed_annotation_batch(self, dataset_id: str, file_sha256: str) -> ImportBatch | None:
++        found = self._batches(
++            _BATCH.c.kind == "annotation",
++            _BATCH.c.dataset_id == dataset_id,
++            _BATCH.c.file_sha256 == file_sha256,
++            _BATCH.c.status == "committed",
++        )
++        return found[-1] if found else None
++
+     def latest_complete_commit(self, campaign_id: str) -> CompleteCommit | None:
+         """Dernier ``bench_commit`` où la campagne est complète, et sa date d'import."""
+         return latest_complete(self._batches(_BATCH.c.campaign_id == campaign_id))
+diff --git a/src/evaldojo/adapters/db/measure_store.py b/src/evaldojo/adapters/db/measure_store.py
+index e06b189..8483851 100644
+--- a/src/evaldojo/adapters/db/measure_store.py
++++ b/src/evaldojo/adapters/db/measure_store.py
+@@ -131,6 +131,41 @@ class SqlMeasureWriter:
+             found.update(self._connection.execute(query).scalars())
+         return frozenset(found)
+ 
++    def existing_annotation_keys(self, dedup_keys: Collection[str]) -> frozenset[str]:
++        found: set[str] = set()
++        wanted = sorted(set(dedup_keys))
++        for start in range(0, len(wanted), _KEY_CHUNK):
++            chunk = wanted[start : start + _KEY_CHUNK]
++            column = schema.annotation.c.dedup_key
++            found.update(
++                self._connection.execute(select(column).where(column.in_(chunk))).scalars()
++            )
++        return frozenset(found)
++
++    def _human_values(
++        self, table: Table, author: str, dataset_id: str, item_keys: Collection[str]
++    ) -> dict[tuple[str, str], frozenset[str]]:
++        found: dict[tuple[str, str], set[str]] = {}
++        wanted = sorted(set(item_keys))
++        for start in range(0, len(wanted), _KEY_CHUNK):
++            chunk = wanted[start : start + _KEY_CHUNK]
++            query = select(table.c.item_key, table.c[author], table.c.value).where(
++                table.c.dataset_id == dataset_id, table.c.item_key.in_(chunk)
++            )
++            for item_key, who, value in self._connection.execute(query):
++                found.setdefault((item_key, who), set()).add(value)
++        return {key: frozenset(values) for key, values in found.items()}
++
++    def label_values(
++        self, dataset_id: str, item_keys: Collection[str]
++    ) -> dict[tuple[str, str], frozenset[str]]:
++        return self._human_values(schema.label, "author", dataset_id, item_keys)
++
++    def annotation_values(
++        self, dataset_id: str, item_keys: Collection[str]
++    ) -> dict[tuple[str, str], frozenset[str]]:
++        return self._human_values(schema.annotation, "annotator_id", dataset_id, item_keys)
++
+     def label_summary(
+         self, dataset_id: str, bench_commit: str, *, excluding_batches: Collection[str] = ()
+     ) -> LabelSummary:
+diff --git a/src/evaldojo/adapters/ingest/annotations.py b/src/evaldojo/adapters/ingest/annotations.py
+new file mode 100644
+index 0000000..cf2589b
+--- /dev/null
++++ b/src/evaldojo/adapters/ingest/annotations.py
+@@ -0,0 +1,288 @@
++"""Analyseur ``ed.annotation/1`` : un tableur CSV UTF-8 ou XLSX (AD-9, AD-19).
++
++Les deux formats sont ramenés aux mêmes cellules texte, puis passent par un seul validateur.
++Un motif de refus ne recopie aucune cellule : une ligne décalée pourrait y mettre la
++``critique``.
++"""
++
++from __future__ import annotations
++
++import csv
++import hashlib
++import io
++import re
++from collections.abc import Mapping
++from datetime import UTC, datetime
++from pathlib import Path
++from typing import Literal
++
++from pydantic import BaseModel, ConfigDict, Field, ValidationError
++
++from evaldojo.adapters.ingest.bench import parse_timestamp
++from evaldojo.adapters.ingest.calibration import parse_labeled_at
++from evaldojo.adapters.ingest.xlsx import XlsxError, read_first_sheet
++from evaldojo.domain.dedup import SEPARATOR
++from evaldojo.domain.measure import Annotation
++from evaldojo.ports.annotation_source import (
++    ANNOTATION_COLUMNS,
++    AnnotationFileError,
++    AnnotationLine,
++    AnnotationsRead,
++)
++
++ANNOTATION_SCHEMA = "ed.annotation/1"
++EXTENSIONS = (".csv", ".xlsx")
++NO_DATA = "aucune ligne de données"
++OUT_OF_COLUMNS = (
++    "cellule non vide hors des 7 colonnes (séparateur non protégé par des guillemets ?)"
++)
++_NAME_LIMIT = 40
++_DAY = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
++_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T.+", re.ASCII)
++
++Rows = list[tuple[int, dict[int, str]]]
++
++
++class AnnotationRowV1(BaseModel):
++    """Une ligne ``ed.annotation/1`` ; une cellule vide vaut ``None``."""
++
++    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
++
++    item_id: str = Field(min_length=1)
++    annotator_id: str = Field(min_length=1)
++    label: Literal["true", "false", "undecidable"]
++    critique: str | None
++    rubric_version: str | None
++    annotated_at: str | None
++    blind: Literal["true", "false"] | None
++
++
++ANNOTATION_ROW_MODELS: Mapping[str, type[AnnotationRowV1]] = {ANNOTATION_SCHEMA: AnnotationRowV1}
++
++_FIELD_REASONS = {
++    "item_id": "item_id absent",
++    "annotator_id": "annotator_id absent",
++    "label": "label hors de true, false, undecidable",
++    "blind": "blind hors de true, false",
++}
++
++
++class _UnreadableError(ValueError):
++    """Contenu illisible : le fichier entier est refusé."""
++
++
++def _parse_annotated_at(text: str) -> datetime:
++    """Jour ISO (minuit UTC) ou horodatage ISO avec fuseau, converti en UTC (AD-8)."""
++    try:
++        if _DAY.fullmatch(text):
++            return parse_labeled_at(text)
++        if _TIMESTAMP.fullmatch(text):
++            return parse_timestamp(text, "annotated_at").astimezone(UTC)
++    except ValueError, OverflowError:
++        pass
++    raise ValueError("annotated_at invalide : attendu AAAA-MM-JJ ou un horodatage ISO avec fuseau")
++
++
++# --- Lecteurs ------------------------------------------------------------------------------
++
++
++def _csv_header(text: str, delimiter: str) -> list[str] | None:
++    try:
++        reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
++        return next(reader, [])
++    except csv.Error:
++        return None
++
++
++def _delimiter(text: str) -> str:
++    """``,``, ou ``;`` si l'en-tête ne correspond aux colonnes qu'avec lui ; à défaut, celui
++    qui retrouve le plus de colonnes attendues."""
++    headers = {delimiter: _csv_header(text, delimiter) for delimiter in (",", ";")}
++    for delimiter, header in headers.items():
++        if header is not None and sorted(_trimmed(header)) == sorted(ANNOTATION_COLUMNS):
++            return delimiter
++    return max(
++        headers,
++        key=lambda d: -1 if headers[d] is None else len(set(headers[d]) & set(ANNOTATION_COLUMNS)),
++    )
++
++
++def _csv_rows(content: bytes) -> Rows:
++    try:
++        text = content.decode("utf-8-sig")
++    except UnicodeDecodeError:
++        raise _UnreadableError("le fichier n'est pas en UTF-8") from None
++    reader = csv.reader(io.StringIO(text, newline=""), delimiter=_delimiter(text), strict=True)
++    rows: Rows = []
++    try:
++        for number, record in enumerate(reader, start=1):
++            rows.append((number, dict(enumerate(record))))
++    except csv.Error:
++        raise _UnreadableError(
++            f"CSV illisible à la ligne {len(rows) + 1} (guillemets mal fermés ?)"
++        ) from None
++    return rows
++
++
++def _xlsx_rows(content: bytes) -> tuple[Rows, tuple[str, ...]]:
++    try:
++        sheet = read_first_sheet(content)
++    except XlsxError as error:
++        raise _UnreadableError(f"XLSX illisible ({error})") from None
++    warnings: tuple[str, ...] = ()
++    if sheet.other_sheets:
++        warnings = (
++            f"seule la première feuille « {sheet.name} » est lue ; "
++            f"{sheet.other_sheets} autre(s) feuille(s) ignorée(s)",
++        )
++    return list(sheet.rows), warnings
++
++
++# --- Validation ----------------------------------------------------------------------------
++
++
++def _trimmed(header: list[str]) -> list[str]:
++    """En-têtes sans les cellules vides de fin de ligne."""
++    names = list(header)
++    while names and not names[-1].strip():
++        names.pop()
++    return names
++
++
++def _header(rows: Rows) -> list[str]:
++    cells = rows[0][1] if rows and rows[0][0] == 1 else {}
++    width = max((column + 1 for column, text in cells.items() if text.strip()), default=0)
++    return [cells.get(column, "") for column in range(width)]
++
++
++def _header_failure(names: list[str]) -> str | None:
++    missing = [column for column in ANNOTATION_COLUMNS if column not in names]
++    extra: list[str] = []
++    seen: set[str] = set()
++    for name in names:
++        if name not in ANNOTATION_COLUMNS or name in seen:
++            extra.append(name)
++        seen.add(name)
++    if not missing and not extra:
++        return None
++    parts = []
++    if missing:
++        parts.append(f"colonnes manquantes : {', '.join(missing)}")
++    if extra:
++        # Sans aucune colonne reconnue, la première ligne est peut-être une ligne de données.
++        if len(missing) == len(ANNOTATION_COLUMNS):
++            parts.append(
++                f"colonnes en trop : {len(extra)} (noms non recopiés, aucun en-tête reconnu)"
++            )
++        else:
++            shown = ", ".join(
++                f"« {name[:_NAME_LIMIT]} »" if name.strip() else "(sans nom)" for name in extra
++            )
++            parts.append(f"colonnes en trop : {shown}")
++    return f"en-têtes différents d'{ANNOTATION_SCHEMA} ; {' ; '.join(parts)}"
++
++
++def _annotation(cells: dict[str, str], dataset_id: str, import_batch_id: str) -> Annotation:
++    """Annotation d'une ligne ; ``ValueError`` porte le motif du refus."""
++    values: dict[str, str | None] = {
++        name: text if text.strip() else None for name, text in cells.items()
++    }
++    try:
++        row = ANNOTATION_ROW_MODELS[ANNOTATION_SCHEMA].model_validate(values, strict=True)
++    except ValidationError as error:
++        reasons = []
++        for detail in error.errors(include_url=False):
++            name = str(detail["loc"][0])
++            absent = values[name] is None
++            reasons.append("label absent" if name == "label" and absent else _FIELD_REASONS[name])
++        raise ValueError("; ".join(reasons)) from None
++    critique = row.critique
++    if critique is not None:
++        critique = critique.replace("\r\n", "\n").replace("\r", "\n")
++    return Annotation(
++        dataset_id=dataset_id,
++        item_key=row.item_id,
++        annotator_id=row.annotator_id,
++        value=row.label,
++        critique=critique,
++        rubric_version=row.rubric_version,
++        annotated_at=None if row.annotated_at is None else _parse_annotated_at(row.annotated_at),
++        blind=None if row.blind is None else row.blind == "true",
++        import_batch_id=import_batch_id,
++    )
++
++
++class AnnotationFile:
++    """Un fichier d'annotations pour un ``dataset`` (``AnnotationSource``)."""
++
++    def __init__(self, path: Path, dataset_id: str) -> None:
++        if not dataset_id.strip() or SEPARATOR in dataset_id:
++            raise AnnotationFileError(f"--dataset invalide : {dataset_id!r}")
++        if path.suffix.lower() not in EXTENSIONS:
++            raise AnnotationFileError(f"Extension non gérée (.csv ou .xlsx attendu) : {path.name}")
++        self.path = path
++        self.dataset_id = dataset_id
++
++    def _content(self) -> bytes:
++        try:
++            return self.path.read_bytes()
++        except FileNotFoundError:
++            raise AnnotationFileError(f"Fichier introuvable : {self.path}") from None
++        except OSError as error:
++            raise AnnotationFileError(f"Fichier illisible : {self.path} ({error})") from None
++
++    def read_annotations(self, *, import_batch_id: str) -> AnnotationsRead:
++        content = self._content()
++        base = {
++            # Un nom de fichier non UTF-8 (POSIX) ne doit pas faire échouer l'écriture.
++            "relative_path": self.path.name.encode("utf-8", "replace").decode("utf-8"),
++            "file_sha256": hashlib.sha256(content).hexdigest(),
++        }
++        warnings: tuple[str, ...] = ()
++        try:
++            if self.path.suffix.lower() == ".csv":
++                rows = _csv_rows(content)
++            else:
++                rows, warnings = _xlsx_rows(content)
++        except _UnreadableError as error:
++            return AnnotationsRead(**base, failure=str(error))
++
++        data = [(n, cells) for n, cells in rows if n > 1 and any(t.strip() for t in cells.values())]
++        names = _header(rows)
++        failure = _header_failure(names) if names or data else NO_DATA
++        if failure is None and not data:
++            failure = NO_DATA
++        if failure is not None:
++            return AnnotationsRead(**base, lines=len(data), warnings=warnings, failure=failure)
++
++        annotations: list[AnnotationLine] = []
++        refusals: list[tuple[int, str]] = []
++        seen: dict[str, int] = {}
++        for number, cells in data:
++            if any(column >= len(names) and text.strip() for column, text in cells.items()):
++                refusals.append((number, OUT_OF_COLUMNS))
++                continue
++            named = {name: cells.get(column, "") for column, name in enumerate(names)}
++            try:
++                annotation = _annotation(named, self.dataset_id, import_batch_id)
++            except ValueError as error:
++                refusals.append((number, str(error)))
++                continue
++            try:
++                key = annotation.dedup_key
++            except ValueError:
++                reason = f"annotator_id ou rubric_version contient « {SEPARATOR} »"
++                refusals.append((number, reason))
++                continue
++            if key in seen:
++                refusals.append((number, f"doublon dans le fichier (première : ligne {seen[key]})"))
++                continue
++            seen[key] = number
++            annotations.append(AnnotationLine(line=number, annotation=annotation))
++        return AnnotationsRead(
++            **base,
++            lines=len(data),
++            annotations=tuple(annotations),
++            refusals=tuple(refusals),
++            warnings=warnings,
++        )
+diff --git a/src/evaldojo/adapters/ingest/xlsx.py b/src/evaldojo/adapters/ingest/xlsx.py
+new file mode 100644
+index 0000000..b04058e
+--- /dev/null
++++ b/src/evaldojo/adapters/ingest/xlsx.py
+@@ -0,0 +1,246 @@
++"""Lecteur XLSX en bibliothèque standard : la première feuille, en cellules texte.
++
++Une ligne est rendue comme ``(numéro, {colonne: texte})``, colonnes comptées depuis 0. Les
++éléments XML sont reconnus à leur nom local, quel que soit l'espace de noms.
++"""
++
++from __future__ import annotations
++
++import io
++import math
++import posixpath
++import re
++import zipfile
++import zlib
++from collections.abc import Iterator
++from dataclasses import dataclass
++from datetime import datetime, timedelta
++from xml.etree import ElementTree
++
++_DAY_MS = 86_400_000
++_MAX_COLUMNS = 16_384
++# Seules compressions d'un classeur ; les autres lèvent leurs propres exceptions.
++_COMPRESSIONS = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
++# Formats de nombre intégrés qui désignent une date ou une heure.
++_BUILTIN_DATE_FORMATS = frozenset({*range(14, 23), *range(27, 37), *range(45, 48), *range(50, 59)})
++# Littéraux d'un format : texte entre guillemets, caractère échappé, [couleur] ou [locale].
++_FORMAT_LITERALS = re.compile(r'"[^"]*"|\\.|[_*].|\[[^\]]*\]')
++_ESCAPED = re.compile(r"_x([0-9A-Fa-f]{4})_")
++
++
++class XlsxError(ValueError):
++    """Classeur illisible."""
++
++
++@dataclass(frozen=True)
++class Sheet:
++    name: str
++    rows: tuple[tuple[int, dict[int, str]], ...]
++    other_sheets: int
++
++
++def _local(name: str) -> str:
++    return name.rsplit("}", 1)[-1]
++
++
++def _children(element: ElementTree.Element, name: str) -> Iterator[ElementTree.Element]:
++    return (child for child in element if _local(child.tag) == name)
++
++
++def _descendants(element: ElementTree.Element, name: str) -> Iterator[ElementTree.Element]:
++    return (child for child in element.iter() if _local(child.tag) == name)
++
++
++def _xml(archive: zipfile.ZipFile, path: str) -> ElementTree.Element:
++    entry = archive.getinfo(path)
++    if entry.compress_type not in _COMPRESSIONS:
++        raise XlsxError("compression non gérée")
++    return ElementTree.fromstring(archive.read(entry))
++
++
++def _unescape(text: str) -> str:
++    """``_x000D_`` et semblables, écrits par Excel ; un substitut isolé reste tel quel."""
++
++    def character(match: re.Match[str]) -> str:
++        code = int(match[1], 16)
++        return match[0] if 0xD800 <= code <= 0xDFFF else chr(code)
++
++    return _ESCAPED.sub(character, text)
++
++
++def _rich_text(element: ElementTree.Element) -> str:
++    """``<t>`` direct et fragments ``<r><t>`` ; les annotations phonétiques sont écartées."""
++    parts = []
++    for child in element:
++        if _local(child.tag) == "t":
++            parts.append(child.text or "")
++        elif _local(child.tag) == "r":
++            parts.extend(t.text or "" for t in _children(child, "t"))
++    return _unescape("".join(parts))
++
++
++def _is_date_format(format_id: int, code: str | None) -> bool:
++    if code is None:
++        return format_id in _BUILTIN_DATE_FORMATS
++    bare = _FORMAT_LITERALS.sub("", code).split(";")[0]
++    return any(letter in "ymdhs" for letter in bare.lower())
++
++
++def _date_styles(styles: ElementTree.Element) -> frozenset[int]:
++    """Indices de style de cellule dont le format est une date."""
++    codes = {
++        int(fmt.get("numFmtId", "")): fmt.get("formatCode", "")
++        for fmt in _descendants(styles, "numFmt")
++    }
++    found: set[int] = set()
++    for cell_formats in _children(styles, "cellXfs"):
++        for index, xf in enumerate(_children(cell_formats, "xf")):
++            format_id = int(xf.get("numFmtId", "0"))
++            if _is_date_format(format_id, codes.get(format_id)):
++                found.add(index)
++    return frozenset(found)
++
++
++def _date_text(serial: float, date1904: bool) -> str:
++    if date1904:
++        epoch = datetime(1904, 1, 1)
++    else:
++        # Excel compte un 29 février 1900 qui n'existe pas.
++        epoch = datetime(1899, 12, 30) if serial >= 61 else datetime(1899, 12, 31)
++    milliseconds = round(serial * _DAY_MS)
++    moment = epoch + timedelta(milliseconds=milliseconds)
++    if milliseconds % _DAY_MS == 0:
++        return moment.date().isoformat()
++    return moment.isoformat()
++
++
++def _number_text(raw: str, is_date: bool, date1904: bool) -> str:
++    number = float(raw)
++    if not math.isfinite(number):
++        return raw
++    if is_date and number >= 0:
++        try:
++            return _date_text(number, date1904)
++        except OverflowError:
++            pass
++    if raw.isdigit():
++        return str(int(raw))
++    return str(int(number)) if number.is_integer() else repr(number)
++
++
++def _cell_text(
++    cell: ElementTree.Element,
++    shared: list[str],
++    date_styles: frozenset[int],
++    date1904: bool,
++) -> str:
++    kind = cell.get("t", "n")
++    if kind == "inlineStr":
++        return "".join(_rich_text(inline) for inline in _children(cell, "is"))
++    value = next(_children(cell, "v"), None)
++    raw = "" if value is None else value.text or ""
++    if not raw:
++        return ""
++    if kind == "s":
++        index = int(raw)
++        if index < 0:
++            raise XlsxError("indice de texte partagé négatif")
++        return shared[index]
++    if kind == "b":
++        return {"1": "true", "0": "false"}.get(raw, raw)
++    if kind == "str":
++        return _unescape(raw)
++    if kind == "d":
++        return re.sub(r"T00:00:00(\.0+)?$", "", raw)
++    if kind == "e":
++        return raw
++    return _number_text(raw, int(cell.get("s", "0")) in date_styles, date1904)
++
++
++def _column(reference: str) -> int:
++    """``"C12"`` → 2."""
++    number = 0
++    for letter in reference:
++        if not "A" <= letter <= "Z":
++            break
++        number = number * 26 + ord(letter) - ord("A") + 1
++    if not 0 < number <= _MAX_COLUMNS:
++        raise XlsxError(f"référence de cellule invalide : {reference[:20]!r}")
++    return number - 1
++
++
++def _rows(
++    sheet: ElementTree.Element,
++    shared: list[str],
++    date_styles: frozenset[int],
++    date1904: bool,
++) -> Iterator[tuple[int, dict[int, str]]]:
++    number = 0
++    for data in _children(sheet, "sheetData"):
++        for row in _children(data, "row"):
++            previous, number = number, int(row.get("r") or number + 1)
++            if number <= previous:
++                raise XlsxError("numéros de ligne non croissants")
++            cells: dict[int, str] = {}
++            column = -1
++            for cell in _children(row, "c"):
++                reference = cell.get("r")
++                column = column + 1 if reference is None else _column(reference)
++                cells[column] = _cell_text(cell, shared, date_styles, date1904)
++            yield number, cells
++
++
++def _read(archive: zipfile.ZipFile) -> Sheet:
++    workbook = _xml(archive, "xl/workbook.xml")
++    targets: dict[str, str] = {}
++    by_type: dict[str, str] = {}
++    for relation in _xml(archive, "xl/_rels/workbook.xml.rels"):
++        target = relation.get("Target", "")
++        path = target.lstrip("/") if target.startswith("/") else posixpath.join("xl", target)
++        targets[relation.get("Id", "")] = posixpath.normpath(path)
++        by_type[_local(relation.get("Type", "").replace("/", "}"))] = posixpath.normpath(path)
++
++    sheets = list(_descendants(workbook, "sheet"))
++    if not sheets:
++        raise XlsxError("classeur sans feuille")
++    relation_id = next(value for key, value in sheets[0].attrib.items() if key.endswith("}id"))
++
++    shared: list[str] = []
++    if "sharedStrings" in by_type:
++        strings = _xml(archive, by_type["sharedStrings"])
++        shared = [_rich_text(item) for item in _children(strings, "si")]
++    date_styles: frozenset[int] = frozenset()
++    if "styles" in by_type:
++        date_styles = _date_styles(_xml(archive, by_type["styles"]))
++    date1904 = any(
++        properties.get("date1904") in {"1", "true"}
++        for properties in _children(workbook, "workbookPr")
++    )
++    sheet = _xml(archive, targets[relation_id])
++    return Sheet(
++        name=sheets[0].get("name", ""),
++        rows=tuple(_rows(sheet, shared, date_styles, date1904)),
++        other_sheets=len(sheets) - 1,
++    )
++
++
++def read_first_sheet(content: bytes) -> Sheet:
++    """Première feuille du classeur ; ``XlsxError`` s'il est illisible."""
++    try:
++        with zipfile.ZipFile(io.BytesIO(content)) as archive:
++            return _read(archive)
++    except XlsxError:
++        raise
++    except (
++        zipfile.BadZipFile,
++        zlib.error,
++        ElementTree.ParseError,
++        ArithmeticError,
++        LookupError,
++        StopIteration,
++        ValueError,
++        EOFError,
++        OSError,
++        RuntimeError,  # archive chiffrée
++    ) as error:
++        raise XlsxError(type(error).__name__) from error
+diff --git a/src/evaldojo/app/ingest/annotations.py b/src/evaldojo/app/ingest/annotations.py
+new file mode 100644
+index 0000000..1b4cd54
+--- /dev/null
++++ b/src/evaldojo/app/ingest/annotations.py
+@@ -0,0 +1,153 @@
++"""Import d'un fichier d'annotations tenu dans un tableur (CAP-8, AD-6, AD-9, AD-19).
++
++Un fichier forme un lot, écrit en une transaction : les lignes dont l'item manque, déjà
++importées ou contraires à une étiquette du même auteur sont refusées avec leur motif. Un
++fichier relancé qui n'apporte aucune ligne nouvelle est ignoré, sans lot.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import Literal
++
++from evaldojo.domain.ids import new_id
++from evaldojo.domain.measure import Annotator, ImportBatch
++from evaldojo.ports.annotation_source import AnnotationLine, AnnotationSource, AnnotationsRead
++from evaldojo.ports.measure_reader import MeasureReader
++from evaldojo.ports.measure_store import MeasureConflictError, MeasureSession, MeasureWriter
++
++ALREADY_IMPORTED = "déjà importée"
++NOTHING_NEW = "aucune nouvelle annotation"
++
++
++@dataclass(frozen=True, kw_only=True)
++class AnnotationsReport:
++    """Compte rendu d'un fichier d'annotations."""
++
++    file: str
++    status: Literal["committed", "failed", "ignored"]
++    accepted: int = 0
++    refused: int = 0
++    reasons: tuple[str, ...] = ()
++    warnings: tuple[str, ...] = ()
++    batch_id: str | None = None
++    message: str | None = None
++
++
++def _plan(
++    writer: MeasureWriter, read: AnnotationsRead, dataset_id: str
++) -> tuple[list[AnnotationLine], tuple[str, ...]]:
++    """Annotations à écrire et motifs ``ligne N : …`` de toutes les lignes refusées."""
++    item_keys = [line.annotation.item_key for line in read.annotations]
++    present = writer.existing_item_keys(dataset_id, item_keys)
++    known = writer.existing_annotation_keys(
++        [line.annotation.dedup_key for line in read.annotations]
++    )
++    labelled = writer.label_values(dataset_id, item_keys)
++    new: list[AnnotationLine] = []
++    refusals = list(read.refusals)
++    for line in read.annotations:
++        annotation = line.annotation
++        others = labelled.get((annotation.item_key, annotation.annotator_id), frozenset())
++        others -= {annotation.value}
++        if annotation.item_key not in present:
++            refusals.append((line.line, f"item absent du dataset « {dataset_id} »"))
++        elif annotation.dedup_key in known:
++            refusals.append((line.line, ALREADY_IMPORTED))
++        elif others:
++            refusals.append(
++                (
++                    line.line,
++                    f"incohérence : label donne « {', '.join(sorted(others))} » pour cet auteur "
++                    f"et cet item, la ligne donne « {annotation.value} »",
++                )
++            )
++        else:
++            new.append(line)
++    return new, tuple(f"ligne {number} : {reason}" for number, reason in sorted(refusals))
++
++
++def _failed(
++    session: MeasureSession,
++    read: AnnotationsRead,
++    dataset_id: str,
++    batch_id: str,
++    reason: str,
++) -> AnnotationsReport:
++    batch = ImportBatch(
++        id=batch_id,
++        kind="annotation",
++        dataset_id=dataset_id,
++        relative_path=read.relative_path,
++        file_sha256=read.file_sha256,
++        status="failed",
++        refused=read.lines,
++        reasons=(reason,),
++        warnings=read.warnings,
++    )
++    with session.transaction() as writer:
++        writer.add_import_batch(batch)
++    return AnnotationsReport(
++        file=read.relative_path,
++        status="failed",
++        refused=read.lines,
++        reasons=batch.reasons,
++        warnings=read.warnings,
++        batch_id=batch_id,
++    )
++
++
++def import_annotations(
++    source: AnnotationSource,
++    session: MeasureSession,
++    reader: MeasureReader,
++    *,
++    dataset_id: str,
++) -> AnnotationsReport:
++    batch_id = new_id()
++    read = source.read_annotations(import_batch_id=batch_id)
++    if read.failure is not None:
++        return _failed(session, read, dataset_id, batch_id, read.failure)
++    seen_before = reader.committed_annotation_batch(dataset_id, read.file_sha256) is not None
++    try:
++        with session.transaction() as writer:
++            new, reasons = _plan(writer, read, dataset_id)
++            if seen_before and not new:
++                return AnnotationsReport(
++                    file=read.relative_path,
++                    status="ignored",
++                    refused=len(reasons),
++                    reasons=reasons,
++                    warnings=read.warnings,
++                    message=NOTHING_NEW,
++                )
++            batch = ImportBatch(
++                id=batch_id,
++                kind="annotation",
++                dataset_id=dataset_id,
++                relative_path=read.relative_path,
++                file_sha256=read.file_sha256,
++                status="committed",
++                accepted=len(new),
++                refused=len(reasons),
++                reasons=reasons,
++                warnings=read.warnings,
++            )
++            writer.add_import_batch(batch)
++            writer.add_annotators(
++                Annotator(id=author)
++                for author in sorted({line.annotation.annotator_id for line in new})
++            )
++            writer.add_annotations(line.annotation for line in new)
++    except MeasureConflictError as error:
++        reason = f"écriture refusée par la base, lot annulé : {error}"
++        return _failed(session, read, dataset_id, batch_id, reason)
++    return AnnotationsReport(
++        file=read.relative_path,
++        status="committed",
++        accepted=batch.accepted,
++        refused=batch.refused,
++        reasons=reasons,
++        warnings=read.warnings,
++        batch_id=batch_id,
++    )
+diff --git a/src/evaldojo/app/ingest/calibration.py b/src/evaldojo/app/ingest/calibration.py
+index 2bf862c..d1fb0d1 100644
+--- a/src/evaldojo/app/ingest/calibration.py
++++ b/src/evaldojo/app/ingest/calibration.py
+@@ -37,6 +37,7 @@ from evaldojo.ports.measure_store import MeasureConflictError, MeasureSession, M
+ MIN_LABELS_PER_CLASS = 30
+ MIN_ANNOTATORS = 3
+ NO_ITEM_REASON = "item absent : aucune ligne de jugement importée pour cette key"
++CONFLICT_REASON = "incohérence : annotation donne « {} » pour cet auteur et cet item, pas « {} »"
+ ABSENT_FILE = "fichier absent"
+ ALREADY_IMPORTED = "aucune nouvelle étiquette"
+ 
+@@ -152,15 +153,27 @@ def _plan_labels(
+     no_item = [
+         (line.line, NO_ITEM_REASON) for line in read.labels if line.label.item_key not in present
+     ]
+-    refusals = tuple(
+-        f"ligne {number} : {reason}" for number, reason in sorted((*read.refusals, *no_item))
+-    )
+     known = (
+         frozenset()
+         if replaced
+         else writer.existing_label_keys([line.label.dedup_key for line in kept])
+     )
+-    new = [line for line in kept if line.label.dedup_key not in known]
++    unknown = [line for line in kept if line.label.dedup_key not in known]
++    # AD-6 : une étiquette ne contredit pas une annotation du même auteur.
++    annotated = writer.annotation_values(campaign_id, [line.label.item_key for line in unknown])
++    new, conflicts = [], []
++    for line in unknown:
++        label = line.label
++        others = annotated.get((label.item_key, label.author), frozenset()) - {label.value}
++        if others:
++            reason = CONFLICT_REASON.format(", ".join(sorted(others)), label.value)
++            conflicts.append((line.line, reason))
++        else:
++            new.append(line)
++    refusals = tuple(
++        f"ligne {number} : {reason}"
++        for number, reason in sorted((*read.refusals, *no_item, *conflicts))
++    )
+     before = writer.label_summary(
+         campaign_id, bench_commit, excluding_batches=[batch.id for batch in replaced]
+     )
+@@ -170,7 +183,9 @@ def _plan_labels(
+         before.negatives + sum(line.label.value == "false" for line in new),
+         len(authors),
+     )
+-    return _LabelPlan(new=new, already=len(kept) - len(new), refusals=refusals, protocol=protocol)
++    return _LabelPlan(
++        new=new, already=len(kept) - len(unknown), refusals=refusals, protocol=protocol
++    )
+ 
+ 
+ def import_labels(
+diff --git a/src/evaldojo/cli.py b/src/evaldojo/cli.py
+index 6cf37b2..cac2472 100644
+--- a/src/evaldojo/cli.py
++++ b/src/evaldojo/cli.py
+@@ -20,9 +20,11 @@ from evaldojo.adapters.db.engine import create_db_engine
+ from evaldojo.adapters.db.measure_reader import SqlMeasureReader
+ from evaldojo.adapters.db.measure_store import SqlMeasureSession
+ from evaldojo.adapters.db.migrations import MigrationsNotFoundError, upgrade_to_head
++from evaldojo.adapters.ingest.annotations import AnnotationFile
+ from evaldojo.adapters.ingest.bench import BenchDirectory
+ from evaldojo.adapters.ingest.calibration import CalibrationFiles
+ from evaldojo.adapters.ingest.git_repo import GitAncestry
++from evaldojo.app.ingest.annotations import AnnotationsReport, import_annotations
+ from evaldojo.app.ingest.bench import FolderReport, import_bench_judgments, retry_judgment_batch
+ from evaldojo.app.ingest.calibration import (
+     CalibrationFileReport,
+@@ -31,6 +33,7 @@ from evaldojo.app.ingest.calibration import (
+ )
+ from evaldojo.app.ingest.reimport import RetryError, batch_to_retry
+ from evaldojo.domain.import_batches import is_calibration_report_path, is_labels_path
++from evaldojo.ports.annotation_source import AnnotationFileError
+ from evaldojo.ports.bench_source import BenchDataError
+ from evaldojo.settings import Settings
+ from evaldojo.web.app import DatabaseNotReadyError, create_app, ensure_database_ready
+@@ -173,6 +176,40 @@ def cmd_import_bench(args: argparse.Namespace, settings: Settings) -> int:
+     return 1 if failing else 0
+ 
+ 
++def _print_annotations_report(report: AnnotationsReport) -> None:
++    line = f"{report.file} : {_STATUS_LABELS[report.status]}"
++    if report.message is not None:
++        line += f" ({report.message})"
++    _print(f"{line}, {report.accepted} acceptée(s), {report.refused} refusée(s)")
++    for reason in report.reasons:
++        _print(f"  refus : {reason}")
++    for warning in report.warnings:
++        _print(f"  avertissement : {warning}")
++
++
++def cmd_import_annotations(args: argparse.Namespace, settings: Settings) -> int:
++    try:
++        ensure_database_ready(settings)
++    except DatabaseNotReadyError as error:
++        _error(str(error))
++        return 1
++    engine = create_db_engine(settings.database_path)
++    try:
++        report = import_annotations(
++            AnnotationFile(args.file, args.dataset),
++            SqlMeasureSession(engine),
++            SqlMeasureReader(engine),
++            dataset_id=args.dataset,
++        )
++    except AnnotationFileError as error:
++        _error(str(error))
++        return 1
++    finally:
++        engine.dispose()
++    _print_annotations_report(report)
++    return 1 if report.status in _FAILING else 0
++
++
+ def cmd_import_retry(args: argparse.Namespace, settings: Settings) -> int:
+     """``import --retry <lot>`` : rejoue le fichier corrigé d'un lot ``failed`` (AD-9)."""
+     if args.retry_data is None:
+@@ -215,7 +252,7 @@ def cmd_import_retry(args: argparse.Namespace, settings: Settings) -> int:
+ 
+ 
+ def _add_import_commands(subparsers: argparse._SubParsersAction) -> None:
+-    """Sous-commandes d'import : ``bench`` (8.3), ``annotations`` à venir (8.6)."""
++    """Sous-commandes d'import : ``bench`` (8.3) et ``annotations`` (8.6)."""
+     bench = subparsers.add_parser(
+         "bench", help="importe les jugements d'une campagne du banc (rôle A)"
+     )
+@@ -242,6 +279,17 @@ def _add_import_commands(subparsers: argparse._SubParsersAction) -> None:
+     )
+     bench.set_defaults(handler=cmd_import_bench)
+ 
++    annotations = subparsers.add_parser(
++        "annotations",
++        help="importe les annotations d'un tableur (ed.annotation/1)",
++        allow_abbrev=False,  # --data ne doit pas valoir --dataset (AD-19)
++    )
++    annotations.add_argument("--dataset", required=True, help="dataset des items annotés")
++    annotations.add_argument(
++        "--file", required=True, type=Path, help="fichier CSV UTF-8 ou XLSX à importer"
++    )
++    annotations.set_defaults(handler=cmd_import_annotations)
++
+ 
+ def build_parser() -> argparse.ArgumentParser:
+     parser = argparse.ArgumentParser(
+diff --git a/src/evaldojo/ports/annotation_source.py b/src/evaldojo/ports/annotation_source.py
+new file mode 100644
+index 0000000..728f0d4
+--- /dev/null
++++ b/src/evaldojo/ports/annotation_source.py
+@@ -0,0 +1,57 @@
++"""Port de lecture d'un fichier d'annotations ``ed.annotation/1``, appelé par ``app.ingest``.
++
++L'adaptateur lit le CSV ou le XLSX et ne rend que des enregistrements du domaine ;
++``app.ingest`` confronte les lignes à la base et décide du lot (AD-9).
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import Protocol
++
++from evaldojo.domain.measure import Annotation
++
++ANNOTATION_COLUMNS: tuple[str, ...] = (
++    "item_id",
++    "annotator_id",
++    "label",
++    "critique",
++    "rubric_version",
++    "annotated_at",
++    "blind",
++)
++
++
++class AnnotationFileError(Exception):
++    """Fichier ou ``--dataset`` inutilisable : rien n'est écrit, pas même un lot."""
++
++
++@dataclass(frozen=True, kw_only=True)
++class AnnotationLine:
++    """Annotation lue à la ligne ``line`` du tableur (en-tête = 1)."""
++
++    line: int
++    annotation: Annotation
++
++
++@dataclass(frozen=True, kw_only=True)
++class AnnotationsRead:
++    """Contenu lu du fichier, ou motif de refus du fichier entier (``failure``).
++
++    ``lines`` compte les lignes de données non vides ; ``refusals`` porte ``(ligne, motif)``
++    de chaque ligne refusée à la lecture.
++    """
++
++    relative_path: str
++    file_sha256: str
++    lines: int = 0
++    annotations: tuple[AnnotationLine, ...] = ()
++    refusals: tuple[tuple[int, str], ...] = ()
++    warnings: tuple[str, ...] = ()
++    failure: str | None = None
++
++
++class AnnotationSource(Protocol):
++    def read_annotations(self, *, import_batch_id: str) -> AnnotationsRead:
++        """Lève ``AnnotationFileError`` si le fichier est inutilisable."""
++        ...
+diff --git a/src/evaldojo/ports/measure_reader.py b/src/evaldojo/ports/measure_reader.py
+index fc97918..0b2d1ab 100644
+--- a/src/evaldojo/ports/measure_reader.py
++++ b/src/evaldojo/ports/measure_reader.py
+@@ -30,6 +30,10 @@ class MeasureReader(Protocol):
+         (plusieurs pour ``labels.jsonl`` relu après l'arrivée d'items, story 8.4)."""
+         ...
+ 
++    def committed_annotation_batch(self, dataset_id: str, file_sha256: str) -> ImportBatch | None:
++        """Le dernier lot d'annotations ``committed`` de ce contenu pour ce ``dataset``."""
++        ...
++
+     def latest_complete_commit(self, campaign_id: str) -> CompleteCommit | None:
+         """Le dernier commit importé où la campagne est complète, avec sa date d'import ;
+         ``None`` si aucun ne l'est."""
+diff --git a/src/evaldojo/ports/measure_store.py b/src/evaldojo/ports/measure_store.py
+index 9940b3e..78a3b95 100644
+--- a/src/evaldojo/ports/measure_store.py
++++ b/src/evaldojo/ports/measure_store.py
+@@ -70,6 +70,23 @@ class MeasureWriter(Protocol):
+         """Parmi ``dedup_keys``, celles d'une étiquette déjà stockée (lecture)."""
+         ...
+ 
++    def existing_annotation_keys(self, dedup_keys: Collection[str]) -> frozenset[str]:
++        """Parmi ``dedup_keys``, celles d'une annotation déjà stockée (lecture)."""
++        ...
++
++    def label_values(
++        self, dataset_id: str, item_keys: Collection[str]
++    ) -> dict[tuple[str, str], frozenset[str]]:
++        """Valeurs de ``label`` par ``(item_key, auteur)``, tous commits confondus, pour les
++        ``item_keys`` de ``dataset_id`` (lecture)."""
++        ...
++
++    def annotation_values(
++        self, dataset_id: str, item_keys: Collection[str]
++    ) -> dict[tuple[str, str], frozenset[str]]:
++        """Comme ``label_values``, pour ``annotation``, toutes grilles confondues (lecture)."""
++        ...
++
+     def label_summary(
+         self, dataset_id: str, bench_commit: str, *, excluding_batches: Collection[str] = ()
+     ) -> LabelSummary:
+diff --git a/tests/annotation_fixture.py b/tests/annotation_fixture.py
+new file mode 100644
+index 0000000..9ac1dc4
+--- /dev/null
++++ b/tests/annotation_fixture.py
+@@ -0,0 +1,109 @@
++"""Fichiers ``ed.annotation/1`` synthétiques : CSV, et XLSX fabriqué avec ``zipfile``."""
++
++from __future__ import annotations
++
++import csv
++import io
++import zipfile
++from collections.abc import Sequence
++from pathlib import Path
++from xml.sax.saxutils import escape, quoteattr
++
++from evaldojo.ports.annotation_source import ANNOTATION_COLUMNS
++from tests.bench_fixture import CAMPAIGN, KEYS
++
++_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
++_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
++_PACKAGE = "http://schemas.openxmlformats.org/package/2006/relationships"
++
++
++def row(key: str = KEYS[0], annotator: str = "anael", label: str = "true", **changes: str) -> dict:
++    values = dict.fromkeys(ANNOTATION_COLUMNS, "")
++    values.update(item_id=key, annotator_id=annotator, label=label, **changes)
++    return values
++
++
++def table(rows: Sequence[dict], columns: Sequence[str] = ANNOTATION_COLUMNS) -> list[list[str]]:
++    return [list(columns), *([line.get(column, "") for column in columns] for line in rows)]
++
++
++def write_csv(path: Path, cells: Sequence[Sequence[str]], delimiter: str = ",") -> Path:
++    buffer = io.StringIO(newline="")
++    csv.writer(buffer, delimiter=delimiter).writerows(cells)
++    path.write_bytes(buffer.getvalue().encode("utf-8-sig"))
++    return path
++
++
++def cell(reference: str, value: str, kind: str | None = None, style: int | None = None) -> str:
++    """Une cellule brute : ``kind`` est l'attribut ``t``, ``style`` l'attribut ``s``."""
++    attributes = f" r={quoteattr(reference)}" if reference else ""
++    attributes += "" if kind is None else f" t={quoteattr(kind)}"
++    attributes += "" if style is None else f' s="{style}"'
++    if kind == "inlineStr":
++        return f"<c{attributes}><is><t xml:space='preserve'>{escape(value)}</t></is></c>"
++    return f"<c{attributes}><v>{escape(value)}</v></c>"
++
++
++def inline_rows(cells: Sequence[Sequence[str]]) -> str:
++    rows = []
++    for number, line in enumerate(cells, start=1):
++        body = "".join(
++            cell(f"{chr(ord('A') + column)}{number}", value, "inlineStr")
++            for column, value in enumerate(line)
++            if value != ""
++        )
++        if body:
++            rows.append(f'<row r="{number}">{body}</row>')
++    return "".join(rows)
++
++
++def write_xlsx(
++    path: Path,
++    sheet_data: str,
++    *,
++    shared: str | None = None,
++    styles: str | None = None,
++    workbook_pr: str = "",
++    target: str = "worksheets/sheet1.xml",
++    other_sheets: Sequence[str] = (),
++) -> Path:
++    """``sheet_data`` : les ``<row>`` ; ``shared`` : les ``<si>`` ; ``styles`` : le contenu de
++    ``styleSheet``. La première feuille du classeur est « Saisie »."""
++    sheets = "".join(
++        f'<sheet name="{name}" sheetId="{index}" r:id="rId{index}"/>'
++        for index, name in enumerate(("Saisie", *other_sheets), start=1)
++    )
++    relations = [f'<Relationship Id="rId1" Type="{_REL}/worksheet" Target="{target}"/>']
++    relations += [
++        f'<Relationship Id="rId{index}" Type="{_REL}/worksheet" Target="worksheets/x{index}.xml"/>'
++        for index in range(2, len(other_sheets) + 2)
++    ]
++    parts = {}
++    if shared is not None:
++        relations.append(
++            f'<Relationship Id="rIdS" Type="{_REL}/sharedStrings" Target="sharedStrings.xml"/>'
++        )
++        parts["xl/sharedStrings.xml"] = f'<sst xmlns="{_MAIN}">{shared}</sst>'
++    if styles is not None:
++        relations.append(f'<Relationship Id="rIdT" Type="{_REL}/styles" Target="styles.xml"/>')
++        parts["xl/styles.xml"] = f'<styleSheet xmlns="{_MAIN}">{styles}</styleSheet>'
++    parts["xl/workbook.xml"] = (
++        f'<workbook xmlns="{_MAIN}" xmlns:r="{_REL}">{workbook_pr}<sheets>{sheets}</sheets>'
++        "</workbook>"
++    )
++    parts["xl/_rels/workbook.xml.rels"] = (
++        f'<Relationships xmlns="{_PACKAGE}">{"".join(relations)}</Relationships>'
++    )
++    parts["xl/worksheets/sheet1.xml"] = (
++        f'<worksheet xmlns="{_MAIN}"><sheetData>{sheet_data}</sheetData></worksheet>'
++    )
++    with zipfile.ZipFile(path, "w") as archive:
++        for name, content in parts.items():
++            archive.writestr(name, content)
++    return path
++
++
++def run_annotations(file: Path, dataset: str = CAMPAIGN) -> int:
++    import evaldojo.cli as cli
++
++    return cli.main(["import", "annotations", "--dataset", dataset, "--file", str(file)])
+diff --git a/tests/test_import_annotations.py b/tests/test_import_annotations.py
+new file mode 100644
+index 0000000..cd45b0d
+--- /dev/null
++++ b/tests/test_import_annotations.py
+@@ -0,0 +1,495 @@
++"""Import des annotations d'un tableur, de bout en bout (story 8.6, AD-6, AD-9, AD-19)."""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import socket
++from pathlib import Path
++
++import pytest
++
++import evaldojo.cli as cli
++from evaldojo.adapters.db.engine import create_db_engine
++from evaldojo.adapters.db.measure_reader import SqlMeasureReader
++from evaldojo.adapters.db.measure_store import SqlMeasureWriter
++from tests.annotation_fixture import inline_rows, row, run_annotations, table, write_csv, write_xlsx
++from tests.bench_fixture import CAMPAIGN, KEYS, write_judge
++from tests.calibration_fixture import (
++    label_line,
++    report,
++    rows,
++    run_import,
++    write_labels,
++    write_report,
++)
++
++ANNOTATIONS = (
++    "SELECT item_key, annotator_id, value, critique, rubric_version, annotated_at, blind, "
++    "dataset_id FROM annotation ORDER BY item_key, annotator_id, rubric_version"
++)
++BATCHES = (
++    "SELECT status, accepted, refused, reasons FROM import_batch "
++    "WHERE kind = 'annotation' ORDER BY created_at, rowid"
++)
++MISSING_KEY = f"{CAMPAIGN}|q-999|m1|think_off|c1|r1"
++
++
++@pytest.fixture
++def bench(tmp_path: Path) -> Path:
++    root = tmp_path / "bench"
++    write_judge(root, "opus")
++    return root
++
++
++@pytest.fixture
++def migrated(data_dir: Path, bench: Path, capsys: pytest.CaptureFixture[str]) -> Path:
++    """Base migrée qui porte les trois items de la campagne."""
++    assert cli.main(["migrate"]) == 0
++    assert run_import(bench) == 0
++    capsys.readouterr()
++    return data_dir / "evaldojo.sqlite3"
++
++
++def _reasons(database: Path) -> list[list[str]]:
++    return [json.loads(batch[3]) for batch in rows(database, BATCHES)]
++
++
++def _nothing_written(database: Path) -> None:
++    assert rows(database, "SELECT count(*) FROM annotation") == [(0,)]
++    assert rows(database, BATCHES) == []
++
++
++NOMINAL = [
++    row(
++        KEYS[0],
++        "anael",
++        "true",
++        critique="Juste,\nmais long",
++        rubric_version="v1",
++        annotated_at="2026-10-25",
++        blind="true",
++    ),
++    row(KEYS[1], "bruno", "undecidable", annotated_at="2026-10-26T10:30:00+02:00", blind="false"),
++    row(KEYS[2], "chloe", "false", critique="   "),
++]
++
++
++@pytest.mark.parametrize("extension", ["csv", "xlsx"])
++def test_csv_and_xlsx_give_the_same_rows(
++    migrated: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], extension: str
++) -> None:
++    path = tmp_path / f"saisie.{extension}"
++    if extension == "csv":
++        write_csv(path, table(NOMINAL))
++    else:
++        write_xlsx(path, inline_rows(table(NOMINAL)))
++
++    assert run_annotations(path) == 0
++
++    assert capsys.readouterr().out == "saisie." + extension + (
++        " : importé, 3 acceptée(s), 0 refusée(s)\n"
++    )
++    assert rows(migrated, ANNOTATIONS) == [
++        (
++            KEYS[0],
++            "anael",
++            "true",
++            "Juste,\nmais long",
++            "v1",
++            "2026-10-25T00:00:00.000000Z",
++            1,
++            CAMPAIGN,
++        ),
++        (KEYS[1], "bruno", "undecidable", None, None, "2026-10-26T08:30:00.000000Z", 0, CAMPAIGN),
++        (KEYS[2], "chloe", "false", None, None, None, None, CAMPAIGN),
++    ]
++    assert rows(migrated, "SELECT id FROM annotator ORDER BY id") == [
++        ("anael",),
++        ("bruno",),
++        ("chloe",),
++    ]
++    sha = hashlib.sha256(path.read_bytes()).hexdigest()
++    assert rows(
++        migrated,
++        "SELECT status, dataset_id, relative_path, file_sha256, campaign_id, bench_commit, "
++        "accepted, refused FROM import_batch WHERE kind = 'annotation'",
++    ) == [("committed", CAMPAIGN, path.name, sha, None, None, 3, 0)]
++    assert rows(
++        migrated,
++        "SELECT count(*) FROM annotation a JOIN import_batch b ON b.id = a.import_batch_id "
++        "WHERE b.kind = 'annotation'",
++    ) == [(3,)]
++
++
++@pytest.mark.parametrize(
++    ("header", "detail"),
++    [
++        (
++            ["item_id", "annotator_id", "Label", "critique", "rubric_version", "annotated_at"],
++            "colonnes manquantes : label, blind ; colonnes en trop : « Label »",
++        ),
++        (
++            ["item_id", "annotator_id", "label", "critique", "rubric_version", "annotated_at",
++             "blind", "label"],
++            "colonnes en trop : « label »",
++        ),
++        (
++            [KEYS[0], "anael", "true", "secret de la critique"],
++            "colonnes manquantes : item_id, annotator_id, label, critique, rubric_version, "
++            "annotated_at, blind ; colonnes en trop : 4 (noms non recopiés, aucun en-tête reconnu)",
++        ),
++    ],
++)  # fmt: skip
++def test_wrong_headers_refuse_the_whole_file(
++    migrated: Path,
++    tmp_path: Path,
++    capsys: pytest.CaptureFixture[str],
++    header: list[str],
++    detail: str,
++) -> None:
++    path = write_csv(tmp_path / "a.csv", [header, [KEYS[0], "anael", "true"]])
++
++    assert run_annotations(path) == 1
++
++    reason = f"en-têtes différents d'ed.annotation/1 ; {detail}"
++    assert capsys.readouterr().out == (
++        f"a.csv : refusé, 0 acceptée(s), 1 refusée(s)\n  refus : {reason}\n"
++    )
++    assert rows(migrated, BATCHES) == [("failed", 0, 1, json.dumps([reason], ensure_ascii=False))]
++    assert rows(migrated, "SELECT count(*) FROM annotation") == [(0,)]
++    assert rows(migrated, "SELECT count(*) FROM annotator") == [(0,)]
++
++
++HEADER = "item_id,annotator_id,label,critique,rubric_version,annotated_at,blind\n"
++
++
++@pytest.mark.parametrize(
++    ("name", "content", "reason"),
++    [
++        ("a.csv", HEADER.encode() + b"x,an\xe9,true,,,,\n", "le fichier n'est pas en UTF-8"),
++        (
++            "a.csv",
++            (HEADER + 'x,anael,true,"ouvert,,,\n').encode(),
++            "CSV illisible à la ligne 2 (guillemets mal fermés ?)",
++        ),
++        ("a.xlsx", b"PK pas un classeur", "XLSX illisible (BadZipFile)"),
++        ("a.csv", HEADER.encode() + b",,,,,,\n", "aucune ligne de données"),
++        ("a.csv", b"", "aucune ligne de données"),
++    ],
++)
++def test_unreadable_content_leaves_a_failed_batch(
++    migrated: Path,
++    tmp_path: Path,
++    capsys: pytest.CaptureFixture[str],
++    name: str,
++    content: bytes,
++    reason: str,
++) -> None:
++    path = tmp_path / name
++    path.write_bytes(content)
++
++    assert run_annotations(path) == 1
++
++    captured = capsys.readouterr()
++    assert f"  refus : {reason}\n" in captured.out
++    assert "Traceback" not in captured.out + captured.err
++    assert [batch[:2] for batch in rows(migrated, BATCHES)] == [("failed", 0)]
++    assert _reasons(migrated) == [[reason]]
++    assert rows(migrated, "SELECT count(*) FROM annotation") == [(0,)]
++
++
++@pytest.mark.parametrize(
++    ("name", "create", "message"),
++    [
++        ("absent.csv", "none", "Fichier introuvable"),
++        ("saisie.ods", "file", "Extension non gérée (.csv ou .xlsx attendu)"),
++        ("dossier.csv", "directory", "Fichier illisible"),
++    ],
++)
++def test_unusable_file_writes_nothing(
++    migrated: Path,
++    tmp_path: Path,
++    capsys: pytest.CaptureFixture[str],
++    name: str,
++    create: str,
++    message: str,
++) -> None:
++    path = tmp_path / name
++    if create == "file":
++        path.write_bytes(HEADER.encode())
++    elif create == "directory":
++        path.mkdir()
++
++    assert run_annotations(path) == 1
++
++    captured = capsys.readouterr()
++    assert captured.out == ""
++    assert captured.err.startswith(message)
++    _nothing_written(migrated)
++
++
++@pytest.mark.parametrize("dataset", ["", "  ", "a|b"])
++def test_invalid_dataset_writes_nothing(
++    migrated: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], dataset: str
++) -> None:
++    path = write_csv(tmp_path / "a.csv", table([row()]))
++
++    assert run_annotations(path, dataset) == 1
++
++    assert capsys.readouterr().err == f"--dataset invalide : {dataset!r}\n"
++    _nothing_written(migrated)
++
++
++def test_each_invalid_line_is_refused_and_the_others_pass(
++    migrated: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    lines = [
++        row(KEYS[0], "anael", "true", critique="deux\nlignes"),  # 2
++        row("", "anael", "true", critique="SECRET"),  # 3
++        row(KEYS[0], "  ", "true"),  # 4
++        row(KEYS[0], "bruno", "TRUE"),  # 5
++        row(KEYS[0], "bruno", ""),  # 6
++        row(KEYS[0], "bruno", "true", blind="oui"),  # 7
++        row(KEYS[0], "bruno", "true", annotated_at="25/10/2026"),  # 8
++        row(KEYS[0], "bruno", "true", annotated_at="2026-10-25T08:30:00"),  # 9
++        row(KEYS[0], "bruno", "true", annotated_at="2026-02-30"),  # 10
++        row(MISSING_KEY, "bruno", "true"),  # 11
++        row(KEYS[0], "a|b", "true"),  # 12
++        row(KEYS[0], "bruno", "true", rubric_version="v|1"),  # 13
++        dict.fromkeys(row(), ""),  # 14 : vide, ni comptée ni refusée
++        row(KEYS[0], "anael", "false"),  # 15 : doublon de la ligne 2
++        row(KEYS[1], "bruno", "false"),  # 16
++    ]
++    cells = table(lines)
++    cells.append([KEYS[2], "bruno", "true", "a", "v1", "", "", "en trop"])  # 17
++    path = write_csv(tmp_path / "a.csv", cells)
++
++    assert run_annotations(path) == 0
++
++    date = "annotated_at invalide : attendu AAAA-MM-JJ ou un horodatage ISO avec fuseau"
++    expected = [
++        "ligne 3 : item_id absent",
++        "ligne 4 : annotator_id absent",
++        "ligne 5 : label hors de true, false, undecidable",
++        "ligne 6 : label absent",
++        "ligne 7 : blind hors de true, false",
++        f"ligne 8 : {date}",
++        f"ligne 9 : {date}",
++        f"ligne 10 : {date}",
++        f"ligne 11 : item absent du dataset « {CAMPAIGN} »",
++        "ligne 12 : annotator_id ou rubric_version contient « | »",
++        "ligne 13 : annotator_id ou rubric_version contient « | »",
++        "ligne 15 : doublon dans le fichier (première : ligne 2)",
++        "ligne 17 : cellule non vide hors des 7 colonnes "
++        "(séparateur non protégé par des guillemets ?)",
++    ]
++    out = capsys.readouterr().out
++    assert out == "a.csv : importé, 2 acceptée(s), 13 refusée(s)\n" + "".join(
++        f"  refus : {reason}\n" for reason in expected
++    )
++    assert "SECRET" not in out
++    assert rows(migrated, BATCHES)[0][:3] == ("committed", 2, 13)
++    assert _reasons(migrated) == [expected]
++    assert rows(migrated, "SELECT item_key, annotator_id, value FROM annotation ORDER BY 1") == [
++        (KEYS[0], "anael", "true"),
++        (KEYS[1], "bruno", "false"),
++    ]
++    assert rows(migrated, "SELECT id FROM annotator ORDER BY id") == [("anael",), ("bruno",)]
++
++
++def test_unknown_dataset_refuses_every_line_and_creates_nothing(
++    migrated: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    path = write_csv(tmp_path / "a.csv", table([row()]))
++
++    assert run_annotations(path, "autre") == 0
++
++    assert "ligne 2 : item absent du dataset « autre »" in capsys.readouterr().out
++    assert rows(migrated, "SELECT count(*) FROM dataset WHERE id = 'autre'") == [(0,)]
++    assert rows(migrated, "SELECT count(*) FROM item") == [(3,)]
++
++
++def test_rerun_is_ignored_then_another_grid_is_accepted(
++    migrated: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    path = write_csv(tmp_path / "a.csv", table([row(rubric_version="v1")]))
++    assert run_annotations(path) == 0
++    capsys.readouterr()
++
++    assert run_annotations(path) == 0
++
++    assert capsys.readouterr().out == (
++        "a.csv : ignoré (aucune nouvelle annotation), 0 acceptée(s), 1 refusée(s)\n"
++        "  refus : ligne 2 : déjà importée\n"
++    )
++    assert len(rows(migrated, BATCHES)) == 1
++
++    changed = write_csv(
++        tmp_path / "b.csv",
++        table([row(rubric_version="v1", label="false"), row(rubric_version="v2", label="false")]),
++    )
++    assert run_annotations(changed) == 0
++    assert _reasons(migrated)[1] == ["ligne 2 : déjà importée"]
++    assert rows(migrated, "SELECT value, rubric_version FROM annotation ORDER BY 2") == [
++        ("true", "v1"),
++        ("false", "v2"),
++    ]
++
++
++def test_rerun_after_an_item_arrived_writes_only_the_new_line(
++    migrated: Path, bench: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    path = write_csv(tmp_path / "a.csv", table([row(KEYS[0]), row(MISSING_KEY)]))
++    assert run_annotations(path) == 0
++    write_judge(bench, "autre-juge", (MISSING_KEY,))
++    assert run_import(bench) == 0
++    capsys.readouterr()
++
++    assert run_annotations(path) == 0
++
++    assert capsys.readouterr().out == (
++        "a.csv : importé, 1 acceptée(s), 1 refusée(s)\n  refus : ligne 2 : déjà importée\n"
++    )
++    assert [batch[:3] for batch in rows(migrated, BATCHES)] == [
++        ("committed", 1, 1),
++        ("committed", 1, 1),
++    ]
++    assert rows(migrated, "SELECT count(*) FROM annotation") == [(2,)]
++
++
++def test_annotation_contradicting_a_label_is_refused(
++    migrated: Path, bench: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    write_labels(bench, [label_line(KEYS[0], True), label_line(KEYS[1], False)])
++    assert run_import(bench) == 0
++    capsys.readouterr()
++    path = write_csv(
++        tmp_path / "a.csv", table([row(KEYS[0], label="false"), row(KEYS[1], label="false")])
++    )
++
++    assert run_annotations(path) == 0
++
++    assert _reasons(migrated) == [
++        [
++            "ligne 2 : incohérence : label donne « true » pour cet auteur et cet item, "
++            "la ligne donne « false »"
++        ]
++    ]
++    assert rows(migrated, "SELECT item_key, value FROM annotation") == [(KEYS[1], "false")]
++
++
++def test_duplicate_of_a_line_refused_against_the_database_is_not_said_kept(
++    migrated: Path, bench: Path, tmp_path: Path
++) -> None:
++    write_labels(bench, [label_line(KEYS[0], True)])
++    assert run_import(bench) == 0
++    path = write_csv(tmp_path / "a.csv", table([row(label="false"), row(label="true")]))
++
++    assert run_annotations(path) == 0
++
++    assert _reasons(migrated)[0][1] == "ligne 3 : doublon dans le fichier (première : ligne 2)"
++    assert rows(migrated, "SELECT count(*) FROM annotation") == [(0,)]
++
++
++def test_file_completed_under_the_same_name_adds_only_its_new_lines(
++    migrated: Path, tmp_path: Path
++) -> None:
++    """« Modifié = refusé sans --replace » (AD-9) ne vise que le banc et les paquets."""
++    path = write_csv(tmp_path / "a.csv", table([row()]))
++    assert run_annotations(path) == 0
++    write_csv(path, table([row(label="false"), row(KEYS[1])]))
++
++    assert run_annotations(path) == 0
++
++    assert _reasons(migrated) == [[], ["ligne 2 : déjà importée"]]
++    assert rows(migrated, "SELECT item_key, value FROM annotation ORDER BY 1") == [
++        (KEYS[0], "true"),
++        (KEYS[1], "true"),
++    ]
++
++
++def test_conflict_at_write_time_leaves_a_failed_batch(
++    migrated: Path,
++    tmp_path: Path,
++    capsys: pytest.CaptureFixture[str],
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """Lecture périmée (import simultané) : ``UNIQUE(dedup_key)`` annule tout le lot."""
++    path = write_csv(tmp_path / "a.csv", table([row()]))
++    assert run_annotations(path) == 0
++    other = write_csv(tmp_path / "b.csv", table([row(), row(KEYS[1])]))
++    # Frontière simulée : la concurrence, par une lecture qui ne voit pas la ligne écrite.
++    monkeypatch.setattr(
++        SqlMeasureWriter, "existing_annotation_keys", lambda self, keys: frozenset()
++    )
++    capsys.readouterr()
++
++    assert run_annotations(other) == 1
++
++    assert "écriture refusée par la base, lot annulé" in capsys.readouterr().out
++    assert [batch[:3] for batch in rows(migrated, BATCHES)] == [
++        ("committed", 1, 0),
++        ("failed", 0, 2),
++    ]
++    assert rows(migrated, "SELECT count(*) FROM annotation") == [(1,)]
++
++
++@pytest.mark.parametrize("option", [[], ["--data", CAMPAIGN]])
++def test_dataset_is_mandatory_and_not_abbreviated(
++    migrated: Path, tmp_path: Path, option: list[str]
++) -> None:
++    path = write_csv(tmp_path / "a.csv", table([row()]))
++
++    with pytest.raises(SystemExit) as raised:
++        cli.main(["import", "annotations", *option, "--file", str(path)])
++
++    assert raised.value.code == 2
++    _nothing_written(migrated)
++
++
++def test_unmigrated_database_asks_for_migrate(
++    data_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    path = write_csv(tmp_path / "a.csv", table([row()]))
++
++    assert run_annotations(path) == 1
++
++    assert "evaldojo migrate" in capsys.readouterr().err
++
++
++def test_annotations_do_not_change_the_latest_complete_commit(
++    migrated: Path, bench: Path, tmp_path: Path
++) -> None:
++    write_labels(bench, [label_line()])
++    write_report(bench, report())
++    assert run_import(bench) == 0
++
++    def latest():
++        engine = create_db_engine(migrated)
++        try:
++            return SqlMeasureReader(engine).latest_complete_commit(CAMPAIGN)
++        finally:
++            engine.dispose()
++
++    before = latest()
++    assert before is not None
++
++    assert run_annotations(write_csv(tmp_path / "a.csv", table([row()]))) == 0
++
++    assert latest() == before
++
++
++def test_imports_work_without_provider_key_or_network(
++    migrated: Path, bench: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    def blocked(*_args: object, **_options: object) -> None:
++        raise AssertionError("appel réseau")
++
++    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
++    monkeypatch.setattr(socket.socket, "connect", blocked)
++    monkeypatch.setattr(socket, "getaddrinfo", blocked)
++
++    assert run_import(bench) == 0
++    assert run_annotations(write_csv(tmp_path / "a.csv", table([row()]))) == 0
++    assert rows(migrated, "SELECT count(*) FROM annotation") == [(1,)]
+diff --git a/tests/test_import_labels.py b/tests/test_import_labels.py
+index b27964f..fea558f 100644
+--- a/tests/test_import_labels.py
++++ b/tests/test_import_labels.py
+@@ -23,6 +23,7 @@ from evaldojo.app.ingest.calibration import (
+     protocol_warnings,
+ )
+ from evaldojo.domain.dedup import dedup_key
++from tests.annotation_fixture import row, run_annotations, table, write_csv
+ from tests.bench_fixture import BENCH_COMMIT, CAMPAIGN, KEYS, write_judge
+ from tests.calibration_fixture import label_line, rows, run_import, write_labels
+ 
+@@ -527,3 +528,40 @@ def test_every_labelled_key_of_the_pilot_finds_a_judgment_key() -> None:
+             judged.update(verdict.item_key for verdict in read.verdicts)
+     missing = [line.label.item_key for line in labels.labels if line.label.item_key not in judged]
+     assert missing == []
++
++
++@pytest.mark.parametrize("annotated", ["true", "false"])
++def test_label_contradicting_an_annotation_is_refused(
++    migrated: Path,
++    bench: Path,
++    tmp_path: Path,
++    capsys: pytest.CaptureFixture[str],
++    annotated: str,
++) -> None:
++    """AD-6 en sens inverse (story 8.6) : valeur différente refusée, identique acceptée."""
++    assert run_import(bench) == 0
++    path = write_csv(tmp_path / "a.csv", table([row(KEYS[0], "anael", annotated)]))
++    assert run_annotations(path) == 0
++    write_labels(bench, [label_line(KEYS[0], False), label_line(KEYS[1], False)])
++    capsys.readouterr()
++
++    assert run_import(bench) == 0
++
++    out = capsys.readouterr().out
++    refused = (
++        "ligne 1 : incohérence : annotation donne « true » pour cet auteur et cet item, "
++        "pas « false »"
++    )
++    stored = rows(migrated, "SELECT item_key, value FROM label ORDER BY item_key")
++    if annotated == "true":
++        assert f"  refus : {refused}\n" in out
++        assert stored == [(KEYS[1], "false")]
++    else:
++        assert "incohérence" not in out
++        assert stored == [(KEYS[0], "false"), (KEYS[1], "false")]
++
++    # Second passage : une étiquette en base reste « déjà importée », la refusée le reste.
++    assert run_import(bench) == 0
++    again = capsys.readouterr().out
++    assert f"{1 if annotated == 'true' else 2} déjà importée(s)" in again
++    assert rows(migrated, "SELECT item_key, value FROM label ORDER BY item_key") == stored
+diff --git a/tests/test_ingest_annotations.py b/tests/test_ingest_annotations.py
+new file mode 100644
+index 0000000..0058252
+--- /dev/null
++++ b/tests/test_ingest_annotations.py
+@@ -0,0 +1,198 @@
++"""Lecteurs CSV et XLSX d'``ed.annotation/1`` (story 8.6)."""
++
++from __future__ import annotations
++
++import zipfile
++from datetime import UTC, datetime
++from pathlib import Path
++
++import pytest
++
++from evaldojo.adapters.ingest.annotations import ANNOTATION_ROW_MODELS, AnnotationFile
++from evaldojo.adapters.ingest.xlsx import XlsxError, read_first_sheet
++from evaldojo.ports.annotation_source import ANNOTATION_COLUMNS
++from tests.annotation_fixture import cell, inline_rows, row, table, write_csv, write_xlsx
++
++
++def _read(path: Path):
++    return AnnotationFile(path, "d").read_annotations(import_batch_id="lot")
++
++
++def test_model_fields_are_the_columns() -> None:
++    assert ANNOTATION_COLUMNS == (
++        "item_id",
++        "annotator_id",
++        "label",
++        "critique",
++        "rubric_version",
++        "annotated_at",
++        "blind",
++    )
++    model = ANNOTATION_ROW_MODELS["ed.annotation/1"]
++    assert tuple(model.model_fields) == ANNOTATION_COLUMNS
++
++
++@pytest.mark.parametrize("delimiter", [",", ";"])
++def test_csv_keeps_identifiers_and_reads_either_delimiter_in_any_order(
++    tmp_path: Path, delimiter: str
++) -> None:
++    line = row(" i1 ", " Zoé ", critique="a, b; c\r\nd")
++    cells = table([line], tuple(reversed(ANNOTATION_COLUMNS)))
++    cells[0] += ["", " "]  # en-têtes vides en fin de ligne
++    read = _read(write_csv(tmp_path / "A.CSV", cells, delimiter))
++
++    assert read.failure is None
++    assert read.refusals == ()
++    annotation = read.annotations[0].annotation
++    assert (annotation.item_key, annotation.annotator_id) == (" i1 ", " Zoé ")
++    assert annotation.critique == "a, b; c\nd"
++    assert (annotation.rubric_version, annotation.annotated_at, annotation.blind) == (
++        None,
++        None,
++        None,
++    )
++    assert annotation.import_batch_id == "lot"
++
++
++def test_dates_are_converted_to_utc(tmp_path: Path) -> None:
++    lines = [
++        row("a", annotated_at="2026-10-25"),
++        row("b", annotated_at="2026-10-26T01:30:00+02:00"),
++    ]
++    read = _read(write_csv(tmp_path / "a.csv", table(lines)))
++
++    assert [line.annotation.annotated_at for line in read.annotations] == [
++        datetime(2026, 10, 25, tzinfo=UTC),
++        datetime(2026, 10, 25, 23, 30, tzinfo=UTC),
++    ]
++
++
++STYLES = (
++    '<numFmts><numFmt numFmtId="164" formatCode="yyyy\\-mm\\-dd\\ hh:mm"/>'
++    '<numFmt numFmtId="165" formatCode="[Red]0.00&quot; jours&quot;"/></numFmts>'
++    '<cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/>'
++    '<xf numFmtId="165"/></cellXfs>'
++)
++
++
++@pytest.mark.parametrize(
++    ("kind", "style", "raw", "text"),
++    [
++        ("b", None, "1", "true"),
++        ("b", None, "0", "false"),
++        (None, None, "1", "1"),
++        (None, None, "1.0", "1"),
++        (None, None, "1.1000000000000001", "1.1"),
++        (None, None, "12345678901234567890", "12345678901234567890"),
++        (None, 1, "46320", "2026-10-25"),
++        (None, 2, "46320.354166666664", "2026-10-25T08:30:00"),
++        (None, 3, "46320", "46320"),
++        (None, None, "46320", "46320"),
++        ("e", None, "#N/A", "#N/A"),
++        ("str", None, "calcul", "calcul"),
++        ("d", None, "2026-10-25T00:00:00", "2026-10-25"),
++    ],
++)
++def test_xlsx_cell_texts(
++    tmp_path: Path, kind: str | None, style: int | None, raw: str, text: str
++) -> None:
++    path = write_xlsx(
++        tmp_path / "a.xlsx",
++        f'<row r="1">{cell("A1", raw, kind, style)}</row>',
++        styles=STYLES,
++    )
++
++    assert read_first_sheet(path.read_bytes()).rows == ((1, {0: text}),)
++
++
++def test_xlsx_date1904(tmp_path: Path) -> None:
++    path = write_xlsx(
++        tmp_path / "a.xlsx",
++        f"<row r='1'>{cell('A1', '44858', None, 1)}</row>",
++        styles=STYLES,
++        workbook_pr='<workbookPr date1904="1"/>',
++    )
++
++    assert read_first_sheet(path.read_bytes()).rows == ((1, {0: "2026-10-25"}),)
++
++
++def test_xlsx_shared_rich_text_absolute_target_and_missing_references(tmp_path: Path) -> None:
++    shared = (
++        "<si><t>simple</t></si>"
++        "<si><r><t>en </t></r><r><t>deux_x000D_</t></r><rPh sb='0' eb='1'><t>PH</t></rPh></si>"
++    )
++    path = write_xlsx(
++        tmp_path / "a.xlsx",
++        f"<row>{cell('', '0', 's')}{cell('', '1', 's')}</row>"
++        f"<row r='5'>{cell('C5', '0', 's')}{cell('', '7')}</row>",
++        shared=shared,
++        target="/xl/worksheets/sheet1.xml",
++        other_sheets=("Notes",),
++    )
++
++    sheet = read_first_sheet(path.read_bytes())
++
++    assert sheet.rows == ((1, {0: "simple", 1: "en deux\r"}), (5, {2: "simple", 3: "7"}))
++    assert (sheet.name, sheet.other_sheets) == ("Saisie", 1)
++
++
++def test_xlsx_line_numbers_come_from_the_row_and_other_sheets_warn(tmp_path: Path) -> None:
++    cells = table([row("a"), row("b", label="x")])
++    cells.insert(2, [""] * 7)
++    path = write_xlsx(tmp_path / "a.xlsx", inline_rows(cells), other_sheets=("Notes",))
++
++    read = _read(path)
++
++    assert read.lines == 2
++    assert [line.line for line in read.annotations] == [2]
++    assert read.refusals == ((4, "label hors de true, false, undecidable"),)
++    assert read.warnings == (
++        "seule la première feuille « Saisie » est lue ; 1 autre(s) feuille(s) ignorée(s)",
++    )
++
++
++def test_xlsx_native_booleans_and_dates_pass_the_validator(tmp_path: Path) -> None:
++    header = inline_rows([list(ANNOTATION_COLUMNS)])
++    data = (
++        f"<row r='2'>{cell('A2', '1.0')}{cell('B2', 'a', 'inlineStr')}{cell('C2', '0', 'b')}"
++        f"{cell('F2', '46320', None, 1)}{cell('G2', '1', 'b')}</row>"
++    )
++    read = _read(write_xlsx(tmp_path / "a.xlsx", header + data, styles=STYLES))
++
++    annotation = read.annotations[0].annotation
++    assert (annotation.item_key, annotation.value, annotation.blind) == ("1", "false", True)
++    assert annotation.annotated_at == datetime(2026, 10, 25, tzinfo=UTC)
++
++
++@pytest.mark.parametrize(
++    "sheet_data",
++    [
++        "<row r='1'><c r='A1'",  # XML coupé
++        f"<row r='1'>{cell('A1', '3', 's')}</row>",  # texte partagé absent
++        f"<row r='1'>{cell('A1', 'abc')}</row>",  # nombre illisible
++        f"<row r='1'>{cell('1', '1')}</row>",  # référence sans colonne
++        "<row r='1'/><row r='1'/>",  # la seconde ligne serait perdue sans motif
++    ],
++)
++def test_corrupt_xlsx_is_refused(tmp_path: Path, sheet_data: str) -> None:
++    path = write_xlsx(tmp_path / "a.xlsx", sheet_data)
++
++    with pytest.raises(XlsxError):
++        read_first_sheet(path.read_bytes())
++    assert _read(path).failure.startswith("XLSX illisible (")
++
++
++def test_corrupt_lzma_archive_is_refused(tmp_path: Path) -> None:
++    """``LZMAError`` n'est ni une ``ValueError`` ni une ``OSError`` : elle sortait en trace."""
++    source = write_xlsx(tmp_path / "source.xlsx", "<row r='1'/>")
++    path = tmp_path / "a.xlsx"
++    with zipfile.ZipFile(source) as old, zipfile.ZipFile(path, "w", zipfile.ZIP_LZMA) as new:
++        for name in old.namelist():
++            new.writestr(name, old.read(name))
++        entry = new.getinfo("xl/workbook.xml")
++    content = bytearray(path.read_bytes())
++    start = entry.header_offset + 30 + len(entry.filename)
++    content[start + 9 : start + entry.compress_size] = b"\xff" * (entry.compress_size - 9)
++    path.write_bytes(content)
++
++    assert _read(path).failure == "XLSX illisible (compression non gérée)"

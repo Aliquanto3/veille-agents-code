@@ -1,0 +1,1405 @@
+diff --git a/config/runs/v-qlora-unsloth-granite-4.0-1b.toml b/config/runs/v-qlora-unsloth-granite-4.0-1b.toml
+new file mode 100644
+index 0000000..79cbf0f
+--- /dev/null
++++ b/config/runs/v-qlora-unsloth-granite-4.0-1b.toml
+@@ -0,0 +1,23 @@
++# Variante de vitesse QLoRA Unsloth (story 10.5), Granite 4.0 1B : M1 avec une autre `methode`.
++# Même campagne que M1, pour que les invariants soient contrôlés. Mesure de vitesse, hors des
++# méthodes comptées ; entraînement dans envs/unsloth/ (environnement uv isolé).
++# Lancement : uv run --extra train slmsp train run --config config/runs/v-qlora-unsloth-granite-4.0-1b.toml
++
++campagne = "granite-4.0-1b-v1"
++modele = "granite-4.0-1b"
++methode = "qlora-unsloth"
++jeu_version = "v1"
++graine = 1234
++longueur_max = 2048 # sonde H-WIN-TRAIN : 2048 sans débordement sur la RTX 3050 (story 10.1)
++
++[hyperparametres]
++lora_rang = 16
++lora_alpha = 32
++lora_dropout = 0.0
++taux_apprentissage = 2e-4
++epoques = 1.0
++taille_lot = 1
++accumulation = 8
++planificateur = "cosine"
++echauffement_ratio = 0.03
++pas_sauvegarde = 100
+diff --git a/envs/unsloth/entrainer.py b/envs/unsloth/entrainer.py
+new file mode 100644
+index 0000000..b06fb68
+--- /dev/null
++++ b/envs/unsloth/entrainer.py
+@@ -0,0 +1,219 @@
++"""Entraînement QLoRA Unsloth (story 10.5), dans l'environnement isolé.
++
++Appel : `uv run --frozen --project envs/unsloth python envs/unsloth/entrainer.py <entree.json>`,
++par `slmsp.train.variante_unsloth`, avec `env_sous_processus()`.
++
++L'entrée JSON donne `dossier_poids`, `jeu` et `jeu_sha256` (liste `{input_ids, labels}` déjà
++pré-tokenisée par `slmsp` : rien n'est tokenisé, tronqué ni remasqué ici), `mesures` (JSONL
++écrit au fil de l'eau), `dossier_adaptateur`, `checkpoint_depart`, `pad_id`, `longueur_max`,
++`graine`, `lora` (`r`, `alpha`, `dropout`) et `arguments` (`SFTConfig` complet).
++
++Événements de `mesures` : `debut` (`instant`, `tokens`, `versions`), `pas` (`instant`,
++`tokens`, `alloue`, `reserve`) et `fin` (`instant`, `alloue`, `reserve`). `instant` vaut
++`time.time()`, horloge partagée avec le parent.
++
++La sortie standard se termine par une ligne `SLMSP-RESULTAT <json>` en ASCII : `ok` ou
++`erreur`, versions, cibles LoRA, quantification et arguments réellement appliqués. Code 0 ou 1.
++
++Aucun rapport, aucune publication ; Hugging Face et Unsloth sont mis hors ligne. Les imports
++lourds sont faits dans les fonctions : le module se charge sans Unsloth.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import sys
++import time
++import traceback
++from importlib import metadata
++from pathlib import Path
++from typing import Any
++
++MARQUEUR = "SLMSP-RESULTAT "
++IGNORE = -100
++
++ENV_HORS_LIGNE = {
++    "HF_HUB_OFFLINE": "1",
++    "TRANSFORMERS_OFFLINE": "1",
++    "HF_HUB_DISABLE_TELEMETRY": "1",
++    "WANDB_MODE": "disabled",
++    "DO_NOT_TRACK": "1",
++    "UNSLOTH_DISABLE_STATISTICS": "1",
++}
++
++
++def versions() -> dict[str, str | None]:
++    resultat: dict[str, str | None] = {}
++    for nom in ("unsloth", "unsloth_zoo", "torch", "transformers", "trl", "peft", "bitsandbytes"):
++        try:
++            resultat[nom] = metadata.version(nom)
++        except metadata.PackageNotFoundError:
++            resultat[nom] = None
++    return resultat
++
++
++def lire_jeu(chemin: str, sha256: str) -> list[dict[str, list[int]]]:
++    """Jeu pré-tokenisé, après contrôle de son SHA-256."""
++    brut = Path(chemin).read_bytes()
++    obtenu = hashlib.sha256(brut).hexdigest()
++    if obtenu != sha256:
++        raise ValueError(f"SHA-256 du jeu pré-tokenisé différent : {obtenu} au lieu de {sha256}")
++    return json.loads(brut)
++
++
++class Collateur:
++    """Comme `slmsp.train.chargement.CollateurMasque` : complétion à droite."""
++
++    def __init__(self, pad_id: int, torch: Any = None) -> None:
++        self.pad_id = pad_id
++        self.torch = torch
++
++    def __call__(self, exemples: Any) -> dict[str, Any]:
++        longueur = max(len(e["input_ids"]) for e in exemples)
++        lots: dict[str, list[list[int]]] = {"input_ids": [], "labels": [], "attention_mask": []}
++        for e in exemples:
++            manque = longueur - len(e["input_ids"])
++            lots["input_ids"].append(list(e["input_ids"]) + [self.pad_id] * manque)
++            lots["labels"].append(list(e["labels"]) + [IGNORE] * manque)
++            lots["attention_mask"].append([1] * len(e["input_ids"]) + [0] * manque)
++        if self.torch is None:
++            return lots
++        return {
++            cle: self.torch.tensor(valeur, dtype=self.torch.long) for cle, valeur in lots.items()
++        }
++
++
++def noter(chemin: str, evenement: dict[str, Any]) -> None:
++    """Ajoute une ligne au fichier de mesures, vidée aussitôt (lisible après un arrêt)."""
++    with open(chemin, "a", encoding="utf-8", newline="\n") as flux:
++        flux.write(json.dumps(evenement) + "\n")
++        flux.flush()
++
++
++def creer_suivi(chemin: str, base: type, torch: Any) -> Any:
++    """`TrainerCallback` qui écrit les événements `debut`, `pas` et `fin`."""
++
++    def vram() -> dict[str, int | None]:
++        if not torch.cuda.is_available():
++            return {"alloue": None, "reserve": None}
++        return {
++            "alloue": int(torch.cuda.max_memory_allocated()),
++            "reserve": int(torch.cuda.max_memory_reserved()),
++        }
++
++    def tokens(state: Any) -> dict[str, int]:
++        vus = getattr(state, "num_input_tokens_seen", None)
++        return {} if vus is None else {"tokens": int(vus)}
++
++    class Suivi(base):  # type: ignore[misc, valid-type]
++        def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
++            noter(
++                chemin,
++                {
++                    "evenement": "debut",
++                    "instant": time.time(),
++                    **tokens(state),
++                    "versions": versions(),
++                },
++            )
++
++        def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
++            noter(chemin, {"evenement": "pas", "instant": time.time(), **tokens(state), **vram()})
++
++        def on_train_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
++            noter(chemin, {"evenement": "fin", "instant": time.time(), **vram()})
++
++    return Suivi()
++
++
++def quantification(modele: Any) -> Any:
++    """Configuration de quantification réellement portée par le modèle chargé."""
++    config = getattr(modele.config, "quantization_config", None)
++    if config is None:
++        return None
++    if hasattr(config, "to_dict"):
++        config = config.to_dict()
++    return json.loads(json.dumps(config, default=str))
++
++
++def entrainer(entree: dict[str, Any], resultat: dict[str, Any]) -> None:
++    os.environ.update(ENV_HORS_LIGNE)
++    # Unsloth s'importe avant transformers, trl et peft (il les modifie à l'import).
++    import unsloth  # noqa: F401, I001
++    from unsloth import FastLanguageModel
++
++    import torch
++    from datasets import Dataset
++    from transformers import TrainerCallback, set_seed
++    from trl import SFTConfig, SFTTrainer
++
++    exemples = lire_jeu(entree["jeu"], entree["jeu_sha256"])
++    graine = int(entree["graine"])
++    lora = entree["lora"]
++    set_seed(graine)  # avant le chargement et l'adaptateur, comme M1
++    modele, tokenizer = FastLanguageModel.from_pretrained(
++        model_name=entree["dossier_poids"],
++        max_seq_length=int(entree["longueur_max"]),
++        dtype=torch.bfloat16,
++        load_in_4bit=True,
++        local_files_only=True,
++    )
++    resultat["quantification"] = quantification(modele)
++    cibles = sorted(
++        {
++            nom.rsplit(".", 1)[-1]
++            for nom, module in modele.named_modules()
++            if isinstance(module, torch.nn.Linear) and "lm_head" not in nom
++        }
++    )
++    resultat["target_modules"] = cibles
++    modele = FastLanguageModel.get_peft_model(
++        modele,
++        r=int(lora["r"]),
++        lora_alpha=int(lora["alpha"]),
++        lora_dropout=float(lora["dropout"]),
++        bias="none",
++        target_modules=cibles,
++        use_gradient_checkpointing="unsloth",
++        random_state=graine,
++    )
++    modele.config.use_cache = False
++    texte = getattr(tokenizer, "tokenizer", tokenizer)
++    if getattr(texte, "pad_token", None) is None:
++        texte.pad_token = texte.eos_token
++
++    # Unsloth remplace `SFTConfig` et certains défauts : les valeurs effectives sont rendues.
++    configuration = SFTConfig(**entree["arguments"])
++    resultat["arguments_effectifs"] = json.loads(json.dumps(configuration.to_dict(), default=str))
++    entraineur = SFTTrainer(
++        model=modele,
++        args=configuration,
++        train_dataset=Dataset.from_list(exemples),
++        data_collator=Collateur(int(entree["pad_id"]), torch=torch),
++        processing_class=texte,
++        callbacks=[creer_suivi(entree["mesures"], TrainerCallback, torch)],
++    )
++    entraineur.train(resume_from_checkpoint=entree.get("checkpoint_depart"))
++    entraineur.model.save_pretrained(entree["dossier_adaptateur"])
++
++
++def principal(arguments: list[str]) -> int:
++    resultat: dict[str, Any] = {"ok": False}
++    try:
++        if len(arguments) != 1:
++            raise ValueError("usage : entrainer.py <entree.json>")
++        entree = json.loads(Path(arguments[0]).read_text(encoding="utf-8"))
++        entrainer(entree, resultat)
++        resultat["ok"] = True
++    except BaseException as exc:  # tout échec est rendu en JSON au parent
++        resultat["erreur"] = f"{type(exc).__name__} : {str(exc)[:2000]}"
++        traceback.print_exc()  # trace complète dans le journal, hors du run
++    resultat["versions"] = versions()
++    print(MARQUEUR + json.dumps(resultat, ensure_ascii=True), flush=True)
++    return 0 if resultat["ok"] else 1
++
++
++if __name__ == "__main__":
++    sys.exit(principal(sys.argv[1:]))
+diff --git a/src/slmsp/inference/processus.py b/src/slmsp/inference/processus.py
+index f7d8f11..7189caf 100644
+--- a/src/slmsp/inference/processus.py
++++ b/src/slmsp/inference/processus.py
+@@ -53,6 +53,9 @@ DELAI_ARRET: Final = 10.0
+ TOLERANCE_CREATION: Final = 0.01
+ """Écart maximal entre deux lectures de la date de création d'un même processus (s)."""
+ 
++PAS_ATTENTE: Final = 0.5
++"""Tranche d'attente sans délai (s) : sous Windows, une attente infinie ignore Ctrl+C."""
++
+ TAILLE_FIN_JOURNAL: Final = 4000
+ """Nombre de caractères de fin de journal cités dans un message d'erreur."""
+ 
+@@ -540,7 +543,11 @@ def executer(
+             cwd=cwd,
+         )
+         try:
+-            code = processus.attendre(delai)
++            if delai is None:  # par tranches, pour que Ctrl+C soit reçu pendant l'attente
++                while (code := processus.attendre(PAS_ATTENTE)) is None:
++                    pass
++            else:
++                code = processus.attendre(delai)
+         finally:
+             processus.arreter()
+         flux.seek(debut)
+diff --git a/src/slmsp/train/environnement.py b/src/slmsp/train/environnement.py
+index c668fae..5058a09 100644
+--- a/src/slmsp/train/environnement.py
++++ b/src/slmsp/train/environnement.py
+@@ -851,8 +851,8 @@ def projet_unsloth() -> Path:
+     return racine_projet() / "envs" / "unsloth"
+ 
+ 
+-def commande_unsloth(entree: Path, *, uv: str | None = None) -> list[str]:
+-    """`uv run --frozen --project envs/unsloth python envs/unsloth/sonde.py <entree>`.
++def commande_unsloth(entree: Path, *, uv: str | None = None, script: str = "sonde.py") -> list[str]:
++    """`uv run --frozen --project envs/unsloth python envs/unsloth/<script> <entree>`.
+ 
+     `--frozen` : la commande tourne sous `gpu.lock` ; uv utilise `envs/unsloth/uv.lock`
+     tel quel, sans le résoudre de nouveau ni le réécrire (pas de mise à jour silencieuse
+@@ -869,7 +869,7 @@ def commande_unsloth(entree: Path, *, uv: str | None = None) -> list[str]:
+         "--project",
+         str(projet),
+         "python",
+-        str(projet / "sonde.py"),
++        str(projet / script),
+         str(entree),
+     ]
+ 
+diff --git a/src/slmsp/train/methodes.py b/src/slmsp/train/methodes.py
+index 48848bf..c6766b4 100644
+--- a/src/slmsp/train/methodes.py
++++ b/src/slmsp/train/methodes.py
+@@ -13,7 +13,9 @@ chaque méthode par trois données, la base (nf4 4 bits ou bf16), les options de
+ | `rslora` | nf4 4 bits | `use_rslora=True` | `SFTTrainer` |
+ | `pissa` | bf16 (incompatible avec nf4) | `init_lora_weights="pissa"` | `SFTTrainer` |
+ 
+-`qlora-unsloth` est délégué à l'environnement isolé : indisponible jusqu'à la story 10.5.
++`qlora-unsloth` (nf4 4 bits, entraîneur `unsloth`) est une variante de vitesse : arguments de
++SFT sans le gradient checkpointing (celui d'Unsloth est posé dans `envs/unsloth/`), et
++entraînement délégué par `variante_unsloth` (story 10.5).
+ `assistant_only_loss` de TRL n'est pas utilisé : le jeu est pré-tokenisé avec les labels de
+ `train.masque`. La pile (torch, transformers, peft, trl) est injectée (`environnement.Pile`).
+ """
+@@ -32,7 +34,7 @@ from slmsp.train.config import RunConfig
+ from slmsp.train.couts import ARGUMENTS_TRAINER
+ from slmsp.train.environnement import ErreurQuantification, Pile
+ 
+-Entraineur = Literal["sft", "orpo"]
++Entraineur = Literal["sft", "orpo", "unsloth"]
+ 
+ 
+ @dataclass(frozen=True)
+@@ -56,6 +58,7 @@ PLANS: Final[Mapping[str, PlanMethode]] = {
+     "orpo": PlanMethode("orpo", True, entraineur="orpo"),
+     "rslora": PlanMethode("rslora", True, {"use_rslora": True}),
+     "pissa": PlanMethode("pissa", False, {"init_lora_weights": "pissa"}),
++    "qlora-unsloth": PlanMethode("qlora-unsloth", True, entraineur="unsloth"),
+ }
+ 
+ CIBLES_LORA: Final = "all-linear"
+@@ -63,12 +66,7 @@ CIBLES_LORA: Final = "all-linear"
+ 
+ 
+ def plan_methode(methode: str) -> PlanMethode:
+-    """Plan de `methode` ; lève `ConfigurationInvalide` pour `qlora-unsloth` ou une inconnue."""
+-    if methode == "qlora-unsloth":
+-        raise ConfigurationInvalide(
+-            "methode = qlora-unsloth : variante en environnement isolé, indisponible "
+-            "jusqu'à la story 10.5"
+-        )
++    """Plan de `methode` ; lève `ConfigurationInvalide` pour une méthode inconnue."""
+     try:
+         return PLANS[methode]
+     except KeyError:
+@@ -139,6 +137,7 @@ def arguments_entrainement(
+         per_device_train_batch_size=hp.taille_lot,
+         gradient_accumulation_steps=hp.accumulation,
+         learning_rate=hp.taux_apprentissage,
++        weight_decay=0.0,  # explicite : le `SFTConfig` d'Unsloth peut avoir un autre défaut
+         lr_scheduler_type=hp.planificateur,
+         warmup_steps=int(total * hp.echauffement_ratio),
+         logging_steps=1,
+@@ -166,6 +165,8 @@ def arguments_entrainement(
+         if cle in arguments:
+             raise ConfigurationInvalide(f"argument d'entraînement spécifique en conflit : {cle}")
+         arguments[cle] = valeur
++    if plan.entraineur == "unsloth":  # Unsloth pose son propre checkpointing
++        del arguments["gradient_checkpointing"], arguments["gradient_checkpointing_kwargs"]
+     return arguments
+ 
+ 
+diff --git a/src/slmsp/train/run.py b/src/slmsp/train/run.py
+index 2bed726..d4798cd 100644
+--- a/src/slmsp/train/run.py
++++ b/src/slmsp/train/run.py
+@@ -19,6 +19,9 @@
+ dernier checkpoint complet ; les coûts du segment vont dans `couts-2.json`, etc. Si
+ l'adaptateur a déjà été sauvegardé en entier (arrêt avant la fin du run), la reprise termine
+ le run sans réentraîner.
++
++Avec `methode = qlora-unsloth`, seul l'entraînement change : `variante_unsloth` le délègue à
++`envs/unsloth/` et le parent ne charge aucun poids.
+ """
+ 
+ from __future__ import annotations
+@@ -41,7 +44,7 @@ from slmsp.core.config import appliquer_environnement_impose, racine_projet
+ from slmsp.core.erreurs import ConfigurationInvalide, ManifesteInvalide
+ from slmsp.core.var import verrou_gpu
+ from slmsp.inference.serveur import charger_config_modele
+-from slmsp.train import chargement, environnement, methodes
++from slmsp.train import chargement, environnement, methodes, variante_unsloth
+ from slmsp.train.config import RunConfig, charger_config_couts, charger_run_config
+ from slmsp.train.couts import creer_callback, ecrire_mesures
+ from slmsp.train.masque import VERSION_MASQUE
+@@ -65,6 +68,10 @@ DEROGATION_ORPO: Final = (
+     "ORPO déroge au protocole de la campagne (FR-34) : paires de préférence "
+     "(réponse rejetée générée par le Modèle de base), point de départ = adaptateur SFT"
+ )
++DEROGATION_UNSLOTH: Final = (
++    "qlora-unsloth : variante de mesure de vitesse (story 10.5), hors des méthodes comptées "
++    "de la campagne"
++)
+ _MOTIF_CHECKPOINT: Final = re.compile(r"^checkpoint-(\d+)$")
+ FICHIERS_CHECKPOINT: Final = ("trainer_state.json", "optimizer.pt", "scheduler.pt")
+ """Écrits par `Trainer._save_checkpoint` (`trainer_state.json` en dernier) : checkpoint complet."""
+@@ -207,7 +214,7 @@ def executer(
+         config_poids, config.modele, exclure_vision=config_modele.exclure_vision
+     )
+     specifiques = (
+-        environnement.arguments_specifiques(config_poids) if plan.entraineur == "sft" else {}
++        environnement.arguments_specifiques(config_poids) if plan.entraineur != "orpo" else {}
+     )
+ 
+     fichier = chargement.NOM_PREFERENCES if plan.entraineur == "orpo" else chargement.NOM_TRAIN
+@@ -267,11 +274,13 @@ def executer(
+         "arguments_specifiques": specifiques,
+         "jeu": jeu.ligne(),
+         "appel_ids_verifies": appels,
+-        "derogation": DEROGATION_ORPO if plan.entraineur == "orpo" else None,
++        "derogation": {"orpo": DEROGATION_ORPO, "unsloth": DEROGATION_UNSLOTH}.get(plan.entraineur),
+     }
+     if reprendre_run is None:
+         verifier_campagne(config.campagne, attendus, racine=racine)
+ 
++    if plan.entraineur == "unsloth":
++        variante_unsloth.verifier_disponibilite()
+     commande = f"slmsp train run --config {chemin_config.name}"
+     with verrou_gpu(commande=commande):
+         if reprendre_run is None:
+@@ -367,6 +376,22 @@ def _entrainer(
+         NOM_LOG, {"evenement": "demarrage", "checkpoint": getattr(depart, "name", None)}
+     )
+ 
++    if plan.entraineur == "unsloth":
++        variante_unsloth.entrainer(
++            run,
++            config,
++            dossier_poids=dossier,
++            exemples=exemples,
++            arguments=arguments,
++            pad_id=int(tokenizer.pad_token_id),
++            checkpoint_depart=depart,
++            adaptateur=adaptateur,
++            config_couts=charger_config_couts(),
++            racine=racine,
++        )
++        run.ajouter_jsonl(NOM_LOG, {"evenement": "adaptateur", "dossier": DOSSIER_ADAPTATEUR})
++        return
++
+     pile.transformers.set_seed(config.graine)  # avant le chargement et l'adaptateur (W4.4)
+     modele = methodes.charger_modele(pile, dossier, plan, cpu=cpu)
+     if adaptateur_sft is not None:
+diff --git a/src/slmsp/train/variante_unsloth.py b/src/slmsp/train/variante_unsloth.py
+new file mode 100644
+index 0000000..bff6d93
+--- /dev/null
++++ b/src/slmsp/train/variante_unsloth.py
+@@ -0,0 +1,340 @@
++"""Variante de vitesse QLoRA Unsloth (story 10.5) : entraînement délégué en sous-processus.
++
++`run.executer` garde la validation, la pré-tokenisation, la campagne, `gpu.lock` et le run ;
++`entrainer` ne délègue que l'entraînement à `envs/unsloth/entrainer.py` (`slmsp` n'importe
++jamais `unsloth`). Emplacements, `<n>` étant le numéro du segment :
++
++- run : `unsloth-entree-<n>.json` (entrée sans chemin absolu), `unsloth-mesures-<n>.jsonl`
++  (écrit par le script), `unsloth-<n>.json` (commande, code, résultat) ;
++- `SLMSP_VAR_DIR/unsloth/` : entrée réelle, jeu pré-tokenisé et journal du sous-processus.
++
++La puissance et la mémoire NVML sont relevées ici (`envs/unsloth` n'a pas `pynvml`), et les
++coûts sont calculés par `couts.CallbackCouts`, en rejouant les événements du script.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import importlib
++import json
++import re
++import shutil
++import time
++from collections.abc import Mapping, Sequence
++from pathlib import Path
++from types import SimpleNamespace
++from typing import Any, Final
++
++from slmsp.core.artefacts import Run
++from slmsp.core.canonique import json_canonique
++from slmsp.core.config import env_sous_processus, racine_projet
++from slmsp.core.erreurs import ConfigurationInvalide, SlmspError
++from slmsp.core.var import dossier_var
++from slmsp.inference import processus
++from slmsp.train import environnement
++from slmsp.train.config import ConfigCouts, RunConfig
++from slmsp.train.couts import (
++    CallbackCouts,
++    EchantillonneurNvml,
++    MesuresCout,
++    Releve,
++    ecrire_mesures,
++)
++
++NOM_SCRIPT: Final = "entrainer.py"
++ROLE: Final = "unsloth-train"
++FICHIERS_ADAPTATEUR: Final = ("adapter_config.json", "adapter_model.safetensors")
++NVML_ABSENT: Final = "pynvml absent : énergie et VRAM NVML non mesurées"
++NVML_INDISPONIBLE: Final = "NVML indisponible : énergie et VRAM NVML non mesurées"
++SANS_FIN: Final = "entraînement sans événement de fin : fenêtre close au dernier pas"
++
++_CHEMIN_ABSOLU: Final = re.compile(
++    r"(?<![A-Za-z])[A-Za-z]:[\\/][^\s'\"<>|]*|(?<![\w$.\-/\\:])/(?:[^\s'\"/]+/)+[^\s'\"]*"
++)
++_SUITE_PORTABLE: Final = re.compile(r"\$SLMSP_(?:MODELS|VAR)_DIR[^\s'\"]*")
++
++
++class ErreurUnsloth(SlmspError):
++    """Échec de l'entraînement délégué à `envs/unsloth/`."""
++
++
++def verifier_disponibilite() -> None:
++    """`uv`, `envs/unsloth/entrainer.py` et `uv.lock` présents, sinon `ConfigurationInvalide`."""
++    projet = environnement.projet_unsloth()
++    manquants = [] if shutil.which("uv") else ["exécutable uv (PATH)"]
++    manquants += [
++        f"envs/unsloth/{n}" for n in (NOM_SCRIPT, "uv.lock") if not (projet / n).is_file()
++    ]
++    if manquants:
++        raise ConfigurationInvalide(
++            f"methode = qlora-unsloth indisponible, manquant : {', '.join(manquants)}"
++        )
++
++
++# --- Mesures ----------------------------------------------------------------------------------
++
++
++class _RelevesFiges:
++    """Relevés NVML déjà pris, présentés à `CallbackCouts` comme son échantillonneur."""
++
++    def __init__(self, releves: Sequence[Releve], erreurs: int) -> None:
++        self._releves = list(releves)
++        self.erreurs = erreurs
++
++    def arreter(self) -> None:
++        pass
++
++    def instantane(self) -> list[Releve]:
++        return list(self._releves)
++
++
++class _Rejeu(CallbackCouts):
++    """`CallbackCouts` alimenté par les événements du script : mêmes définitions que M1."""
++
++    def __init__(
++        self,
++        config: ConfigCouts,
++        releves: _RelevesFiges | None,
++        avertissement_nvml: str | None,
++        vram: tuple[int | None, int | None],
++    ) -> None:
++        self.instant = 0.0
++        alloue, reserve = vram
++        cuda = SimpleNamespace(
++            is_available=lambda: alloue is not None and reserve is not None,
++            max_memory_allocated=lambda _i: alloue,
++            max_memory_reserved=lambda _i: reserve,
++        )
++        super().__init__(config, torch=SimpleNamespace(cuda=cuda), horloge=lambda: self.instant)
++        self._figes = releves
++        self._avertissement_nvml = avertissement_nvml
++
++    def _ouvrir_nvml(self) -> None:
++        if self._avertissement_nvml is not None:
++            self._avertissements.append(self._avertissement_nvml)
++        self._echantillonneur = self._figes  # type: ignore[assignment]
++
++
++def _etat(evenement: Mapping[str, Any]) -> SimpleNamespace:
++    tokens = evenement.get("tokens")
++    return SimpleNamespace() if tokens is None else SimpleNamespace(num_input_tokens_seen=tokens)
++
++
++def mesures_depuis_evenements(
++    evenements: Sequence[Any],
++    releves: Sequence[Releve],
++    config: ConfigCouts,
++    *,
++    avertissement_nvml: str | None = None,
++    erreurs_nvml: int = 0,
++) -> MesuresCout | None:
++    """Coûts d'un segment d'après les événements du script et les relevés NVML du parent.
++
++    Seuls les relevés entre `debut` et `fin` comptent (le chargement du modèle est exclu).
++    Sans `fin`, le dernier `pas` clôt la fenêtre, avec un avertissement. Renvoie `None` sans
++    `debut`, ou sans aucun pas ni `fin` (rien n'a été entraîné).
++    """
++    utiles = [
++        e
++        for e in evenements
++        if isinstance(e, Mapping) and isinstance(e.get("instant"), int | float)
++    ]
++    debut = next((e for e in utiles if e.get("evenement") == "debut"), None)
++    pas = [e for e in utiles if e.get("evenement") == "pas"]
++    fin = next((e for e in utiles if e.get("evenement") == "fin"), None)
++    if debut is None or (not pas and fin is None):
++        return None
++    cloture = fin if fin is not None else pas[-1]
++    dans_fenetre = [r for r in releves if debut["instant"] <= r[0] <= cloture["instant"]]
++    rejeu = _Rejeu(
++        config,
++        None if avertissement_nvml else _RelevesFiges(dans_fenetre, erreurs_nvml),
++        avertissement_nvml,
++        (cloture.get("alloue"), cloture.get("reserve")),
++    )
++    rejeu.instant = debut["instant"]
++    rejeu.on_train_begin(SimpleNamespace(), _etat(debut), None)
++    for evenement in pas:
++        rejeu.instant = evenement["instant"]
++        rejeu.on_step_end(SimpleNamespace(), _etat(evenement), None)
++    rejeu.instant = cloture["instant"]
++    mesures = rejeu.mesures()
++    if fin is None:
++        mesures = mesures.model_copy(update={"avertissements": [*mesures.avertissements, SANS_FIN]})
++    return mesures
++
++
++def _ouvrir_nvml(config: ConfigCouts) -> tuple[EchantillonneurNvml | None, str | None]:
++    try:
++        nvml = importlib.import_module("pynvml")
++    except Exception:  # ImportError, mais aussi OSError (DLL introuvable)
++        return None, NVML_ABSENT
++    echantillonneur = EchantillonneurNvml(
++        nvml, config.periode_echantillonnage, config.indice_gpu, horloge=time.time
++    )
++    if not echantillonneur.ouvrir():
++        return None, NVML_INDISPONIBLE
++    echantillonneur.demarrer()
++    return echantillonneur, None
++
++
++# --- Artefacts sans chemin absolu -------------------------------------------------------------
++
++
++def _sans_chemins(objet: Any, racine: Path) -> Any:
++    """Copie de `objet` où tout chemin absolu est rendu portable (messages compris)."""
++    if isinstance(objet, Mapping):
++        return {cle: _sans_chemins(valeur, racine) for cle, valeur in objet.items()}
++    if isinstance(objet, list | tuple):
++        return [_sans_chemins(valeur, racine) for valeur in objet]
++    if not isinstance(objet, str):
++        return objet
++    # Les dossiers connus d'abord : ils peuvent contenir des espaces, que le motif couperait.
++    bases = [environnement.dossier_modeles(), dossier_var(), racine, racine_projet(), Path.home()]
++    texte = objet.replace("\\\\", "\\")
++    for base in sorted({Path(b).resolve() for b in bases}, key=lambda b: -len(str(b))):
++        portable = environnement.chemin_portable(base, racine=racine)
++        portable = "~" if base == Path.home().resolve() else portable
++        for forme in (str(base), base.as_posix()):
++            texte = texte.replace(forme, portable)
++    texte = _SUITE_PORTABLE.sub(lambda m: m.group().replace("\\", "/"), texte)
++    return _CHEMIN_ABSOLU.sub(
++        lambda m: environnement.chemin_portable(m.group(), racine=racine), texte
++    )
++
++
++def _json_run(run: Run, nom: str, contenu: Mapping[str, Any]) -> None:
++    run.ecrire(nom, json.dumps(contenu, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
++
++
++# --- Entraînement -----------------------------------------------------------------------------
++
++
++def _segment(run: Run) -> int:
++    n = 1
++    while (run.dossier / f"unsloth-entree-{n}.json").exists():
++        n += 1
++    return n
++
++
++def entrainer(
++    run: Run,
++    config: RunConfig,
++    *,
++    dossier_poids: Path,
++    exemples: Sequence[Mapping[str, Sequence[int]]],
++    arguments: Mapping[str, Any],
++    pad_id: int,
++    checkpoint_depart: Path | None,
++    adaptateur: Path,
++    config_couts: ConfigCouts,
++    racine: Path,
++) -> None:
++    """Entraîne dans `envs/unsloth/` (l'appelant tient `gpu.lock`) et archive les coûts.
++
++    Les coûts sont écrits même après un échec ou Ctrl+C, dès qu'un pas a eu lieu. Lève
++    `ErreurUnsloth` si le script échoue ou laisse un adaptateur incomplet.
++    """
++    n = _segment(run)
++    travail = environnement.dossier_travail_unsloth()
++    travail.mkdir(parents=True, exist_ok=True)
++    chemin_entree = travail / f"entree-{run.run_id}-{n}.json"
++    chemin_jeu = travail / f"jeu-{run.run_id}-{n}.json"
++    journal = travail / f"journal-{run.run_id}-{n}.log"
++    nom_mesures = f"unsloth-mesures-{n}.jsonl"
++
++    jeu = json_canonique([dict(exemple) for exemple in exemples])
++    hp = config.hyperparametres
++    entree: dict[str, Any] = {
++        "dossier_poids": str(dossier_poids),
++        "jeu": str(chemin_jeu),
++        "jeu_sha256": hashlib.sha256(jeu).hexdigest(),
++        "mesures": str((run.dossier / nom_mesures).resolve()),
++        "dossier_adaptateur": str(adaptateur.resolve()),
++        "checkpoint_depart": None
++        if checkpoint_depart is None
++        else str(checkpoint_depart.resolve()),
++        "pad_id": int(pad_id),
++        "longueur_max": config.longueur_max,
++        "graine": config.graine,
++        "lora": {"r": hp.lora_rang, "alpha": hp.lora_alpha, "dropout": hp.lora_dropout},
++        "arguments": dict(arguments),
++    }
++    _json_run(run, f"unsloth-entree-{n}.json", _sans_chemins(entree, racine))  # en premier
++    chemin_jeu.write_bytes(jeu)
++    chemin_entree.write_text(json.dumps(entree, ensure_ascii=False), encoding="utf-8")
++
++    commande = environnement.commande_unsloth(chemin_entree, script=NOM_SCRIPT)
++    echantillonneur, avertissement = _ouvrir_nvml(config_couts)
++    code: int | None = None
++    sortie = ""
++    debut = time.monotonic()
++    try:
++        code, sortie = processus.executer(
++            commande,
++            delai=None,  # un Run peut dépasser `DELAI_UNSLOTH`
++            role=ROLE,
++            journal=journal,
++            env=env_sous_processus(),
++            cwd=travail,
++        )
++    finally:
++        if echantillonneur is not None:
++            echantillonneur.arreter()
++        resultat = environnement.lire_resultat_unsloth(sortie)
++        evenements = run.lire_jsonl(nom_mesures)
++        versions = (resultat or {}).get("versions") or next(
++            (e.get("versions") for e in evenements if e.get("evenement") == "debut"), None
++        )
++        _json_run(
++            run,
++            f"unsloth-{n}.json",
++            _sans_chemins(
++                environnement.json_sur(
++                    {
++                        "commande": environnement.commande_portable(commande, racine=racine),
++                        "journal": environnement.chemin_portable(journal, racine=racine),
++                        "code": code,
++                        "duree_s": round(time.monotonic() - debut, 1),
++                        "resultat": resultat,
++                    }
++                ),
++                racine,
++            ),
++        )
++        mesures = mesures_depuis_evenements(
++            evenements,
++            [] if echantillonneur is None else echantillonneur.instantane(),
++            config_couts,
++            avertissement_nvml=avertissement,
++            erreurs_nvml=0 if echantillonneur is None else echantillonneur.erreurs,
++        )
++        if mesures is not None:
++            contexte = {
++                "config": run.manifeste.config,
++                "graine": run.manifeste.graine,
++                "environnement": run.manifeste.environnement.model_dump(mode="json"),
++                "run_id": run.run_id,
++                "environnement_unsloth": {"versions": versions},
++            }
++            ecrire_mesures(run, mesures, contexte)
++
++    if code != 0 or resultat is None or not resultat.get("ok"):
++        motif = (resultat or {}).get("erreur") or f"code de sortie {code} sans résultat"
++        raise ErreurUnsloth(
++            f"{_sans_chemins(str(motif), racine)} (journal : "
++            f"{environnement.chemin_portable(journal, racine=racine)})"
++        )
++    manquants = [nom for nom in FICHIERS_ADAPTATEUR if not (adaptateur / nom).is_file()]
++    if manquants:
++        raise ErreurUnsloth(
++            f"adaptateur incomplet, fichier(s) manquant(s) : {', '.join(manquants)}"
++        )
++
++
++__all__ = [
++    "ErreurUnsloth",
++    "entrainer",
++    "mesures_depuis_evenements",
++    "verifier_disponibilite",
++]
+diff --git a/tests/train/test_methodes.py b/tests/train/test_methodes.py
+index 13e6272..435bfe2 100644
+--- a/tests/train/test_methodes.py
++++ b/tests/train/test_methodes.py
+@@ -53,9 +53,14 @@ def test_plan_par_methode(
+     assert config_lora["r"] == 16
+ 
+ 
+-def test_qlora_unsloth_indisponible() -> None:
+-    with pytest.raises(ConfigurationInvalide, match="10.5"):
+-        methodes.plan_methode("qlora-unsloth")
++def test_plan_et_arguments_unsloth(tmp_path: Path) -> None:
++    plan = methodes.plan_methode("qlora-unsloth")
++    assert (plan.quantification_4bits, plan.lora, plan.entraineur) == (True, {}, "unsloth")
++    communs = {"dossier_checkpoints": tmp_path, "nb_exemples": 8}
++    unsloth = methodes.arguments_entrainement(_config(), plan, **communs)
++    sft = methodes.arguments_entrainement(_config(), methodes.plan_methode("qlora"), **communs)
++    absents = {"gradient_checkpointing", "gradient_checkpointing_kwargs"}
++    assert unsloth == {cle: valeur for cle, valeur in sft.items() if cle not in absents}
+ 
+ 
+ def test_arguments_sft(tmp_path: Path) -> None:
+diff --git a/tests/train/test_run.py b/tests/train/test_run.py
+index 36eba18..a495500 100644
+--- a/tests/train/test_run.py
++++ b/tests/train/test_run.py
+@@ -141,13 +141,6 @@ def test_orpo_lecture_de_l_adaptateur_sft_interdite(projet, pile, factices) -> N
+         module_run.executer(toml, racine=projet.racine, pile=pile)
+ 
+ 
+-def test_qlora_unsloth_refuse(projet, pile) -> None:
+-    with pytest.raises(ConfigurationInvalide, match="10.5"):
+-        module_run.executer(
+-            projet.ecrire_toml(methode="qlora-unsloth"), racine=projet.racine, pile=pile
+-        )
+-
+-
+ def test_cli_jeu_absent(projet, capsys: pytest.CaptureFixture[str]) -> None:
+     toml = projet.ecrire_toml()
+     assert main(["train", "run", "--config", str(toml), "--racine", str(projet.racine)]) == 1
+diff --git a/tests/train/test_unsloth.py b/tests/train/test_unsloth.py
+new file mode 100644
+index 0000000..d985941
+--- /dev/null
++++ b/tests/train/test_unsloth.py
+@@ -0,0 +1,564 @@
++"""Variante QLoRA Unsloth (story 10.5) : délégation, artefacts, coûts, arrêts.
++
++Un script factice est lancé par le vrai `processus.executer` (seule la commande `uv` est
++remplacée) ; NVML est un double. Contenus factices (D1).
++"""
++
++from __future__ import annotations
++
++import _thread
++import hashlib
++import importlib.util
++import json
++import random
++import shutil
++import sys
++import threading
++import time
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from slmsp.core.artefacts import ouvrir_run
++from slmsp.core.config import env_sous_processus, racine_projet
++from slmsp.core.erreurs import ConfigurationInvalide, RessourceOccupee
++from slmsp.core.var import dossier_var, verrou_gpu
++from slmsp.inference import processus
++from slmsp.train import chargement, environnement, methodes, variante_unsloth
++from slmsp.train import run as module_run
++from slmsp.train.config import charger_config_couts, charger_run_config
++from slmsp.train.couts import CallbackCouts
++
++FAUX_SCRIPT = r"""
++import json, os, sys, time
++from pathlib import Path
++
++entree = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
++mode = os.environ.get("FAUX_MODE", "ok")
++Path(sys.argv[1] + ".env").write_text(json.dumps(sorted(os.environ)), encoding="utf-8")
++versions = {"unsloth": "0.0-factice"}
++
++
++def noter(**evenement):
++    with open(entree["mesures"], "a", encoding="utf-8") as flux:
++        flux.write(json.dumps(evenement) + "\n")
++
++
++def finir(code, **resultat):
++    print("SLMSP-RESULTAT " + json.dumps({**resultat, "versions": versions}))
++    sys.exit(code)
++
++
++if mode == "sans-pas":
++    finir(1, ok=False, erreur="ImportError : unsloth factice")
++if mode == "sans-resultat":
++    sys.exit(3)
++noter(evenement="debut", instant=time.time(), tokens=0, versions=versions)
++time.sleep(0.5)
++noter(evenement="pas", instant=time.time(), tokens=10, alloue=100, reserve=200)
++if mode == "echec":
++    finir(1, ok=False, erreur="OutOfMemoryError : " + entree["dossier_poids"] + "/x.bin")
++noter(evenement="fin", instant=time.time(), alloue=100, reserve=200)
++adaptateur = Path(entree["dossier_adaptateur"])
++adaptateur.mkdir(parents=True)
++(adaptateur / "adapter_config.json").write_text("{}", encoding="utf-8")
++if mode != "incomplet":
++    (adaptateur / "adapter_model.safetensors").write_text("{}", encoding="utf-8")
++finir(0, ok=True, target_modules=["q_proj"], quantification={"load_in_4bit": True})
++"""
++
++
++class NvmlFactice:
++    """Carte à 100 W et 5000 octets utilisés."""
++
++    def nvmlInit(self) -> None: ...
++
++    def nvmlShutdown(self) -> None: ...
++
++    def nvmlDeviceGetHandleByIndex(self, indice: int) -> int:
++        return indice
++
++    def nvmlDeviceGetPowerUsage(self, poignee: int) -> int:
++        return 100_000
++
++    def nvmlDeviceGetMemoryInfo(self, poignee: int) -> SimpleNamespace:
++        return SimpleNamespace(used=5000)
++
++
++@pytest.fixture
++def faux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
++    """Remplace la commande `uv` par le script factice ; note l'état de `gpu.lock`."""
++    script = tmp_path / "faux_entrainer.py"
++    script.write_text(FAUX_SCRIPT, encoding="utf-8")
++    etat = SimpleNamespace(scripts=[], verrou_tenu=[])
++
++    def commande(entree: Path, **kw: str) -> list[str]:
++        etat.scripts.append(kw["script"])
++        try:
++            with verrou_gpu(commande="test"):
++                etat.verrou_tenu.append(False)
++        except RessourceOccupee:
++            etat.verrou_tenu.append(True)
++        return [sys.executable, str(script), str(entree)]
++
++    monkeypatch.setattr(environnement, "commande_unsloth", commande)
++    monkeypatch.setitem(sys.modules, "pynvml", NvmlFactice())
++    return etat
++
++
++def _toml(projet, **kw) -> Path:
++    return projet.ecrire_toml("v-unsloth", methode="qlora-unsloth", **kw)
++
++
++def _lancer(projet, pile, toml: Path, **kw) -> int:
++    return module_run.executer(toml, racine=projet.racine, pile=pile, sortie=lambda _m: None, **kw)
++
++
++def _run(projet, nom: str = "v-unsloth"):
++    (dossier,) = (projet.racine / "runs" / "train").glob(f"*-{nom}-*")
++    return ouvrir_run(dossier.name, racine=projet.racine)
++
++
++def _json(chemin: Path):
++    return json.loads(chemin.read_text(encoding="utf-8"))
++
++
++def _verifier_artefacts_portables(dossier: Path, tmp_path: Path) -> None:
++    interdits = {str(tmp_path), tmp_path.as_posix(), str(tmp_path).replace("\\", "\\\\")}
++    fichiers = [*dossier.glob("*.json"), *dossier.glob("*.jsonl")]
++    assert fichiers
++    for fichier in fichiers:
++        texte = fichier.read_text(encoding="utf-8")
++        assert not [i for i in interdits if i in texte], fichier.name
++        assert "input_ids" not in texte, fichier.name
++
++
++def test_nominal(projet, pile, faux, tmp_path, monkeypatch) -> None:
++    monkeypatch.setenv("HF_TOKEN", "jeton-factice")
++    monkeypatch.setenv("MISTRAL_API_KEY", "cle-factice")
++    projet.ecrire_jeu()
++    assert _lancer(projet, pile, projet.ecrire_toml("m1-qlora")) == 0
++    m1 = _run(projet, "m1-qlora")
++    exemples_m1 = pile.trainers[0].jeu
++    pile.ordre.clear()
++
++    assert _lancer(projet, pile, _toml(projet)) == 0
++    run = _run(projet)
++    assert run.statut_courant() == "complet"
++    assert pile.ordre == [] and len(pile.trainers) == 1  # parent : ni graine ni poids
++    assert faux.scripts == ["entrainer.py"] and faux.verrou_tenu == [True]
++
++    config = run.manifeste.config
++    assert config["invariants"] == m1.manifeste.config["invariants"]
++    assert config["derogation"] == module_run.DEROGATION_UNSLOTH
++    assert config["plan"]["entraineur"] == "unsloth"
++
++    travail = dossier_var() / "unsloth"
++    assert _json(travail / f"jeu-{run.run_id}-1.json") == exemples_m1
++    recu = _json(travail / f"entree-{run.run_id}-1.json.env")
++    assert "HF_TOKEN" not in recu and "MISTRAL_API_KEY" not in recu
++    entree = _json(travail / f"entree-{run.run_id}-1.json")
++    assert entree["pad_id"] == 0 and entree["checkpoint_depart"] is None
++    assert entree["lora"] == {"r": 16, "alpha": 32, "dropout": 0.0}
++    assert "gradient_checkpointing" not in entree["arguments"]
++    assert entree["arguments"]["seed"] == 7 and entree["arguments"]["optim"] == "adamw_torch"
++
++    couts = _json(run.dossier / "couts.json")
++    couts_m1 = _json(m1.dossier / "couts.json")
++    assert set(couts) == set(couts_m1) | {"environnement_unsloth"}
++    assert couts["environnement_unsloth"] == {"versions": {"unsloth": "0.0-factice"}}
++    assert couts["pas"] == 1 and couts["vram_max_allocated_octets"] == 100
++    assert couts["vram_max_reserved_octets"] == 200
++    assert couts["vram_max_nvml_octets"] == 5000 == couts["vram_max_octets"]
++    assert couts["puissance_moyenne_w"] == 100.0 and couts["energie_wh"] > 0
++    assert couts["duree_s"] >= 0.5
++    assert run.lire_jsonl("metriques.jsonl")[0]["evenement"] == "couts"
++    assert _json(run.dossier / "unsloth-1.json")["code"] == 0
++    assert (run.dossier / "adaptateur" / "adapter_model.safetensors").is_file()
++    assert run.lire_jsonl("log.jsonl")[-1]["evenement"] == "adaptateur"
++    _verifier_artefacts_portables(run.dossier, tmp_path)
++
++
++@pytest.mark.parametrize(
++    ("mode", "motif", "couts"),
++    [
++        ("echec", "OutOfMemoryError : \\$SLMSP_MODELS_DIR/granite-4.0-1b/hf/x.bin", True),
++        ("sans-pas", "ImportError : unsloth factice", False),
++        ("sans-resultat", "code de sortie 3 sans résultat", False),
++        ("incomplet", "adaptateur incomplet.*adapter_model.safetensors", True),
++    ],
++)
++def test_echec_du_script(
++    projet, pile, faux, tmp_path, monkeypatch, mode: str, motif: str, couts: bool
++) -> None:
++    monkeypatch.setenv("FAUX_MODE", mode)
++    projet.ecrire_jeu()
++    with pytest.raises(variante_unsloth.ErreurUnsloth, match=motif):
++        _lancer(projet, pile, _toml(projet))
++    run = _run(projet)
++    assert run.statut_courant() == "partiel-erreur"
++    assert (run.dossier / "couts.json").is_file() is couts
++    assert (run.dossier / "unsloth-1.json").is_file()
++    assert pile.trainers == []  # aucun repli sur TRL + PEFT
++    _verifier_artefacts_portables(run.dossier, tmp_path)
++
++
++def _interrompre(monkeypatch, *, pas: int, adaptateur: bool = False) -> None:
++    """`processus.executer` qui journalise `pas` pas puis reçoit Ctrl+C."""
++
++    def executer(commande, **kw):
++        entree = _json(Path(commande[-1]))
++        maintenant = time.time()
++        lignes = [
++            {"evenement": "debut", "instant": maintenant, "tokens": 0, "versions": {"a": "1"}}
++        ]
++        lignes += [
++            {"evenement": "pas", "instant": maintenant + i, "tokens": 10 * i}
++            for i in range(1, pas + 1)
++        ]
++        Path(entree["mesures"]).write_text(
++            "".join(json.dumps(ligne) + "\n" for ligne in lignes), encoding="utf-8"
++        )
++        checkpoint = Path(entree["arguments"]["output_dir"]) / "checkpoint-4"
++        checkpoint.mkdir(parents=True)
++        for nom in module_run.FICHIERS_CHECKPOINT:
++            (checkpoint / nom).write_text("{}", encoding="utf-8")
++        if adaptateur:
++            dossier = Path(entree["dossier_adaptateur"])
++            dossier.mkdir()
++            for nom in module_run.FICHIERS_ADAPTATEUR:
++                (dossier / nom).write_text("{}", encoding="utf-8")
++        raise KeyboardInterrupt
++
++    monkeypatch.setattr(processus, "executer", executer)
++
++
++def test_ctrl_c_puis_reprise(projet, pile, faux, monkeypatch) -> None:
++    projet.ecrire_jeu()
++    with monkeypatch.context() as contexte:
++        _interrompre(contexte, pas=4)
++        with pytest.raises(KeyboardInterrupt):
++            _lancer(projet, pile, _toml(projet))
++    run = _run(projet)
++    assert run.statut_courant() == "interrompu"
++    couts = _json(run.dossier / "couts.json")
++    assert couts["pas"] == 4 and couts["duree_s"] == pytest.approx(4)
++    assert couts["environnement_unsloth"] == {"versions": {"a": "1"}}
++    assert variante_unsloth.SANS_FIN in couts["avertissements"]
++    assert _json(run.dossier / "unsloth-1.json")["code"] is None
++
++    assert _lancer(projet, pile, _toml(projet), reprendre_run=run.run_id) == 0
++    entree = _json(dossier_var() / "unsloth" / f"entree-{run.run_id}-2.json")
++    assert Path(entree["checkpoint_depart"]).name == "checkpoint-4"
++    assert _json(run.dossier / "couts-2.json")["segment"] == 2
++    assert (run.dossier / "unsloth-entree-2.json").is_file()
++    assert run.statut_courant() == "complet"
++
++
++def test_ctrl_c_avant_le_premier_pas(projet, pile, faux, monkeypatch) -> None:
++    projet.ecrire_jeu()
++    _interrompre(monkeypatch, pas=0)
++    with pytest.raises(KeyboardInterrupt):
++        _lancer(projet, pile, _toml(projet))
++    assert not (_run(projet).dossier / "couts.json").exists()
++
++
++def test_reprise_adaptateur_complet_sans_sous_processus(projet, pile, faux, monkeypatch) -> None:
++    projet.ecrire_jeu()
++    _interrompre(monkeypatch, pas=1, adaptateur=True)
++    with pytest.raises(KeyboardInterrupt):
++        _lancer(projet, pile, _toml(projet))
++    run = _run(projet)
++    monkeypatch.setattr(processus, "executer", lambda *a, **k: pytest.fail("sous-processus lancé"))
++    assert _lancer(projet, pile, _toml(projet), reprendre_run=run.run_id) == 0
++    assert run.statut_courant() == "complet"
++
++
++def test_executer_sans_delai_reste_interruptible() -> None:
++    """Sous Windows, une attente infinie ne verrait Ctrl+C qu'à la fin de l'enfant."""
++    minuteur = threading.Timer(1.0, _thread.interrupt_main)
++    debut = time.monotonic()
++    minuteur.start()
++    try:
++        with pytest.raises(KeyboardInterrupt):
++            processus.executer([sys.executable, "-c", "import time; time.sleep(30)"])
++            time.sleep(0.1)
++    finally:
++        minuteur.cancel()
++    assert time.monotonic() - debut < 10
++    assert list((dossier_var() / "pids").glob("*.json")) == []  # processus tué
++
++
++@pytest.mark.parametrize("manquant", ["uv", "entrainer.py", "uv.lock"])
++def test_indisponible_aucun_run(projet, pile, tmp_path, monkeypatch, manquant: str) -> None:
++    faux_projet = tmp_path / "envs-unsloth"
++    faux_projet.mkdir()
++    for nom in {"entrainer.py", "uv.lock"} - {manquant}:
++        (faux_projet / nom).write_text("", encoding="utf-8")
++    monkeypatch.setattr(environnement, "projet_unsloth", lambda: faux_projet)
++    monkeypatch.setattr(shutil, "which", lambda _n: None if manquant == "uv" else "uv")
++    projet.ecrire_jeu()
++    with pytest.raises(ConfigurationInvalide, match=f"manquant : .*{manquant}"):
++        _lancer(projet, pile, _toml(projet))
++    assert not (projet.racine / "runs" / "train").exists()
++
++
++def test_jeu_absent_aucun_sous_processus(projet, pile, faux) -> None:
++    assert _lancer(projet, pile, _toml(projet)) == 1
++    assert faux.scripts == []
++
++
++@pytest.mark.parametrize("panne", ["import", "init"])
++def test_nvml_indisponible(projet, pile, faux, monkeypatch, panne: str) -> None:
++    def echouer() -> None:
++        raise RuntimeError("panne factice")
++
++    nvml = None if panne == "import" else SimpleNamespace(nvmlInit=echouer)
++    monkeypatch.setitem(sys.modules, "pynvml", nvml)
++    projet.ecrire_jeu()
++    assert _lancer(projet, pile, _toml(projet)) == 0
++    couts = _json(_run(projet).dossier / "couts.json")
++    assert couts["energie_wh"] is None and couts["vram_max_nvml_octets"] is None
++    attendu = (
++        variante_unsloth.NVML_ABSENT if panne == "import" else variante_unsloth.NVML_INDISPONIBLE
++    )
++    assert attendu in couts["avertissements"]
++
++
++@pytest.mark.parametrize("avec_tokens", [True, False])
++def test_mesures_egales_a_callback_couts(avec_tokens: bool) -> None:
++    config = charger_config_couts().model_copy(
++        update={"pas_chauffe": 2, "periode_echantillonnage": 1000.0}
++    )
++    horloge = [50.0]
++    torch = SimpleNamespace(
++        cuda=SimpleNamespace(
++            is_available=lambda: True,
++            max_memory_allocated=lambda _i: 300,
++            max_memory_reserved=lambda _i: 400,
++        )
++    )
++    callback = CallbackCouts(config, torch=torch, nvml=NvmlFactice(), horloge=lambda: horloge[0])
++    etat = SimpleNamespace(num_input_tokens_seen=0) if avec_tokens else SimpleNamespace()
++    callback.on_train_begin(SimpleNamespace(), etat, None)
++    evenements = [{"evenement": "debut", "instant": 50.0}]
++    if avec_tokens:
++        evenements[0]["tokens"] = 0
++    for i, instant in enumerate((53.0, 55.0, 56.0, 60.0), start=1):
++        horloge[0] = instant
++        pas = {"evenement": "pas", "instant": instant}
++        if avec_tokens:
++            etat.num_input_tokens_seen = pas["tokens"] = 100 * i
++        callback.on_step_end(SimpleNamespace(), etat, None)
++        evenements.append(pas)
++    horloge[0] = 61.0
++    callback.on_train_end(SimpleNamespace(), etat, None)
++    evenements.append({"evenement": "fin", "instant": 61.0, "alloue": 300, "reserve": 400})
++    releves = [(10.0, 999.0, 9), (50.0, 100.0, 5000), (61.0, 100.0, 5000), (70.0, 999.0, 9999)]
++
++    mesures = variante_unsloth.mesures_depuis_evenements(evenements, releves, config)
++    assert mesures == callback.mesures()
++    assert mesures.releves_nvml == 2 and mesures.duree_s == 11.0
++    assert mesures.debit_tokens_par_s == (pytest.approx(200 / 5) if avec_tokens else None)
++
++
++def test_mesures_sans_debut_ou_sans_pas() -> None:
++    config = charger_config_couts()
++    debut = {"evenement": "debut", "instant": 1.0}
++    pas = {"evenement": "pas", "instant": 2.0}
++    assert variante_unsloth.mesures_depuis_evenements([pas], [], config) is None
++    assert variante_unsloth.mesures_depuis_evenements([debut], [], config) is None
++
++
++def _script():
++    chemin = racine_projet() / "envs" / "unsloth" / "entrainer.py"
++    specification = importlib.util.spec_from_file_location("entrainer_unsloth", chemin)
++    module = importlib.util.module_from_spec(specification)
++    specification.loader.exec_module(module)
++    return module
++
++
++def test_collateur_du_script_egal_a_celui_de_m1() -> None:
++    exemples = [
++        {"input_ids": [5, 6, 7], "labels": [-100, 6, 7]},
++        {"input_ids": [8], "labels": [8]},
++    ]
++    attendu = chargement.CollateurMasque(3)(exemples)
++    assert _script().Collateur(3)(exemples) == attendu
++    assert attendu["input_ids"][1] == [8, 3, 3]
++
++
++def test_script_charge_sans_unsloth_et_refuse_un_jeu_altere(tmp_path, capsys) -> None:
++    module = _script()
++    jeu = tmp_path / "jeu.json"
++    jeu.write_text("[]", encoding="utf-8")
++    with pytest.raises(ValueError, match="SHA-256 du jeu pré-tokenisé différent"):
++        module.lire_jeu(str(jeu), "0" * 64)
++    assert module.principal([]) == 1
++    ligne = capsys.readouterr().out.strip().splitlines()[-1]
++    resultat = environnement.lire_resultat_unsloth(ligne)
++    assert ligne.isascii() and resultat["ok"] is False
++    assert resultat["erreur"] == "ValueError : usage : entrainer.py <entree.json>"
++
++
++def test_corps_du_script_avec_bibliotheques_factices(tmp_path, monkeypatch, capsys) -> None:
++    """`entrainer` exécuté en entier ; seules les bibliothèques externes sont des doubles.
++
++    Le faux `SFTConfig` a un `weight_decay` par défaut non nul, comme une version modifiée par
++    Unsloth : la valeur de M1 (0.0) doit être passée explicitement.
++    """
++    vus = SimpleNamespace()
++
++    class Lineaire: ...
++
++    class Modele:
++        config = SimpleNamespace(use_cache=True, quantization_config={"load_in_4bit": True})
++
++        def named_modules(self):
++            return [("a.q_proj", Lineaire()), ("b.q_proj", Lineaire()), ("lm_head", Lineaire())]
++
++        def save_pretrained(self, dossier: str) -> None:
++            Path(dossier).mkdir()
++
++    class Rapide:
++        @staticmethod
++        def from_pretrained(**kw):
++            vus.chargement = kw
++            return Modele(), SimpleNamespace(pad_token=None, eos_token="<fin>")
++
++        @staticmethod
++        def get_peft_model(modele, **kw):
++            vus.lora = kw
++            return modele
++
++    class Config:
++        def __init__(self, **kw) -> None:
++            self.valeurs = {"weight_decay": 0.01, **kw}
++
++        def to_dict(self):
++            return self.valeurs
++
++    class Entraineur:
++        def __init__(self, **kw) -> None:
++            vus.entraineur = kw
++            self.model = kw["model"]
++
++        def train(self, resume_from_checkpoint=None) -> None:
++            vus.reprise = resume_from_checkpoint
++            etat = SimpleNamespace(num_input_tokens_seen=5)
++            (suivi,) = vus.entraineur["callbacks"]
++            for evenement in (suivi.on_train_begin, suivi.on_step_end, suivi.on_train_end):
++                evenement(None, etat, None)
++
++    torch = SimpleNamespace(
++        bfloat16="bf16",
++        nn=SimpleNamespace(Linear=Lineaire),
++        cuda=SimpleNamespace(is_available=lambda: False),
++    )
++    doubles = {
++        "unsloth": SimpleNamespace(FastLanguageModel=Rapide),
++        "torch": torch,
++        "datasets": SimpleNamespace(Dataset=SimpleNamespace(from_list=list)),
++        "transformers": SimpleNamespace(TrainerCallback=object, set_seed=lambda _g: None),
++        "trl": SimpleNamespace(SFTConfig=Config, SFTTrainer=Entraineur),
++    }
++    for nom, double in doubles.items():
++        monkeypatch.setitem(sys.modules, nom, double)
++    module = _script()
++    for nom in module.ENV_HORS_LIGNE:  # posées par le script : rendues à la fin du test
++        monkeypatch.setenv(nom, "1")
++
++    exemples = [{"input_ids": [5, 6], "labels": [-100, 6]}]
++    jeu = json.dumps(exemples).encode()
++    (tmp_path / "jeu.json").write_bytes(jeu)
++    config = charger_run_config(
++        racine_projet() / "config" / "runs" / "v-qlora-unsloth-granite-4.0-1b.toml"
++    )
++    entree = {
++        "dossier_poids": "poids",
++        "jeu": str(tmp_path / "jeu.json"),
++        "jeu_sha256": hashlib.sha256(jeu).hexdigest(),
++        "mesures": str(tmp_path / "mesures.jsonl"),
++        "dossier_adaptateur": str(tmp_path / "adaptateur"),
++        "checkpoint_depart": "checkpoint-4",
++        "pad_id": 0,
++        "longueur_max": 64,
++        "graine": 1,
++        "lora": {"r": 16, "alpha": 32, "dropout": 0.0},
++        "arguments": methodes.arguments_entrainement(
++            config,
++            methodes.plan_methode("qlora-unsloth"),
++            dossier_checkpoints=tmp_path / "checkpoints",
++            nb_exemples=1,
++        ),
++    }
++    (tmp_path / "entree.json").write_text(json.dumps(entree), encoding="utf-8")
++
++    code = module.principal([str(tmp_path / "entree.json")])
++    resultat = environnement.lire_resultat_unsloth(capsys.readouterr().out)
++    assert code == 0, resultat
++    assert resultat["arguments_effectifs"] == entree["arguments"]
++    assert resultat["arguments_effectifs"]["weight_decay"] == 0.0
++    assert resultat["target_modules"] == ["q_proj"]
++    assert resultat["quantification"] == {"load_in_4bit": True}
++    assert vus.chargement["load_in_4bit"] is True and vus.chargement["local_files_only"] is True
++    assert vus.lora["r"] == 16 and vus.lora["random_state"] == 1
++    assert vus.entraineur["train_dataset"] == exemples and vus.reprise == "checkpoint-4"
++    lignes = (tmp_path / "mesures.jsonl").read_text(encoding="utf-8").splitlines()
++    evenements = [json.loads(ligne) for ligne in lignes]
++    assert [e["evenement"] for e in evenements] == ["debut", "pas", "fin"]
++    assert (tmp_path / "adaptateur").is_dir()
++
++
++def test_toml_de_la_variante_ne_change_que_la_methode() -> None:
++    dossier = racine_projet() / "config" / "runs"
++    m1 = charger_run_config(dossier / "m1-qlora-granite-4.0-1b.toml").model_dump()
++    variante = charger_run_config(dossier / "v-qlora-unsloth-granite-4.0-1b.toml").model_dump()
++    assert variante == {**m1, "methode": "qlora-unsloth"}
++
++
++@pytest.mark.gpu
++@pytest.mark.lent
++def test_reel_sur_tokens_aleatoires(tmp_path: Path) -> None:
++    dossier = environnement.dossier_modeles() / "granite-4.0-1b" / "hf"
++    if not (dossier / "config.json").is_file() or not shutil.which("uv"):
++        pytest.skip("poids granite-4.0-1b ou uv absents")
++    tirage = random.Random(1)
++    exemples = [{"input_ids": [tirage.randrange(10, 1000) for _ in range(64)]} for _ in range(2)]
++    for exemple in exemples:
++        exemple["labels"] = list(exemple["input_ids"])
++    jeu = json.dumps(exemples).encode()
++    (tmp_path / "jeu.json").write_bytes(jeu)
++    config = charger_run_config(
++        racine_projet() / "config" / "runs" / "v-qlora-unsloth-granite-4.0-1b.toml"
++    )
++    arguments = methodes.arguments_entrainement(
++        config,
++        methodes.plan_methode("qlora-unsloth"),
++        dossier_checkpoints=tmp_path / "checkpoints",
++        nb_exemples=16,
++        specifiques=environnement.arguments_specifiques(_json(dossier / "config.json")),
++    )
++    entree = {
++        "dossier_poids": str(dossier),
++        "jeu": str(tmp_path / "jeu.json"),
++        "jeu_sha256": hashlib.sha256(jeu).hexdigest(),
++        "mesures": str(tmp_path / "mesures.jsonl"),
++        "dossier_adaptateur": str(tmp_path / "adaptateur"),
++        "checkpoint_depart": None,
++        "pad_id": 0,
++        "longueur_max": 64,
++        "graine": 1,
++        "lora": {"r": 16, "alpha": 32, "dropout": 0.0},
++        "arguments": arguments,
++    }
++    (tmp_path / "entree.json").write_text(json.dumps(entree), encoding="utf-8")
++    with verrou_gpu(commande="test unsloth"):
++        code, sortie = processus.executer(
++            environnement.commande_unsloth(tmp_path / "entree.json", script="entrainer.py"),
++            env=env_sous_processus(),
++            cwd=tmp_path,
++        )
++    assert code == 0, sortie[-3000:]
++    assert (tmp_path / "adaptateur" / "adapter_model.safetensors").is_file()

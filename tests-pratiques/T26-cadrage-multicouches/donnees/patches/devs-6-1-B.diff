@@ -1,0 +1,1541 @@
+diff --git a/src/wavedevsecops/diagnostic/__init__.py b/src/wavedevsecops/diagnostic/__init__.py
+index ad640a6..30cf0c1 100644
+--- a/src/wavedevsecops/diagnostic/__init__.py
++++ b/src/wavedevsecops/diagnostic/__init__.py
+@@ -7,7 +7,7 @@ exception visible. Chaque résultat peut être émis en `diagnostic_check` via `
+ 
+ from __future__ import annotations
+ 
+-from collections.abc import Callable, Mapping
++from collections.abc import Callable, Iterable, Mapping
+ from pathlib import Path
+ from typing import Any
+ from urllib.parse import urlsplit
+@@ -33,6 +33,19 @@ def load_texts(settings: Settings | None = None) -> dict[str, Any]:
+     return yaml.safe_load(path.read_text(encoding="utf-8"))
+ 
+ 
++def missing_tools(tool_ids: Iterable[str], settings: Settings | None = None) -> dict[str, str]:
++    """`{identifiant: libellé}` des outils que `toolrun.resolve` ne donne pas `ok` (AD-16).
++
++    Chaque outil distinct est sondé une fois ; les autres outils du registre ne le sont pas.
++    """
++    settings = settings or get_settings()
++    missing = [t for t in dict.fromkeys(tool_ids) if not toolrun.resolve(t, settings).ok]
++    if not missing:
++        return {}
++    texts = load_texts(settings)["tools"]
++    return {t: (texts.get(t) or {}).get("label", t) for t in missing}
++
++
+ def mask_proxy(url: str) -> str:
+     """`http://user:secret@proxy.corp:3128/x` -> `http://***@proxy.corp:3128` (secret masqué)."""
+     candidate = url if "://" in url else f"http://{url}"
+diff --git a/src/wavedevsecops/progress/facts.py b/src/wavedevsecops/progress/facts.py
+index 1176366..bc25067 100644
+--- a/src/wavedevsecops/progress/facts.py
++++ b/src/wavedevsecops/progress/facts.py
+@@ -24,6 +24,9 @@ from wavedevsecops.progress import FILENAME, _read_json, ensure_progress, write_
+ 
+ FactKind = Literal["step_validated", "quiz_first_attempt", "hint_opened", "scenario_completed"]
+ ScenarioState = Literal["todo", "in_progress", "done"]
++TRACK_KEY = "track"
++"""Parcours choisi, à la racine de `progress.json` (Story 6.1)."""
++KNOWN_TRACKS = ("llm", "no_ai")
+ 
+ 
+ class Fact(BaseModel):
+@@ -132,6 +135,25 @@ class ProgressStore:
+                 return []
+             return list(_read_json(path).get("facts") or [])
+ 
++    def track(self) -> str | None:
++        """Parcours choisi ; `None` si absent ou inconnu. Ne crée ni ne modifie rien.
++
++        Un fichier illisible ou d'une version future lève `AppError`.
++        """
++        with self._lock:
++            if not (self.data_dir / FILENAME).exists():
++                return None
++            value = ensure_progress(self.data_dir, datetime.now().astimezone()).get(TRACK_KEY)
++            return value if value in KNOWN_TRACKS else None
++
++    def set_track(self, track: str) -> None:
++        """Enregistre le parcours choisi sans toucher aux faits."""
++        if track not in KNOWN_TRACKS:
++            raise ValueError(f"parcours inconnu : {track!r}")
++        with self._lock:
++            data = ensure_progress(self.data_dir, datetime.now().astimezone())
++            write_json_atomic(self.data_dir / FILENAME, {**data, TRACK_KEY: track})
++
+     def submit(self, facts: list[Fact]) -> list[Fact]:
+         """Ajoute les faits nouveaux ; rend ceux qui ont été ajoutés (doublons ignorés).
+ 
+diff --git a/src/wavedevsecops/scenarios/model.py b/src/wavedevsecops/scenarios/model.py
+index 54e4dfa..cd37edf 100644
+--- a/src/wavedevsecops/scenarios/model.py
++++ b/src/wavedevsecops/scenarios/model.py
+@@ -59,6 +59,8 @@ class Scenario(BaseModel):
+     """Faux : scénario interne (gabarit d'exercice, empreinte de référence), jamais proposé à
+     l'apprenant dans le catalogue."""
+     station: int | None = Field(default=None, ge=0, le=4)
++    order: int | None = Field(default=None, ge=1)
++    """Rang conseillé dans le catalogue ; sans rang, après les scénarios numérotés."""
+     tracks: list[Track] = Field(min_length=1)
+     """Parcours servis ; un espace par parcours (AD-5)."""
+     tools: list[str] = Field(default_factory=list)
+diff --git a/src/wavedevsecops/web/catalogue.py b/src/wavedevsecops/web/catalogue.py
+index 8aa21ca..62011db 100644
+--- a/src/wavedevsecops/web/catalogue.py
++++ b/src/wavedevsecops/web/catalogue.py
+@@ -1,12 +1,11 @@
+-"""Catalogue (première version) et ouverture d'un espace de travail (Story 2.3).
++"""Catalogue et ouverture d'un espace de travail (Stories 2.3 et 6.1).
+ 
+-- `GET /api/catalogue` : la section « Socle git », avec les scénarios déclarés dans
+-  `content/scenarios/` (titre, modes, parcours) ;
++- `GET /api/catalogue` : le parcours choisi, le sélecteur et la section « Socle git » (scénarios
++  de `content/scenarios/` de ce parcours, dans l'ordre conseillé, avec état et disponibilité) ;
++- `GET` et `POST /api/track` : lit ou enregistre le parcours choisi ;
+ - `POST /api/open` : ouvre l'espace d'un mode (le prépare s'il n'existe pas) et rend son
+-  `workspace_id` ; le parcours par défaut est le parcours sans IA ;
++  `workspace_id` ; refuse si un outil requis manque ; sans `track`, parcours sans IA ;
+ - `GET /api/workspaces/<workspace_id>` : titre et mode du scénario d'un espace.
+-
+-La Story 6.1 étend cet écran (choix du parcours, états, cartes indisponibles).
+ """
+ 
+ from __future__ import annotations
+@@ -26,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
+ from wavedevsecops import toolrun
+ from wavedevsecops.config import Settings, get_settings
+ from wavedevsecops.contracts import AppError
++from wavedevsecops.diagnostic import missing_tools
+ from wavedevsecops.engine import (
+     OperationRefused,
+     WorkspaceManager,
+@@ -33,15 +33,36 @@ from wavedevsecops.engine import (
+     parse_workspace_id,
+     workspace_id_for,
+ )
++from wavedevsecops.progress.facts import (
++    KNOWN_TRACKS,
++    ProgressStore,
++    ScenarioProgress,
++    ScenarioState,
++)
+ from wavedevsecops.scenarios import LoadedScenario, ScenarioError, load_scenario, scenario_files
+ 
+ log = logging.getLogger("wavedevsecops")
+ 
+ DEFAULT_TRACK = "no_ai"
+-"""Parcours d'ouverture par défaut : le parcours sans IA (le choix de parcours vient en 6.1)."""
++"""Parcours d'ouverture par défaut : le parcours sans IA (demande sans `track`)."""
+ SOCLE_SECTION = "socle-git"
+ SOCLE_TITLE = "Socle git"
+ SOCLE_SUBTITLE = "Les gestes git de base, dans un dépôt qui ne risque rien."
++PICKER_QUESTION = (
++    "Choisissez votre parcours. Les deux suivent la même progression ; "
++    "seul le code d'exercice change."
++)
++TRACK_OPTIONS = (
++    ("llm", "Parcours LLM", "Le code d'exercice appelle un modèle de langage."),
++    ("no_ai", "Parcours sans IA", "Le code d'exercice est du Python sans modèle de langage."),
++)
++STATE_TEXTS: dict[ScenarioState, str] = {
++    "todo": "À faire",
++    "in_progress": "En cours",
++    "done": "Terminé",
++}
++BASE_TOOL = "git"
++"""Requis par tout scénario, même si `tools` l'omet."""
+ 
+ 
+ class _ChainModel(BaseModel):
+@@ -211,38 +232,108 @@ def default_track(loaded: LoadedScenario) -> str:
+     return DEFAULT_TRACK if DEFAULT_TRACK in tracks else tracks[0]
+ 
+ 
+-def catalogue_body(settings: Settings) -> dict[str, Any]:
++def detail_text(progress: ScenarioProgress) -> str:
++    """« n sur m du premier coup · k indice(s) » ; vide pour un scénario « À faire »."""
++    if progress.state == "todo":
++        return ""
++    parts: list[str] = []
++    if progress.quiz_total:
++        parts.append(f"{progress.quiz_correct} sur {progress.quiz_total} du premier coup")
++    hints = progress.hints
++    if hints or progress.quiz_total:
++        parts.append(f"{hints} indice{'s' if hints > 1 else ''}")
++    return " · ".join(parts)
++
++
++def picker_body() -> dict[str, Any]:
++    return {
++        "question_text": PICKER_QUESTION,
++        "options": [
++            {"track": track, "label_text": label, "description_text": description}
++            for track, label, description in TRACK_OPTIONS
++        ],
++    }
++
++
++def required_tools(loaded: LoadedScenario) -> list[str]:
++    return list(dict.fromkeys([BASE_TOOL, *loaded.scenario.tools]))
++
++
++def _unavailable_text(labels: list[str]) -> str:
++    return f"Nécessite {', '.join(labels)}" if labels else ""
++
++
++def track_body(settings: Settings) -> dict[str, Any]:
++    """Lit le disque : à appeler hors de la boucle d'événements."""
++    track = ProgressStore.for_dir(settings.resolved_data_dir()).track()
++    return {"track": track, "picker": picker_body()}
++
++
++def _sections(settings: Settings, store: ProgressStore, track: str) -> list[dict[str, Any]]:
++    listed = [
++        loaded
++        for loaded in load_catalogue(settings)
++        if loaded.scenario.catalogue
++        and loaded.scenario.section in (None, SOCLE_SECTION)
++        and track in loaded.scenario.tracks
++    ]
++    states = store.all_progress()
++    # Une sonde par outil distinct et par requête.
++    missing = missing_tools([t for item in listed for t in required_tools(item)], settings)
+     grouped: dict[str, dict[str, Any]] = {}
+-    for loaded in load_catalogue(settings):
++    for loaded in listed:
+         scenario = loaded.scenario
+-        if not scenario.catalogue or scenario.section not in (None, SOCLE_SECTION):
+-            continue
+         entry = grouped.setdefault(
+             scenario.scenario_id,
+-            {"scenario_id": scenario.scenario_id, "title": scenario.title_text, "modes": []},
++            {
++                "scenario_id": scenario.scenario_id,
++                "title": scenario.title_text,
++                "order": None,
++                "modes": [],
++            },
+         )
+-        track = default_track(loaded)
++        if scenario.order is not None:
++            entry["order"] = min(scenario.order, entry["order"] or scenario.order)
++        progress = states.get((track, scenario.scenario_id, scenario.mode), ScenarioProgress())
++        labels = [missing[t] for t in required_tools(loaded) if t in missing]
+         entry["modes"].append(
+             {
+                 "mode": scenario.mode,
+                 "tracks": list(scenario.tracks),
+                 "track": track,
+                 "workspace_id": workspace_id_for(track, scenario.key),
++                "state": progress.state,
++                "state_text": STATE_TEXTS[progress.state],
++                "detail_text": detail_text(progress),
++                "available": not labels,
++                "reason_text": _unavailable_text(labels),
+             }
+         )
+-    scenarios = sorted(grouped.values(), key=lambda s: s["scenario_id"])
++    scenarios = sorted(
++        grouped.values(),
++        key=lambda s: (s["order"] is None, s["order"] or 0, s["scenario_id"]),
++    )
+     for entry in scenarios:
+         entry["modes"].sort(key=lambda m: m["mode"])
++    return [
++        {
++            "key": SOCLE_SECTION,
++            "title": SOCLE_TITLE,
++            "subtitle": SOCLE_SUBTITLE,
++            "scenarios": scenarios,
++        }
++    ]
++
++
++def catalogue_body(settings: Settings) -> dict[str, Any]:
++    """Lit le disque et sonde les outils : à appeler hors de la boucle d'événements."""
++    store = ProgressStore.for_dir(settings.resolved_data_dir())
++    track = store.track()
+     return {
+         "default_track": DEFAULT_TRACK,
+-        "sections": [
+-            {
+-                "key": SOCLE_SECTION,
+-                "title": SOCLE_TITLE,
+-                "subtitle": SOCLE_SUBTITLE,
+-                "scenarios": scenarios,
+-            }
+-        ],
++        "track": track,
++        "picker": picker_body(),
++        "sections": [] if track is None else _sections(settings, store, track),
+     }
+ 
+ 
+@@ -265,9 +356,47 @@ def install_catalogue_routes(app: FastAPI, manager: WorkspaceManager, settings:
+                 return True
+         return manager.layout(workspace_id).root.is_dir()
+ 
++    def refused_data(error: AppError) -> JSONResponse:
++        return _refusal(409, f"{error.cause_text} {error.action_text}")
++
+     @app.get("/api/catalogue")
+     async def catalogue() -> Response:
+-        return JSONResponse(await asyncio.to_thread(catalogue_body, settings))
++        try:
++            return JSONResponse(await asyncio.to_thread(catalogue_body, settings))
++        except AppError as error:
++            return refused_data(error)
++
++    @app.get("/api/track")
++    async def read_track() -> Response:
++        try:
++            return JSONResponse(await asyncio.to_thread(track_body, settings))
++        except AppError as error:
++            return refused_data(error)
++
++    @app.post("/api/track")
++    async def choose_track(request: Request) -> Response:
++        try:
++            track = json.loads((await request.body()).decode("utf-8"))["track"]
++        except UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError:
++            return _refusal(422, "Le choix du parcours est illisible. Rechargez la page.")
++        if track not in KNOWN_TRACKS:
++            return _refusal(422, "Ce parcours n'existe pas. Rechargez la page.")
++
++        def save() -> dict[str, Any]:
++            ProgressStore.for_dir(settings.resolved_data_dir()).set_track(track)
++            return track_body(settings)
++
++        try:
++            return JSONResponse(await asyncio.to_thread(save))
++        except AppError as error:
++            return refused_data(error)
++        except OSError as error:
++            log.warning("Parcours non enregistré : %s", error)
++            return _refusal(
++                409,
++                "Le parcours n'a pas pu être enregistré. Vérifiez le dossier de données, "
++                "puis réessayez.",
++            )
+ 
+     @app.post("/api/open")
+     async def open_workspace(request: Request) -> Response:
+@@ -283,6 +412,10 @@ def install_catalogue_routes(app: FastAPI, manager: WorkspaceManager, settings:
+         if track not in loaded.scenario.tracks:
+             return _refusal(422, "Ce scénario n'est pas proposé dans ce parcours.")
+         workspace_id = workspace_id_for(track, loaded.scenario.key)
++        missing = await asyncio.to_thread(missing_tools, required_tools(loaded), settings)
++        if missing:
++            reason = _unavailable_text(list(missing.values()))
++            return _refusal(409, f"{reason}. Voir le diagnostic.")
+ 
+         def open_it() -> bool:
+             """Vrai si l'espace est en préparation, faux s'il existait déjà.
+diff --git a/src/wavedevsecops/web/static/css/shell.css b/src/wavedevsecops/web/static/css/shell.css
+index c45d3e2..d044d07 100644
+--- a/src/wavedevsecops/web/static/css/shell.css
++++ b/src/wavedevsecops/web/static/css/shell.css
+@@ -239,6 +239,16 @@ body {
+   accent-color: var(--color-primary);
+ }
+ 
++/* Menu « Parcours ▾ » */
++.path-menu-option {
++  justify-content: flex-start;
++  gap: var(--space-2);
++}
++
++.path-menu-mark {
++  width: 1em;
++}
++
+ /* Zone principale */
+ main {
+   flex: 1;
+diff --git a/src/wavedevsecops/web/static/css/workspace.css b/src/wavedevsecops/web/static/css/workspace.css
+index 3dd8802..c584c7d 100644
+--- a/src/wavedevsecops/web/static/css/workspace.css
++++ b/src/wavedevsecops/web/static/css/workspace.css
+@@ -1,4 +1,4 @@
+-/* Catalogue (première version) et disposition principale de l'espace de travail. */
++/* Catalogue et disposition principale de l'espace de travail. */
+ main.is-workspace {
+   max-width: none;
+ }
+@@ -32,10 +32,104 @@ main.is-workspace {
+     var(--font-family-pane-title);
+ }
+ 
++.scenario-card-header {
++  display: flex;
++  align-items: center;
++  gap: var(--space-2);
++}
++
++.scenario-order {
++  display: inline-grid;
++  flex: none;
++  place-items: center;
++  min-width: var(--order-disc-size);
++  height: var(--order-disc-size);
++  border-radius: var(--radius-full);
++  background: var(--color-ink-fill);
++  color: var(--color-on-ink);
++  font: var(--font-weight-number) var(--font-size-number) / 1 var(--font-family-number);
++}
++
++/* Une colonne par mode. */
+ .scenario-modes {
++  display: grid;
++  grid-auto-flow: column;
++  grid-auto-columns: minmax(0, 1fr);
++  gap: var(--space-3);
++}
++
++.scenario-mode {
++  display: grid;
++  align-content: start;
++  justify-items: start;
++  gap: var(--space-2);
++}
++
++.scenario-mode p,
++.scenario-mode-title {
++  margin: 0;
++}
++
++.scenario-state {
++  padding: 0 var(--space-2);
++  border: 2px solid var(--color-muted);
++  border-radius: var(--radius-full);
++}
++
++.scenario-state.is-in_progress {
++  background: var(--color-primary-soft);
++  border-color: var(--color-primary);
++}
++
++.scenario-state.is-done {
++  background: var(--color-ink-fill);
++  border-color: var(--color-ink-fill);
++  color: var(--color-on-ink);
++}
++
++/* Carte indisponible : tirets, sans relief ni opacité. */
++.scenario-card.is-unavailable {
++  background: var(--color-discipline-neutral-soft);
++  border: 2px dashed var(--color-muted);
++  box-shadow: none;
++  color: var(--color-ink-soft);
++}
++
++/* Choix du parcours : deux pilules radio. */
++.path-picker {
++  margin: 0;
++  padding: 0;
++  border: 0;
++}
++
++.path-picker-question {
++  padding: 0;
++  margin-bottom: var(--space-3);
++}
++
++.path-picker-options {
+   display: flex;
+   flex-wrap: wrap;
++  gap: var(--space-4);
++}
++
++.path-picker-pill {
++  display: inline-flex;
++  align-items: center;
+   gap: var(--space-2);
++  min-height: var(--picker-height);
++  padding: 0 var(--space-4);
++  font: var(--font-weight-label) var(--font-size-label) / 1 var(--font-family-label);
++  background: var(--color-surface);
++  border: 2px solid var(--color-muted);
++  border-radius: var(--radius-full);
++  cursor: pointer;
++}
++
++.path-picker-pill:has(input:checked) {
++  background: var(--color-primary);
++  border-color: var(--color-primary);
++  color: var(--color-on-primary);
+ }
+ 
+ .scenario-card-alert:empty {
+@@ -730,6 +824,14 @@ main.is-workspace {
+ }
+ 
+ @media (max-width: 640px) {
++  .scenario-cards {
++    grid-template-columns: minmax(0, 1fr);
++  }
++
++  .scenario-modes {
++    grid-auto-flow: row;
++  }
++
+   .workspace {
+     grid-template-columns: minmax(0, 1fr);
+     height: auto;
+diff --git a/src/wavedevsecops/web/static/js/catalogue.js b/src/wavedevsecops/web/static/js/catalogue.js
+index 27fef80..0ac3bea 100644
+--- a/src/wavedevsecops/web/static/js/catalogue.js
++++ b/src/wavedevsecops/web/static/js/catalogue.js
+@@ -1,17 +1,22 @@
+-// Catalogue, première version : la section « Socle git » liste les scénarios déclarés dans
+-// `content/scenarios/`, avec leurs modes. Un clic sur un mode ouvre son espace de travail, dans
+-// le parcours sans IA par défaut. La Story 6.1 étend cet écran (parcours, états, cartes
+-// indisponibles) sans le remplacer.
++// Catalogue : le choix du parcours (`path-picker`), puis la section « Socle git » avec une carte
++// par scénario et une colonne par mode. Ordre, états, scores et disponibilité viennent du serveur
++// (AD-2) : ici, on ne fait que dessiner.
+ import { el } from "./dom.js";
+ 
+ export const NO_SCENARIO_TEXT = "Aucun scénario n'est déclaré dans cette installation.";
++export const UNAVAILABLE_TEXT = "⊘ Indisponible";
++export const DIAGNOSTIC_LINK_TEXT = "Voir le diagnostic";
+ 
+ export async function openMode(scenario, mode, { fetchImpl = (...a) => fetch(...a) } = {}) {
+   const response = await fetchImpl("/api/open", {
+     method: "POST",
+     credentials: "same-origin",
+     headers: { "Content-Type": "application/json" },
+-    body: JSON.stringify({ scenario_id: scenario.scenario_id, mode: mode.mode }),
++    body: JSON.stringify({
++      scenario_id: scenario.scenario_id,
++      mode: mode.mode,
++      track: mode.track,
++    }),
+   });
+   const body = await response.json();
+   if (!response.ok) throw new Error(body.reason_text || "Le scénario n'a pas pu s'ouvrir.");
+@@ -22,55 +27,122 @@ export function workspacePath(workspaceId) {
+   return `/espace/${encodeURIComponent(workspaceId)}`;
+ }
+ 
+-function card(scenario, onOpen) {
+-  const article = el("article", "scenario-card");
+-  const title = el("h3", "scenario-card-title");
+-  title.textContent = scenario.title;
+-  const modes = el("div", "scenario-modes");
++function textNode(tag, className, text, attrs = {}) {
++  const node = el(tag, className, attrs);
++  node.textContent = text;
++  return node;
++}
++
++function picker(catalogue, onChoose) {
++  const group = el("fieldset", "path-picker");
++  group.append(textNode("legend", "path-picker-question", catalogue.picker.question_text));
++  const options = el("div", "path-picker-options");
+   const alert = el("p", "scenario-card-alert", { role: "alert" });
+-  for (const mode of scenario.modes) {
+-    const button = el("button", "btn btn-secondary", { type: "button", "data-mode": mode.mode });
+-    button.textContent = `Ouvrir en mode ${mode.mode}`;
+-    button.setAttribute("aria-label", `Ouvrir ${scenario.title} en mode ${mode.mode}`);
+-    button.addEventListener("click", async () => {
++  const radios = [];
++  for (const option of catalogue.picker.options) {
++    const id = `path-picker-${option.track}`;
++    const choice = el("div", "path-picker-choice");
++    const label = el("label", "path-picker-pill", { for: id });
++    const radio = el("input", "", {
++      type: "radio",
++      id,
++      name: "path-picker",
++      value: option.track,
++      "aria-describedby": `${id}-text`,
++    });
++    radio.checked = option.track === catalogue.track;
++    radio.addEventListener("change", async () => {
+       alert.textContent = "";
+       try {
+-        await onOpen(scenario, mode);
++        await onChoose(option.track);
+       } catch (err) {
++        // L'écran reste en place : la coche revient au parcours enregistré.
++        for (const [other, track] of radios) other.checked = track === catalogue.track;
+         alert.textContent = err.message;
+       }
+     });
+-    modes.append(button);
++    radios.push([radio, option.track]);
++    label.append(radio, option.label_text);
++    choice.append(label, textNode("p", "btn-reason", option.description_text, { id: `${id}-text` }));
++    options.append(choice);
++  }
++  group.append(options, alert);
++  return group;
++}
++
++function column(scenario, mode, onOpen, alert) {
++  const block = el("div", "scenario-mode", { "data-mode": mode.mode });
++  block.append(
++    textNode("h4", "scenario-mode-title", `Mode ${mode.mode}`),
++    textNode("p", `scenario-state is-${mode.state}`, mode.state_text),
++  );
++  if (mode.detail_text) block.append(textNode("p", "scenario-detail", mode.detail_text));
++  if (!mode.available) {
++    const reason = textNode("p", "scenario-reason", `${mode.reason_text} · `);
++    reason.append(textNode("a", "", DIAGNOSTIC_LINK_TEXT, { href: "/diagnostic" }));
++    block.append(textNode("p", "scenario-unavailable", UNAVAILABLE_TEXT), reason);
++    return block;
++  }
++  const button = textNode("button", "btn btn-secondary", `Ouvrir en mode ${mode.mode}`, {
++    type: "button",
++    "data-mode": mode.mode,
++    "aria-label": `Ouvrir ${scenario.title} en mode ${mode.mode}`,
++  });
++  button.addEventListener("click", async () => {
++    alert.textContent = "";
++    try {
++      await onOpen(scenario, mode);
++    } catch (err) {
++      alert.textContent = err.message;
++    }
++  });
++  block.append(button);
++  return block;
++}
++
++function card(scenario, onOpen) {
++  const unavailable = scenario.modes.every((mode) => !mode.available);
++  const article = el("article", unavailable ? "scenario-card is-unavailable" : "scenario-card");
++  const header = el("div", "scenario-card-header");
++  if (scenario.order != null) {
++    header.append(textNode("span", "scenario-order", String(scenario.order)));
+   }
+-  article.append(title, modes, alert);
++  header.append(textNode("h3", "scenario-card-title", scenario.title));
++  const modes = el("div", "scenario-modes");
++  const alert = el("p", "scenario-card-alert", { role: "alert" });
++  for (const mode of scenario.modes) modes.append(column(scenario, mode, onOpen, alert));
++  article.append(header, modes, alert);
+   return article;
+ }
+ 
+-/** Dessine le catalogue dans `container` ; `onOpen(scenario, mode)` ouvre l'espace. */
+-export function renderCatalogue(container, catalogue, onOpen) {
+-  container.replaceChildren();
++/**
++ * Dessine le catalogue dans `container` ; `onOpen(scenario, mode)` ouvre l'espace,
++ * `onChoose(track)` enregistre le parcours.
++ */
++export function renderCatalogue(container, catalogue, onOpen, onChoose) {
++  container.replaceChildren(picker(catalogue, onChoose));
+   for (const section of catalogue.sections) {
+     const block = el("section", "catalogue-section", {
+       "aria-labelledby": `catalogue-${section.key}`,
+     });
+-    const heading = el("h2", "catalogue-title", { id: `catalogue-${section.key}` });
+-    heading.textContent = section.title;
+-    const subtitle = el("p", "subtitle");
+-    subtitle.textContent = section.subtitle;
++    const heading = textNode("h2", "catalogue-title", section.title, {
++      id: `catalogue-${section.key}`,
++    });
+     const cards = el("div", "scenario-cards");
+-    if (section.scenarios.length === 0) {
+-      const empty = el("p", "empty");
+-      empty.textContent = NO_SCENARIO_TEXT;
+-      cards.append(empty);
+-    }
++    if (section.scenarios.length === 0) cards.append(textNode("p", "empty", NO_SCENARIO_TEXT));
+     for (const scenario of section.scenarios) cards.append(card(scenario, onOpen));
+-    block.append(heading, subtitle, cards);
++    block.append(heading, textNode("p", "subtitle", section.subtitle), cards);
+     container.append(block);
+   }
+ }
+ 
+ export async function loadCatalogue({ fetchImpl = (...a) => fetch(...a) } = {}) {
+   const response = await fetchImpl("/api/catalogue", { cache: "no-store", credentials: "same-origin" });
+-  if (!response.ok) throw new Error(`/api/catalogue : ${response.status}`);
++  if (!response.ok) {
++    const body = await response.json().catch(() => ({}));
++    const error = new Error(`/api/catalogue : ${response.status}`);
++    error.reasonText = body.reason_text;
++    throw error;
++  }
+   return response.json();
+ }
+diff --git a/src/wavedevsecops/web/static/js/main.js b/src/wavedevsecops/web/static/js/main.js
+index a0e8043..c6ccdc0 100644
+--- a/src/wavedevsecops/web/static/js/main.js
++++ b/src/wavedevsecops/web/static/js/main.js
+@@ -5,12 +5,12 @@ import { renderBadge, refreshBadge, renderDiagnosticPage } from "./diagnostic.js
+ import { initDisplayMenu } from "./display.js";
+ import { STOPPED_MESSAGE, watchHealth } from "./health.js";
+ import { currentSurface, renderNav } from "./nav.js";
++import { chooseTrack, loadTrack, mountPathMenu } from "./path-menu.js";
+ import { connectWorkspace, createStore } from "./store.js";
+ import "./views.js";
+ import { mountWorkspace } from "./workspace.js";
+ 
+ const WORKSPACE_PATH = /^\/espace\/([^/]+)$/;
+-const TRACKS = { no_ai: "Parcours sans IA", llm: "Parcours LLM" };
+ const LOAD_FAILED = "Le catalogue n'a pas pu être lu. Rechargez la page.";
+ const WORKSPACE_MISSING = "Cet espace n'existe pas. Revenez au catalogue.";
+ 
+@@ -47,25 +47,65 @@ async function showWorkspace(container, workspaceId) {
+   } catch (err) {
+     return message(container, WORKSPACE_MISSING);
+   }
++  let choice = null;
++  try {
++    choice = await loadTrack();
++  } catch (err) {
++    // Sans les libellés, l'espace s'ouvre quand même, sans menu de parcours.
++  }
++  const options = choice ? choice.picker.options : [];
++  const label = options.find((option) => option.track === info.track)?.label_text;
+   document.getElementById("page-title").textContent = info.title;
+-  document.getElementById("page-subtitle").textContent =
+-    `${TRACKS[info.track] || info.track} · Mode ${info.mode}`;
++  // Sans libellé, le mode seul : jamais l'identifiant technique du parcours.
++  document.getElementById("page-subtitle").textContent = [label, `Mode ${info.mode}`]
++    .filter(Boolean)
++    .join(" · ");
+   document.title = `${info.title} · WaveDevSecOps`;
+   const store = createStore();
+   mountWorkspace(container, { title: info.title, store, chain: info.chain, track: info.track });
++  // Après `mountWorkspace` : « Parcours ▾ » précède « Volets ▾ ».
++  mountPathMenu({ track: info.track, options, onChosen: () => window.location.assign("/") });
+   connectWorkspace(store, workspaceId);
+ }
+ 
+ async function showCatalogue(container) {
++  let catalogue;
+   try {
+-    const catalogue = await loadCatalogue();
+-    renderCatalogue(container, catalogue, async (scenario, mode) => {
+-      const opened = await openMode(scenario, mode);
+-      window.location.assign(workspacePath(opened.workspace_id));
+-    });
++    catalogue = await loadCatalogue();
+   } catch (err) {
+-    message(container, LOAD_FAILED);
++    message(container, err.reasonText || LOAD_FAILED);
++    return;
+   }
++  const open = async (scenario, mode) => {
++    const opened = await openMode(scenario, mode);
++    window.location.assign(workspacePath(opened.workspace_id));
++  };
++  const choose = async (track) => {
++    await chooseTrack(track);
++    await showCatalogue(container);
++    document.getElementById(`path-picker-${track}`)?.focus();
++  };
++  renderCatalogue(container, catalogue, open, choose);
++  mountPathMenu({
++    track: catalogue.track,
++    options: catalogue.picker.options,
++    onChosen: async () => {
++      await showCatalogue(container);
++      document.getElementById("path-menu-trigger")?.focus();
++    },
++  });
++}
++
++// Sur les pages sans catalogue ni espace : changer de parcours ne change pas de page.
++async function showPathMenu(choice) {
++  mountPathMenu({
++    track: choice.track,
++    options: choice.picker.options,
++    onChosen: async (body) => {
++      await showPathMenu(body);
++      document.getElementById("path-menu-trigger")?.focus();
++    },
++  });
+ }
+ 
+ async function start() {
+@@ -91,6 +131,7 @@ async function start() {
+     if (badgeLink) refreshBadge(badgeLink);
+     await showWorkspace(container, decodeURIComponent(workspace[1]));
+   } else if (current && current.key === "diagnostic") {
++    loadTrack().then(showPathMenu, () => {});
+     await renderDiagnosticPage(container, {
+       onReport: (report) => badgeLink && renderBadge(badgeLink, report),
+     });
+diff --git a/src/wavedevsecops/web/static/js/path-menu.js b/src/wavedevsecops/web/static/js/path-menu.js
+new file mode 100644
+index 0000000..d11bc78
+--- /dev/null
++++ b/src/wavedevsecops/web/static/js/path-menu.js
+@@ -0,0 +1,116 @@
++// Menu « Parcours ▾ » de l'en-tête (Story 6.1) et appels du choix de parcours. Les libellés et les
++// raisons de refus viennent du serveur (AD-2).
++import { el } from "./dom.js";
++
++export const SAVE_FAILED = "Le parcours n'a pas pu être enregistré. Réessayez.";
++
++export async function loadTrack({ fetchImpl = (...a) => fetch(...a) } = {}) {
++  const response = await fetchImpl("/api/track", { cache: "no-store", credentials: "same-origin" });
++  if (!response.ok) throw new Error(`/api/track : ${response.status}`);
++  return response.json();
++}
++
++/** Enregistre le parcours ; rejette avec la raison à montrer. */
++export async function chooseTrack(track, { fetchImpl = (...a) => fetch(...a) } = {}) {
++  let response;
++  let body;
++  try {
++    response = await fetchImpl("/api/track", {
++      method: "POST",
++      credentials: "same-origin",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({ track }),
++    });
++    body = await response.json();
++  } catch (err) {
++    throw new Error(SAVE_FAILED);
++  }
++  if (!response.ok) throw new Error(body.reason_text || SAVE_FAILED);
++  return body;
++}
++
++// Écouteurs posés sur `document` par le menu précédent, retirés quand on le redessine.
++let release = () => {};
++
++/**
++ * Pose le menu en tête de `.site-nav-tools` (à monter après `mountWorkspace`, pour précéder
++ * « Volets »). `track` est le parcours affiché ; `onChosen(body)` suit un choix enregistré.
++ */
++export function mountPathMenu({ track, options, onChosen, fetchImpl }) {
++  const tools = document.querySelector(".site-nav-tools");
++  if (!tools) return null;
++  release();
++  document.getElementById("path-menu")?.remove();
++
++  const current = options.find((option) => option.track === track);
++  if (!current) return null;
++  const menu = el("div", "menu", { id: "path-menu" });
++  const trigger = el("button", "menu-trigger", {
++    type: "button",
++    id: "path-menu-trigger",
++    "aria-haspopup": "true",
++    "aria-expanded": "false",
++    "aria-controls": "path-menu-popup",
++  });
++  const caret = el("span", "", { "aria-hidden": "true" });
++  caret.textContent = "▾";
++  trigger.append(`${current.label_text} `, caret);
++  const popup = el("div", "menu-popup", {
++    id: "path-menu-popup",
++    role: "group",
++    "aria-label": "Parcours",
++    hidden: true,
++  });
++  const alert = el("p", "scenario-card-alert", { role: "alert" });
++
++  function setOpen(open, returnFocus) {
++    popup.hidden = !open;
++    trigger.setAttribute("aria-expanded", String(open));
++    if (!open && returnFocus) trigger.focus();
++  }
++
++  for (const option of options) {
++    const selected = option.track === track;
++    const button = el("button", "btn btn-reset path-menu-option", {
++      type: "button",
++      "data-track": option.track,
++      "aria-current": selected ? "true" : null,
++    });
++    const mark = el("span", "path-menu-mark", { "aria-hidden": "true" });
++    mark.textContent = selected ? "✓" : "";
++    button.append(mark, option.label_text);
++    button.addEventListener("click", async () => {
++      if (selected) return setOpen(false, true);
++      alert.textContent = "";
++      try {
++        const body = await chooseTrack(option.track, { fetchImpl });
++        setOpen(false, true);
++        await onChosen(body);
++      } catch (err) {
++        alert.textContent = err.message;
++      }
++    });
++    popup.append(button);
++  }
++  popup.append(alert);
++  menu.append(trigger, popup);
++  tools.prepend(menu);
++
++  trigger.addEventListener("click", () => setOpen(popup.hidden, false));
++  const onKeydown = (event) => {
++    if (event.key === "Escape" && !popup.hidden) {
++      event.stopPropagation();
++      setOpen(false, true);
++    }
++  };
++  const onClick = (event) => {
++    if (!popup.hidden && !menu.contains(event.target)) setOpen(false, false);
++  };
++  document.addEventListener("keydown", onKeydown);
++  document.addEventListener("click", onClick);
++  release = () => {
++    document.removeEventListener("keydown", onKeydown);
++    document.removeEventListener("click", onClick);
++  };
++  return menu;
++}
+diff --git a/tests/test_catalogue.py b/tests/test_catalogue.py
+index 64152c6..6392345 100644
+--- a/tests/test_catalogue.py
++++ b/tests/test_catalogue.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ 
+ import http.client
+ import json
++import shutil
+ import time
+ from collections.abc import Iterator
+ from pathlib import Path
+@@ -12,7 +13,8 @@ import pytest
+ 
+ from wavedevsecops import cli, toolrun
+ from wavedevsecops.config import Settings
+-from wavedevsecops.web.catalogue import chain_body
++from wavedevsecops.progress.facts import Fact, ProgressStore, ScenarioProgress
++from wavedevsecops.web.catalogue import PICKER_QUESTION, chain_body, detail_text
+ 
+ WAIT_S = 60.0
+ 
+@@ -55,9 +57,11 @@ def call(inst: cli.Instance, method: str, path: str, cookie: dict, body: object
+ def test_catalogue_liste_le_socle_git_avec_titres_et_modes(
+     instance: cli.Instance, cookie: dict
+ ) -> None:
++    status, _ = call(instance, "POST", "/api/track", cookie, {"track": "no_ai"})
++    assert status == 200
+     status, body = call(instance, "GET", "/api/catalogue", cookie)
+     assert status == 200
+-    assert body["default_track"] == "no_ai"
++    assert body["default_track"] == "no_ai" and body["track"] == "no_ai"
+     (section,) = body["sections"]
+     assert section["title"] == "Socle git"
+     by_id = {s["scenario_id"]: s for s in section["scenarios"]}
+@@ -73,6 +77,11 @@ def test_catalogue_liste_le_socle_git_avec_titres_et_modes(
+         "tracks": ["llm", "no_ai"],
+         "track": "no_ai",
+         "workspace_id": "no_ai.bac-a-sable-libre.A",
++        "state": "todo",
++        "state_text": "À faire",
++        "detail_text": "",
++        "available": True,
++        "reason_text": "",
+     }
+ 
+ 
+@@ -240,3 +249,236 @@ def test_chaine_invalide_journalisee_sans_bandeau(
+     with caplog.at_level("WARNING", logger="wavedevsecops"):
+         assert chain_body(1, settings) is None
+     assert "contenu invalide" in caplog.text and expected in caplog.text
++
++
++# --- Story 6.1 : parcours, ordre, états et disponibilité ---------------------------------
++
++# Identifiants dans un ordre alphabétique contraire à `order`.
++IDS = ["huit", "sept", "six", "cinq", "quatre", "trois", "deux", "un"]
++ORDERED = ["un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit"]
++
++
++def _write_scenario(content: Path, scenario_id: str, mode: str = "A", extra: str = "") -> None:
++    if "tracks:" not in extra:
++        extra += "tracks: [llm, no_ai]\n"
++    (content / "scenarios" / f"{scenario_id}.{mode}.yaml").write_text(
++        f"schema_version: 1\nscenario_id: {scenario_id}\nmode: {mode}\n"
++        f"title_text: Essai {scenario_id}\n{extra}template: empty\n"
++        "setup:\n"
++        "  - op: write_file\n    path: qui.txt\n"
++        f'    content: "{scenario_id}"\n    as: fichier\n'
++        "  - op: commit\n    message: Premier\n    as: premier\n"
++        "steps: []\n",
++        encoding="utf-8",
++    )
++
++
++@pytest.fixture
++def essais(tmp_path: Path, git_path: Path) -> Iterator[cli.Instance]:
++    content = tmp_path / "content"
++    shutil.copytree(Path(__file__).parents[1] / "content", content)
++    shutil.rmtree(content / "scenarios")
++    (content / "scenarios").mkdir()
++    for order, scenario_id in enumerate(ORDERED, start=1):
++        _write_scenario(content, scenario_id, extra=f"order: {order}\ntools: [git]\n")
++    _write_scenario(content, "un", "B", "order: 1\ntools: [gitleaks]\n")
++    _write_scenario(content, "libre")
++    _write_scenario(content, "ailleurs", extra="section: stations\n")
++    _write_scenario(content, "interne", extra="catalogue: false\n")
++    _write_scenario(content, "seul-llm", extra="tracks: [llm]\n")
++    inst = cli.start_instance(Settings(data_dir=tmp_path / "data", content_dir=content))
++    try:
++        yield inst
++    finally:
++        inst.stop()
++
++
++def _cookie(inst: cli.Instance) -> dict[str, str]:
++    return cookie.__wrapped__(inst)
++
++
++def _choose(inst: cli.Instance, auth: dict, track: str) -> dict:
++    status, body = call(inst, "POST", "/api/track", auth, {"track": track})
++    assert status == 200, body
++    status, body = call(inst, "GET", "/api/catalogue", auth)
++    assert status == 200
++    return body
++
++
++def test_sans_choix_le_catalogue_ne_propose_que_le_selecteur(
++    instance: cli.Instance, cookie: dict
++) -> None:
++    status, body = call(instance, "GET", "/api/catalogue", cookie)
++    assert status == 200
++    assert body["track"] is None and body["sections"] == []
++    assert body["picker"]["question_text"] == PICKER_QUESTION
++    assert PICKER_QUESTION == (
++        "Choisissez votre parcours. Les deux suivent la même progression ; "
++        "seul le code d'exercice change."
++    )
++    assert [o["track"] for o in body["picker"]["options"]] == ["llm", "no_ai"]
++    assert all(o["description_text"] for o in body["picker"]["options"])
++
++
++def test_choix_retrouve_apres_relance(tmp_path: Path, git_path: Path) -> None:
++    for expected, choice in ((None, "llm"), ("llm", "no_ai"), ("no_ai", None)):
++        inst = cli.start_instance(Settings(data_dir=tmp_path / "data"))
++        try:
++            auth = _cookie(inst)
++            status, body = call(inst, "GET", "/api/track", auth)
++            assert (status, body["track"]) == (200, expected)
++            if choice:
++                assert _choose(inst, auth, choice)["track"] == choice
++        finally:
++            inst.stop()
++
++
++@pytest.mark.parametrize(
++    "body",
++    [b"pas du json", b"\xff", {}, [], {"track": "autre"}, {"track": ["llm"]}, {"track": None}],
++)
++def test_choix_illisible_ou_inconnu(instance: cli.Instance, cookie: dict, body: object) -> None:
++    status, answer = call(instance, "POST", "/api/track", cookie, body)
++    assert status == 422 and "parcours" in answer["reason_text"]
++
++
++@pytest.mark.parametrize(
++    ("content", "expected"),
++    [("pas du json", "illisible"), ('{"schema_version": 2}', "plus récente")],
++)
++def test_donnees_refusees_en_409_sans_modification(
++    instance: cli.Instance, cookie: dict, content: str, expected: str
++) -> None:
++    path = instance.data_dir / "progress.json"
++    path.write_text(content, encoding="utf-8")
++    for method, url, body in (
++        ("GET", "/api/catalogue", None),
++        ("GET", "/api/track", None),
++        ("POST", "/api/track", {"track": "llm"}),
++    ):
++        status, answer = call(instance, method, url, cookie, body)
++        assert status == 409 and expected in answer["reason_text"], (url, answer)
++    assert path.read_text(encoding="utf-8") == content
++
++
++def test_parcours_derriere_le_cookie_et_l_origine(instance: cli.Instance, cookie: dict) -> None:
++    assert call(instance, "GET", "/api/track", {})[0] == 401
++    assert call(instance, "POST", "/api/track", {}, {"track": "llm"})[0] == 401
++    conn = http.client.HTTPConnection(cli.HOST, instance.port, timeout=10)
++    conn.request("POST", "/api/track", body=b'{"track": "llm"}', headers=cookie)
++    assert conn.getresponse().status == 403
++    conn.close()
++
++
++def test_ordre_modes_et_scenarios_listes(essais: cli.Instance) -> None:
++    body = _choose(essais, _cookie(essais), "no_ai")
++    (section,) = body["sections"]
++    assert section["title"] == "Socle git"
++    listed = section["scenarios"]
++    assert [s["scenario_id"] for s in listed] == [*ORDERED, "libre"]
++    assert [s["order"] for s in listed] == [1, 2, 3, 4, 5, 6, 7, 8, None]
++    assert [m["mode"] for m in listed[0]["modes"]] == ["A", "B"]
++    assert [m["mode"] for m in listed[1]["modes"]] == ["A"]
++    assert {m["track"] for s in listed for m in s["modes"]} == {"no_ai"}
++    llm = _choose(essais, _cookie(essais), "llm")["sections"][0]["scenarios"]
++    assert [s["scenario_id"] for s in llm] == [*ORDERED, "libre", "seul-llm"]
++
++
++def test_etats_du_parcours_choisi(essais: cli.Instance) -> None:
++    def fact(kind: str, scenario_id: str, **extra: object) -> Fact:
++        return Fact(
++            kind=kind,
++            track="llm",
++            scenario_id=scenario_id,
++            mode="A",
++            workspace_id=f"llm.{scenario_id}.A",
++            epoch=1,
++            op_id="op",
++            **extra,
++        )
++
++    ProgressStore.for_dir(essais.data_dir).submit(
++        [fact("step_validated", "un", step_id="a"), fact("scenario_completed", "deux")]
++    )
++    auth = _cookie(essais)
++    listed = _choose(essais, auth, "llm")["sections"][0]["scenarios"]
++    assert [m["state_text"] for s in listed[:3] for m in s["modes"]] == [
++        "En cours",
++        "À faire",  # « un » en mode B
++        "Terminé",
++        "À faire",
++    ]
++    other = _choose(essais, auth, "no_ai")["sections"][0]["scenarios"]
++    assert {m["state"] for s in other for m in s["modes"]} == {"todo"}
++
++
++@pytest.mark.parametrize(
++    ("progress", "expected"),
++    [
++        (ScenarioProgress(), ""),
++        (ScenarioProgress(state="done", quiz_total=4, quiz_correct=3, hints=1), "1 indice"),
++        (ScenarioProgress(state="done", quiz_total=4, quiz_correct=3, hints=0), "0 indice"),
++        (ScenarioProgress(state="done", quiz_total=4, quiz_correct=3, hints=2), "2 indices"),
++    ],
++)
++def test_detail_text(progress: ScenarioProgress, expected: str) -> None:
++    full = f"3 sur 4 du premier coup · {expected}" if expected else ""
++    assert detail_text(progress) == full
++
++
++def test_detail_text_sans_quiz() -> None:
++    assert detail_text(ScenarioProgress(state="in_progress")) == ""
++    assert detail_text(ScenarioProgress(state="in_progress", hints=2)) == "2 indices"
++
++
++@pytest.mark.parametrize("state", ["missing", "too_old", "mismatch"])
++def test_outil_manquant_carte_indisponible_et_ouverture_refusee(
++    essais: cli.Instance, monkeypatch: pytest.MonkeyPatch, state: str
++) -> None:
++    probed: list[str] = []
++
++    def fake(tool_id: str, settings: Settings | None = None, **_: object) -> toolrun.ToolStatus:
++        probed.append(tool_id)
++        return toolrun.ToolStatus(tool_id, state if tool_id == "gitleaks" else "ok")
++
++    auth = _cookie(essais)
++    _choose(essais, auth, "no_ai")
++    monkeypatch.setattr(toolrun, "resolve", fake)
++    status, body = call(essais, "GET", "/api/catalogue", auth)
++    assert status == 200
++    assert sorted(probed) == ["git", "gitleaks"]
++    modes = body["sections"][0]["scenarios"][0]["modes"]
++    assert [(m["available"], m["reason_text"]) for m in modes] == [
++        (True, ""),
++        (False, "Nécessite gitleaks"),
++    ]
++    status, answer = call(
++        essais, "POST", "/api/open", auth, {"scenario_id": "un", "mode": "B", "track": "no_ai"}
++    )
++    assert (status, answer["reason_text"]) == (409, "Nécessite gitleaks. Voir le diagnostic.")
++    assert not (essais.data_dir / "workspaces" / "no_ai" / "un.B").exists()
++
++
++def test_un_espace_par_parcours_et_setup_propre_au_scenario(essais: cli.Instance) -> None:
++    auth = _cookie(essais)
++
++    def ready(workspace_id: str) -> None:
++        deadline = time.monotonic() + WAIT_S
++        while True:
++            _, state = call(essais, "GET", f"/api/ws/{workspace_id}/state", auth)
++            if state["state"] == "idle" and state["epoch"] >= 1:
++                assert state["epoch"] == 1
++                return
++            assert time.monotonic() < deadline, state
++            time.sleep(0.1)
++
++    for track in ("llm", "no_ai"):
++        request = {"scenario_id": "huit", "mode": "A", "track": track}
++        status, opened = call(essais, "POST", "/api/open", auth, request)
++        assert (status, opened["workspace_id"]) == (202, f"{track}.huit.A")
++        ready(opened["workspace_id"])
++        root = essais.data_dir / "workspaces" / track / "huit.A"
++        assert (root / "repo" / "qui.txt").read_text(encoding="utf-8") == "huit"
++        status, again = call(essais, "POST", "/api/open", auth, request)
++        assert (status, again["preparing"]) == (200, False)
++        ready(opened["workspace_id"])
+diff --git a/tests/test_catalogue_dom.py b/tests/test_catalogue_dom.py
+new file mode 100644
+index 0000000..ec802e8
+--- /dev/null
++++ b/tests/test_catalogue_dom.py
+@@ -0,0 +1,255 @@
++# ruff: noqa: E501
++"""Catalogue et menu de parcours (Story 6.1) exécutés sous Node, sur la doublure de DOM. Le
++serveur calcule ; on vérifie ce qui est dessiné et envoyé. La mise en page se vérifie dans un
++navigateur."""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++
++import pytest
++from test_shell_js import NODE, _run
++
++pytestmark = pytest.mark.skipif(NODE is None, reason="Node absent : comportement JS non exécuté")
++
++MINIDOM = (Path(__file__).resolve().parent / "js" / "minidom.mjs").as_uri()
++
++PRELUDE = f"""
++import {{ installDom, makeEvent, press }} from "{MINIDOM}";
++const {{ document, main }} = installDom();
++const {{ renderCatalogue, openMode }} = await import("@JS@/catalogue.js");
++const {{ mountPathMenu }} = await import("@JS@/path-menu.js");
++const $ = (s) => document.querySelector(s);
++const $$ = (s) => [...document.querySelectorAll(s)];
++const tick = () => new Promise((r) => setTimeout(r, 0));
++const options = [
++  {{ track: "llm", label_text: "Parcours LLM", description_text: "Avec un modèle." }},
++  {{ track: "no_ai", label_text: "Parcours sans IA", description_text: "Sans modèle." }},
++];
++const picker = {{ question_text: "Quel parcours ?", options }};
++const mode = (m, extra) => ({{ mode: m, track: "llm", state: "todo", state_text: "À faire",
++  detail_text: "", available: true, reason_text: "", ...extra }});
++const catalogue = {{ track: "llm", picker, sections: [{{ key: "socle-git", title: "Socle git", subtitle: "s",
++  scenarios: [
++    {{ scenario_id: "un", title: "Un", order: 1, modes: [
++      mode("A", {{ state: "done", state_text: "Terminé", detail_text: "3 sur 4 du premier coup · 1 indice" }}),
++      mode("B", {{ available: false, reason_text: "Nécessite gitleaks" }}),
++    ] }},
++    {{ scenario_id: "deux", title: "Deux", order: null, modes: [
++      mode("A", {{ available: false, reason_text: "Nécessite gitleaks" }}),
++    ] }},
++  ] }}] }};
++"""
++
++
++def _js(tmp_path: Path, body: str) -> dict:
++    return json.loads(_run(tmp_path, f"{PRELUDE}\n{body}"))
++
++
++def test_sans_choix_seul_le_selecteur(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        """
++renderCatalogue(main, { track: null, picker, sections: [] }, null, null);
++mountPathMenu({ track: null, options });
++console.log(JSON.stringify({ children: main.children.map((c) => c.className),
++  checked: $$("input").map((r) => r.checked), menu: $("#path-menu") !== null,
++  question: $("legend").textContent }));
++""",
++    )
++    assert out == {
++        "children": ["path-picker"],
++        "checked": [False, False],
++        "menu": False,
++        "question": "Quel parcours ?",
++    }
++
++
++def test_cartes_colonnes_et_indisponibilite(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        """
++renderCatalogue(main, catalogue, null, null);
++console.log(JSON.stringify({
++  cards: $$(".scenario-card").map((c) => c.className),
++  discs: $$(".scenario-order").map((d) => d.textContent),
++  columns: $$(".scenario-mode-title").map((t) => t.textContent),
++  states: $$(".scenario-state").map((s) => s.textContent),
++  detail: $$(".scenario-detail").map((s) => s.textContent),
++  buttons: $$("button").map((b) => b.textContent),
++  unavailable: $$(".scenario-unavailable").map((s) => s.textContent),
++  reason: $(".scenario-reason").textContent,
++  link: $(".scenario-reason a").getAttribute("href"),
++}));
++""",
++    )
++    assert out["cards"] == ["scenario-card", "scenario-card is-unavailable"]
++    assert out["discs"] == ["1"]
++    assert out["columns"] == ["Mode A", "Mode B", "Mode A"]
++    assert out["states"] == ["Terminé", "À faire", "À faire"]
++    assert out["detail"] == ["3 sur 4 du premier coup · 1 indice"]
++    assert out["buttons"] == ["Ouvrir en mode A"]
++    assert out["unavailable"] == ["⊘ Indisponible", "⊘ Indisponible"]
++    assert out["reason"] == "Nécessite gitleaks · Voir le diagnostic"
++    assert out["link"] == "/diagnostic"
++
++
++def test_ouverture_envoie_le_parcours(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        """
++let sent;
++await openMode({ scenario_id: "un" }, mode("A"), { fetchImpl: async (url, init) => {
++  sent = [url, JSON.parse(init.body)];
++  return { ok: true, json: async () => ({}) };
++} });
++console.log(JSON.stringify({ sent }));
++""",
++    )
++    assert out["sent"] == ["/api/open", {"scenario_id": "un", "mode": "A", "track": "llm"}]
++
++
++def test_echec_du_selecteur_garde_l_ecran_et_montre_la_raison(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        """
++renderCatalogue(main, catalogue, null, async () => { throw new Error("Disque plein."); });
++const [llm, noAi] = $$("input");
++llm.checked = false; noAi.checked = true;
++noAi.dispatchEvent(makeEvent("change"));
++await tick();
++console.log(JSON.stringify({ checked: [llm.checked, noAi.checked],
++  alert: $('.path-picker [role="alert"]').textContent, cards: $$(".scenario-card").length }));
++""",
++    )
++    assert out == {"checked": [True, False], "alert": "Disque plein.", "cards": 2}
++
++
++def test_menu_de_parcours(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        """
++const posts = [];
++const chosen = [];
++let ok = false;
++const fetchImpl = async (url, init) => {
++  posts.push([url, JSON.parse(init.body)]);
++  return { ok, json: async () => (ok ? { track: "no_ai" } : { reason_text: "Refusé." }) };
++};
++const other = document.createElement("div");
++other.id = "pane-menu";
++$(".site-nav-tools").append(other);
++mountPathMenu({ track: "llm", options, fetchImpl, onChosen: (b) => chosen.push(b.track) });
++const trigger = $("#path-menu-trigger");
++const popup = $("#path-menu-popup");
++const first = $(".site-nav-tools").children[0].id;
++const label = trigger.textContent;
++trigger.click();
++const opened = trigger.getAttribute("aria-expanded");
++trigger.focus();
++press("Escape");
++const escaped = [popup.hidden, trigger.getAttribute("aria-expanded")];
++trigger.click();
++main.click();
++const outside = popup.hidden;
++trigger.click();
++$('[data-track="llm"]').click();
++await tick();
++const same = posts.length;
++trigger.click();
++$('[data-track="no_ai"]').click();
++await tick();
++const failed = [popup.hidden, $('#path-menu [role="alert"]').textContent, chosen.length];
++ok = true;
++$('[data-track="no_ai"]').click();
++await tick();
++console.log(JSON.stringify({ first, label, opened, escaped, outside, same, failed, posts, chosen }));
++""",
++    )
++    assert out["first"] == "path-menu"
++    assert out["label"] == "Parcours LLM ▾"
++    assert out["opened"] == "true" and out["escaped"] == [True, "false"] and out["outside"] is True
++    assert out["same"] == 0
++    assert out["failed"] == [False, "Refusé.", 0]
++    assert out["posts"] == [["/api/track", {"track": "no_ai"}]] * 2
++    assert out["chosen"] == ["no_ai"]
++
++
++def test_premier_passage_dans_main_js_puis_choix(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        """
++for (const [tag, id] of [["h1", "page-title"], ["p", "page-subtitle"], ["div", "panes"],
++  ["div", "app-alert"], ["ul", "surfaces"], ["button", "display-trigger"], ["div", "display-popup"],
++  ["div", "display-menu"], ["select", "theme-picker"], ["input", "reduce-motion"]]) {
++  const node = document.createElement(tag);
++  node.id = id;
++  main.append(node);
++}
++window.location = { pathname: "/" };
++document.documentElement = document.createElement("html");
++let track = null;
++const json = (body) => ({ ok: true, json: async () => body });
++globalThis.fetch = async (url, init) => {
++  if (url === "/api/track") { track = JSON.parse(init.body).track; return json({ track, picker }); }
++  if (url === "/api/catalogue") {
++    return json(track ? { ...catalogue, track } : { track, picker, sections: [] });
++  }
++  return json({ surfaces: [] });
++};
++await import("@JS@/main.js");
++const settle = () => new Promise((r) => setTimeout(r, 50));
++await settle();
++const before = [$$(".scenario-card").length, $("#path-menu") !== null];
++const radio = $("#path-picker-no_ai");
++radio.checked = true;
++radio.dispatchEvent(makeEvent("change"));
++await settle();
++console.log(JSON.stringify({ before, cards: $$(".scenario-card").length,
++  menu: $("#path-menu-trigger").textContent,
++  checked: $$('input[name="path-picker"]').map((r) => r.checked),
++  focus: document.activeElement.id }));
++process.exit(0);
++""",
++    )
++    assert out == {
++        "before": [0, False],
++        "cards": 2,
++        "menu": "Parcours sans IA ▾",
++        "checked": [False, True],
++        "focus": "path-picker-no_ai",
++    }
++
++
++def test_espace_sans_libelle_de_parcours_ne_montre_pas_l_identifiant(tmp_path: Path) -> None:
++    """`/api/track` refusé (`progress.json` illisible) : l'en-tête garde le mode seul."""
++    out = _js(
++        tmp_path,
++        """
++for (const [tag, id] of [["h1", "page-title"], ["p", "page-subtitle"], ["div", "panes"],
++  ["div", "app-alert"], ["ul", "surfaces"], ["button", "display-trigger"], ["div", "display-popup"],
++  ["div", "display-menu"], ["select", "theme-picker"], ["input", "reduce-motion"]]) {
++  const node = document.createElement(tag);
++  node.id = id;
++  main.append(node);
++}
++window.location = { pathname: "/espace/no_ai.un.A" };
++document.documentElement = document.createElement("html");
++globalThis.fetch = async (url) => {
++  if (url === "/api/track") return { ok: false, status: 409, json: async () => ({}) };
++  if (url.startsWith("/api/workspaces/")) {
++    return { ok: true, json: async () => ({ title: "Un", mode: "A", track: "no_ai", chain: null }) };
++  }
++  return { ok: true, json: async () => ({ surfaces: [] }) };
++};
++globalThis.WebSocket = class { addEventListener() {} close() {} };
++globalThis.EventSource = globalThis.WebSocket;
++await import("@JS@/main.js");
++await new Promise((r) => setTimeout(r, 50));
++console.log(JSON.stringify({ title: $("#page-title").textContent,
++  subtitle: $("#page-subtitle").textContent, menu: $("#path-menu") !== null }));
++process.exit(0);
++""",
++    )
++    assert out == {"title": "Un", "subtitle": "Mode A", "menu": False}
+diff --git a/tests/test_diagnostic.py b/tests/test_diagnostic.py
+index 7c0514f..412d88d 100644
+--- a/tests/test_diagnostic.py
++++ b/tests/test_diagnostic.py
+@@ -183,3 +183,22 @@ def test_ecart_avec_uv_lock_environnement_abime(
+     assert ruff.status_text == "Environnement abîmé" and ruff.blocking
+     assert "uv sync" in ruff.what_to_do_text
+     assert ruff.unavailable_scenarios == ["station-1-ruff"]
++
++
++def test_outils_manquants_libelles_et_une_sonde_par_outil(monkeypatch) -> None:
++    states = {"git": "ok", "gitleaks": "missing", "bandit": "too_old", "ruff": "mismatch"}
++    probed: list[str] = []
++
++    def fake(tool_id: str, settings=None, **_: object) -> toolrun.ToolStatus:
++        probed.append(tool_id)
++        return toolrun.ToolStatus(tool_id, states[tool_id])
++
++    monkeypatch.setattr(toolrun, "resolve", fake)
++    wanted = ["git", "gitleaks", "git", "bandit", "ruff", "gitleaks"]
++    found = diagnostic.missing_tools(wanted, Settings())
++    labels = load_texts(Settings())["tools"]
++    assert found == {
++        t: (labels.get(t) or {}).get("label", t) for t in ("gitleaks", "bandit", "ruff")
++    }
++    assert probed == ["git", "gitleaks", "bandit", "ruff"]
++    assert diagnostic.missing_tools(["git"], Settings()) == {}
+diff --git a/tests/test_progress_facts.py b/tests/test_progress_facts.py
+index c8508fb..e467821 100644
+--- a/tests/test_progress_facts.py
++++ b/tests/test_progress_facts.py
+@@ -173,3 +173,55 @@ def test_tous_les_etats_en_un_passage(store: ProgressStore) -> None:
+     assert states[(TRACK, SCENARIO, MODE)].state == "done"
+     assert states[("no_ai", SCENARIO, MODE)] == store.progress("no_ai", SCENARIO, MODE)
+     assert states[("no_ai", SCENARIO, MODE)].state == "in_progress"
++
++
++# --- choix du parcours (Story 6.1) -------------------------------------------------------
++
++
++def test_parcours_absent_ou_inconnu_vaut_aucun_choix_sans_rien_creer(store: ProgressStore) -> None:
++    assert store.track() is None
++    assert not (store.data_dir / "progress.json").exists()
++    (store.data_dir / "progress.json").write_text(
++        '{"schema_version": 1, "track": "autre"}', encoding="utf-8"
++    )
++    assert store.track() is None
++
++
++def test_choisir_le_parcours_garde_les_faits_et_les_horodatages(store: ProgressStore) -> None:
++    store.submit([fact()])
++    path = store.data_dir / "progress.json"
++    before = json.loads(path.read_text(encoding="utf-8"))
++    store.set_track("no_ai")
++    assert store.track() == "no_ai"
++    assert json.loads(path.read_text(encoding="utf-8")) == {**before, "track": "no_ai"}
++    store.submit([fact(step_id="s2")])
++    assert store.track() == "no_ai"
++
++
++def test_choix_et_faits_en_parallele_ne_se_perdent_pas(store: ProgressStore) -> None:
++    threads = [
++        threading.Thread(target=store.submit, args=([fact(step_id=f"s{i}")],)) for i in range(20)
++    ]
++    threads += [threading.Thread(target=store.set_track, args=("llm",)) for _ in range(20)]
++    for thread in threads:
++        thread.start()
++    for thread in threads:
++        thread.join(timeout=30)
++    assert store.track() == "llm"
++    assert {f["step_id"] for f in stored(store)} == {f"s{i}" for i in range(20)}
++
++
++@pytest.mark.parametrize(
++    ("content", "error"),
++    [("pas du json", UnreadableDataError), ('{"schema_version": 2}', FutureSchemaError)],
++)
++def test_parcours_sur_fichier_refuse(
++    store: ProgressStore, content: str, error: type[Exception]
++) -> None:
++    path = store.data_dir / "progress.json"
++    path.write_text(content, encoding="utf-8")
++    with pytest.raises(error):
++        store.track()
++    with pytest.raises(error):
++        store.set_track("llm")
++    assert path.read_text(encoding="utf-8") == content
+diff --git a/tests/test_scenarios.py b/tests/test_scenarios.py
+index ed56e56..1fe1bb9 100644
+--- a/tests/test_scenarios.py
++++ b/tests/test_scenarios.py
+@@ -186,3 +186,11 @@ def test_station_hors_de_la_chaine_refusee() -> None:
+     assert [e.field for e in errors] == ["station"]
+     four = VALID.replace("tracks: [llm]", "station: 4\ntracks: [llm]")
+     assert parse_scenario(four, "essai.A.yaml").station == 4
++
++
++def test_order_facultatif_et_au_moins_1() -> None:
++    assert parse_scenario(VALID, "essai.A.yaml").order is None
++    text = VALID.replace("mode: A\n", "mode: A\norder: 3\n")
++    assert parse_scenario(text, "essai.A.yaml").order == 3
++    errors = _errors(VALID.replace("mode: A\n", "mode: A\norder: 0\n"))
++    assert [(e.field, e.line) for e in errors] == [("order", 4)]

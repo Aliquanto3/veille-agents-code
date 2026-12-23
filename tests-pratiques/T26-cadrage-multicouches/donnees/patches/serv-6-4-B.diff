@@ -1,0 +1,1617 @@
+diff --git a/config/mesures.toml b/config/mesures.toml
+new file mode 100644
+index 0000000..91e0709
+--- /dev/null
++++ b/config/mesures.toml
+@@ -0,0 +1,27 @@
++# Protocole de mesure FR-26 (`slmsp measure run`), NFR-1 à NFR-3 et NFR-6.
++schema_version = 1
++version_protocole = "1"
++
++# Questions rédigées pour la mesure, distinctes du Jeu d'évaluation (`eval/jeu/`).
++questions = [
++    "Quelles démarches faut-il accomplir pour inscrire un enfant à la cantine scolaire ?",
++    "Comment obtenir une autorisation de stationnement pour un déménagement ?",
++    "Quelles pièces fournir pour demander une concession dans un cimetière communal ?",
++]
++repetitions = 5
++plafond_threads = 4
++periode_echantillonnage_ms = 100
++
++[generation]
++temperature = 0.0
++seed = 42
++max_tokens = 256
++cache_prompt = false
++
++# 1 Go = 10^9 octets.
++[seuils]
++ram_max_octets = 5_000_000_000
++ram_cible_octets = 4_000_000_000
++debit_min_tokens_s = 8.0
++delai_premier_token_max_s = 5.0
++taille_max_octets = 4_000_000_000
+diff --git a/src/slmsp/cli/_assemblage.py b/src/slmsp/cli/_assemblage.py
+index c0729ec..9300bbb 100644
+--- a/src/slmsp/cli/_assemblage.py
++++ b/src/slmsp/cli/_assemblage.py
+@@ -24,6 +24,7 @@ from pathlib import Path
+ from typing import Any
+ 
+ from slmsp.core.ports import EmbedderPort, JournalRequetes, LlmPort, ToolPort, VectorStore
++from slmsp.core.schemas.config_modele import ConfigModele
+ from slmsp.harness.config import charger_config_harnais
+ from slmsp.harness.modes import ModeFixe, ModeSonde
+ from slmsp.harness.service import AssistantService
+@@ -46,6 +47,17 @@ def slug_modele(modele: str) -> str:
+     return slug
+ 
+ 
++def plafonner_threads(config: ConfigModele, plafond: int | None) -> ConfigModele:
++    """Copie de `config` dont `threads` ne dépasse pas `plafond` (`None` : inchangé).
++
++    `threads` absent (llama-server choisirait seul) prend la valeur du plafond.
++    """
++    if plafond is None:
++        return config.model_copy()
++    threads = plafond if config.threads is None else min(config.threads, plafond)
++    return config.model_copy(update={"threads": threads})
++
++
+ class OutilsParesseux:
+     """`ToolPort` MCP dont la session s'ouvre au premier `appeler` (après la sonde du Mode)."""
+ 
+@@ -103,12 +115,14 @@ def assembler(
+     embedder: EmbedderPort | None = None,
+     vector_store: VectorStore | None = None,
+     outils: ToolPort | None = None,
++    plafond_threads: int | None = None,
+ ) -> Iterator[Assemblage]:
+     """Assemble l'Assistant pour `modele` (`base:<slug>`) et la Tâche `tache` (Q par défaut).
+ 
+     `transport_interne` est transmis à la sonde et aux outils MCP. Les serveurs ne sont
+     démarrés que pour les ports non injectés ; l'embedder et l'Index seulement si le prompt
+-    de la Tâche a un emplacement `passages`.
++    de la Tâche a un emplacement `passages`. `plafond_threads` borne les threads des deux
++    serveurs.
+     """
+     slug = slug_modele(modele)
+     table = charger_taches()
+@@ -127,8 +141,9 @@ def assembler(
+         if llm is None:
+             from slmsp.inference.serveur import ServeurLlama, charger_config_modele
+ 
++            generation = plafonner_threads(charger_config_modele(slug), plafond_threads)
+             serveur = pile.enter_context(
+-                ServeurLlama(charger_config_modele(slug), variante, slug=slug)  # type: ignore[arg-type]
++                ServeurLlama(generation, variante, slug=slug)  # type: ignore[arg-type]
+             )
+             llm = serveur.client()
+         if "passages" in fiche.prompt.emplacements:
+@@ -137,7 +152,7 @@ def assembler(
+ 
+                 embedding = pile.enter_context(
+                     ServeurLlama(
+-                        charger_config_modele("bge-m3"),
++                        plafonner_threads(charger_config_modele("bge-m3"), plafond_threads),
+                         "cpu",
+                         slug="bge-m3",
+                     )
+@@ -166,5 +181,6 @@ __all__ = [
+     "ModeleInvalide",
+     "OutilsParesseux",
+     "assembler",
++    "plafonner_threads",
+     "slug_modele",
+ ]
+diff --git a/src/slmsp/cli/measure.py b/src/slmsp/cli/measure.py
+new file mode 100644
+index 0000000..c4909dc
+--- /dev/null
++++ b/src/slmsp/cli/measure.py
+@@ -0,0 +1,117 @@
++"""`slmsp measure run` : mesures techniques FR-26 de l'Assistant complet en CPU.
++
++`--racine` désigne la racine de `index/` et `runs/` (défaut : racine du projet) ;
++`config/mesures.toml` est toujours lu sous la racine du projet.
++"""
++
++from __future__ import annotations
++
++import argparse
++import sys
++from pathlib import Path, PurePosixPath
++
++from slmsp.core.erreurs import CodeSortie
++
++
++def enregistrer(sous_parseurs: argparse._SubParsersAction) -> None:
++    """Ajoute `measure` et son action `run`."""
++    parseur = sous_parseurs.add_parser(
++        "measure",
++        help="mesures techniques",
++        description="Mesures techniques de l'Assistant (RAM, débit, délai, taille).",
++    )
++    actions = parseur.add_subparsers(dest="action", metavar="<action>", required=True)
++    p = actions.add_parser("run", help="mesurer l'Assistant complet en CPU (FR-26)")
++    p.add_argument("--modele", required=True, help="modèle : base:<slug>")
++    p.add_argument("--quantification", choices=("q4_k_m",), default="q4_k_m")
++    p.add_argument(
++        "--racine",
++        type=Path,
++        default=None,
++        help="racine de index/ et runs/ (défaut : racine du projet)",
++    )
++    p.set_defaults(func=_run)
++
++
++def _erreur_usage(message: str) -> int:
++    print(f"slmsp : {message}", file=sys.stderr)
++    return int(CodeSortie.USAGE)
++
++
++def _run(args: argparse.Namespace) -> int:
++    from slmsp.cli._assemblage import assembler, slug_modele
++    from slmsp.core.config import dossier_modeles, racine_projet
++    from slmsp.core.erreurs import ManifesteInvalide
++    from slmsp.evaluation.modele_ref import resoudre
++    from slmsp.harness.taches import charger_taches
++    from slmsp.index.config import dossier_index
++    from slmsp.index.lecture import versions_disponibles
++    from slmsp.inference.serveur import (
++        charger_config_llamacpp,
++        charger_config_modele,
++        dossier_llamacpp,
++    )
++    from slmsp.measure.config import charger_config_mesures
++    from slmsp.measure.protocole import mesurer, verrou_mesure
++
++    try:
++        slug_modele(args.modele)  # refuse aussi `ft:`
++        modele = resoudre(args.modele, args.quantification)
++    except ValueError as exc:
++        return _erreur_usage(str(exc))
++    config = charger_config_mesures()
++    llamacpp = charger_config_llamacpp()
++    racine = (args.racine if args.racine is not None else racine_projet()).resolve()
++    versions = versions_disponibles(racine)
++    if not versions:
++        raise ManifesteInvalide(
++            f"aucun Index sous {dossier_index(racine)} : lancer `slmsp index build`"
++        )
++    embedding = charger_config_modele("bge-m3")
++    nom_embedding = PurePosixPath(embedding.gguf.fichier).name
++    chemins = {
++        "gguf_generation": modele.gguf,
++        "gguf_embedding": dossier_modeles() / "bge-m3" / "gguf" / nom_embedding,
++        "index": dossier_index(racine) / versions[-1],
++        "binaires_cpu": dossier_llamacpp(llamacpp) / "bin-cpu",
++    }
++    print(f"mesure de {args.modele} sur l'Index {versions[-1]}", file=sys.stderr, flush=True)
++    with (
++        verrou_mesure(),
++        assembler(
++            args.modele,
++            charger_taches().tache("Q"),
++            hors_ligne=True,
++            variante="cpu",
++            racine=racine,
++            plafond_threads=config.plafond_threads,
++        ) as assemblage,
++    ):
++        resultat = mesurer(
++            assemblage.service,
++            config,
++            chemins=chemins,
++            modele_ref=args.modele,
++            quantification=args.quantification,
++            llamacpp_tag=llamacpp.tag,
++            index_version=versions[-1],
++            racine=racine,
++        )
++
++    valeurs = resultat.valeurs
++    print(f"RAM maximale : {valeurs['ram_max_octets'] / 1e9:.2f} Go")
++    print(
++        f"débit : médiane {valeurs['debit_median_tokens_s']:.1f} tokens/s, "
++        f"p95 {valeurs['debit_p95_tokens_s']:.1f}"
++    )
++    print(
++        f"délai au premier token : médiane {valeurs['delai_premier_token_median_s']:.2f} s, "
++        f"p95 {valeurs['delai_premier_token_p95_s']:.2f} s"
++    )
++    print(f"taille sur disque : {valeurs['taille_totale_octets'] / 1e9:.2f} Go")
++    for nfr, conforme in (resultat.conformite or {}).items():
++        print(f"{nfr} : {'conforme' if conforme else 'non conforme'}")
++    for avertissement in resultat.avertissements:
++        print(f"avertissement : {avertissement}")
++    print(f"run {resultat.run_id} : {racine / 'runs' / 'measure' / resultat.run_id}")
++    return int(CodeSortie.SUCCES)
+diff --git a/src/slmsp/core/schemas/mesure.py b/src/slmsp/core/schemas/mesure.py
+index db0db26..72ca6c0 100644
+--- a/src/slmsp/core/schemas/mesure.py
++++ b/src/slmsp/core/schemas/mesure.py
+@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal, Self
+ from pydantic import AwareDatetime, Field, StringConstraints, model_validator
+ 
+ from slmsp.core.schemas import SchemaBase
+-from slmsp.core.schemas.run import MOTIF_RUN_ID
++from slmsp.core.schemas.run import MOTIF_RUN_ID, Environnement
+ 
+ Verdict = Literal["confirmee", "infirmee", "sans-objet"]
+ 
+@@ -22,7 +22,7 @@ class ResultatMesure(SchemaBase):
+ 
+     schema_version: Literal[1] = 1
+     mesure: Annotated[str, StringConstraints(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")]
+-    """Identifiant de la mesure (`h-vec`…), aussi slug du run."""
++    """Identifiant de la mesure (`h-vec`, `fr-26`…) ; le slug du run peut différer."""
+     hypothese: str = Field(min_length=1)
+     """Hypothèse d'architecture mesurée (`H-VEC`…)."""
+     run_id: Annotated[str, StringConstraints(pattern=MOTIF_RUN_ID)]
+@@ -34,6 +34,10 @@ class ResultatMesure(SchemaBase):
+     verdict: Verdict
+     repli: str | None = None
+     details: dict[str, Any] = Field(default_factory=dict)
++    environnement: Environnement | None = None
++    conformite: dict[str, bool] | None = None
++    """Conformité par NFR (`nfr-1`…)."""
++    avertissements: list[str] = Field(default_factory=list)
+ 
+     @model_validator(mode="after")
+     def _repli_si_infirmee(self) -> Self:
+diff --git a/src/slmsp/inference/client.py b/src/slmsp/inference/client.py
+index 00a334d..fb32db0 100644
+--- a/src/slmsp/inference/client.py
++++ b/src/slmsp/inference/client.py
+@@ -31,7 +31,16 @@ from slmsp.inference.processus import ErreurInference
+ from slmsp.net import client_local
+ 
+ OPTIONS_AUTORISEES: Final = frozenset(
+-    {"temperature", "seed", "max_tokens", "top_p", "top_k", "stop", "chat_template_kwargs"}
++    {
++        "temperature",
++        "seed",
++        "max_tokens",
++        "top_p",
++        "top_k",
++        "stop",
++        "chat_template_kwargs",
++        "cache_prompt",
++    }
+ )
+ PROTOCOLES: Final = ("natif", "json-generique")
+ CLES_USAGE: Final = ("prompt_tokens", "completion_tokens", "total_tokens")
+diff --git a/src/slmsp/measure/config.py b/src/slmsp/measure/config.py
+new file mode 100644
+index 0000000..f34b515
+--- /dev/null
++++ b/src/slmsp/measure/config.py
+@@ -0,0 +1,64 @@
++"""Configuration du protocole de mesure FR-26, `config/mesures.toml` (AD-22).
++
++Toujours lu sous `<racine du projet>/config` : la configuration suit le code exécuté.
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++from typing import Annotated, Final, Literal
++
++from pydantic import Field, StringConstraints
++
++from slmsp.core.config import ModeleConfig, charger_toml, racine_projet
++
++NOM_CONFIG: Final = "mesures.toml"
++
++Question = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
++
++
++class OptionsGeneration(ModeleConfig):
++    """Options transmises au `LlmPort` pour chaque Question mesurée."""
++
++    temperature: float = Field(ge=0)
++    seed: int
++    max_tokens: int = Field(gt=0)
++    cache_prompt: bool
++    """`false` : sans cela llama-server réutilise le prompt d'une question répétée."""
++
++
++class SeuilsNfr(ModeleConfig):
++    """Seuils des NFR, en octets (1 Go = 10⁹ octets), tokens/s et secondes."""
++
++    ram_max_octets: int = Field(gt=0)
++    """NFR-1 (conforme si ≤)."""
++    ram_cible_octets: int = Field(gt=0)
++    """Cible de NFR-1 (conforme si ≤)."""
++    debit_min_tokens_s: float = Field(gt=0)
++    """NFR-2, jugée sur la médiane (conforme si ≥)."""
++    delai_premier_token_max_s: float = Field(gt=0)
++    """NFR-3, jugée sur le p95 (conforme si strictement <)."""
++    taille_max_octets: int = Field(gt=0)
++    """NFR-6 (conforme si ≤)."""
++
++
++class ConfigMesures(ModeleConfig):
++    """Contenu de `config/mesures.toml`."""
++
++    schema_version: Literal[1]
++    version_protocole: str = Field(min_length=1)
++    questions: list[Question] = Field(min_length=1)
++    repetitions: int = Field(gt=0)
++    plafond_threads: int = Field(gt=0)
++    periode_echantillonnage_ms: int = Field(gt=0)
++    generation: OptionsGeneration
++    seuils: SeuilsNfr
++
++
++def charger_config_mesures(chemin: str | Path | None = None) -> ConfigMesures:
++    """Lit et valide `config/mesures.toml` (ou `chemin`) ; lève `ConfigurationInvalide`."""
++    chemin = chemin if chemin is not None else racine_projet() / "config" / NOM_CONFIG
++    return charger_toml(chemin, ConfigMesures)
++
++
++__all__ = ["ConfigMesures", "OptionsGeneration", "SeuilsNfr", "charger_config_mesures"]
+diff --git a/src/slmsp/measure/debit.py b/src/slmsp/measure/debit.py
+new file mode 100644
+index 0000000..8e4a4b3
+--- /dev/null
++++ b/src/slmsp/measure/debit.py
+@@ -0,0 +1,95 @@
++"""Débit de génération et délai au premier token d'une Question (NFR-2, NFR-3)."""
++
++from __future__ import annotations
++
++from collections.abc import Callable, Mapping, Sequence
++from dataclasses import dataclass
++from time import perf_counter
++from typing import Any
++
++from slmsp.core.erreurs import SlmspError
++from slmsp.core.evenements import Erreur, Fin, Jeton
++from slmsp.harness.service import AssistantService
++
++
++class MesureEchouee(SlmspError):
++    """Une répétition ou un relevé ne permet pas de mesurer."""
++
++
++@dataclass(frozen=True)
++class MesureQuestion:
++    """Mesure d'une Question, recherche dans l'Index comprise."""
++
++    delai_premier_token_s: float
++    debit_tokens_s: float
++    duree_s: float
++    prompt_tokens: int | None
++    completion_tokens: int
++    raison: str
++
++
++def mediane_p95(valeurs: Sequence[float]) -> tuple[float, float]:
++    """Médiane et p95 par interpolation linéaire ; `ValueError` si la liste est vide."""
++    triees = sorted(float(v) for v in valeurs)
++    if not triees:
++        raise ValueError("aucune valeur mesurée")
++
++    def centile(fraction: float) -> float:
++        rang = fraction * (len(triees) - 1)
++        bas = int(rang)
++        haut = min(bas + 1, len(triees) - 1)
++        return triees[bas] + (triees[haut] - triees[bas]) * (rang - bas)
++
++    return centile(0.5), centile(0.95)
++
++
++def mesurer_question(
++    service: AssistantService,
++    question: str,
++    options: Mapping[str, Any],
++    horloge: Callable[[], float] = perf_counter,
++) -> MesureQuestion:
++    """Pose `question` (Tâche Q) et chronomètre depuis l'appel à `repondre`.
++
++    Débit = `(completion_tokens - 1) / (dernier Jeton - premier Jeton)`. Lève
++    `MesureEchouee` si le flux ne permet pas cette mesure ; `Fin(longueur)` est accepté.
++    """
++    premier: float | None = None
++    dernier: float | None = None
++    fin: Fin | None = None
++    debut = horloge()
++    for evenement in service.repondre("Q", [{"role": "user", "content": question}], options):
++        if isinstance(evenement, Jeton):
++            dernier = horloge()
++            if premier is None:
++                premier = dernier
++        elif isinstance(evenement, Erreur):
++            raise MesureEchouee(f"l'Assistant a renvoyé une erreur : {evenement.message}")
++        elif isinstance(evenement, Fin):
++            fin = evenement
++    total = horloge() - debut
++    if fin is None:
++        raise MesureEchouee("flux terminé sans évènement Fin")
++    if fin.raison == "interrompue":
++        raise MesureEchouee("génération interrompue")
++    if premier is None or dernier is None:
++        raise MesureEchouee("aucun jeton reçu")
++    usage = fin.usage or {}
++    tokens = usage.get("completion_tokens")
++    if tokens is None:
++        raise MesureEchouee("usage absent : nombre de tokens générés inconnu")
++    if tokens < 2:
++        raise MesureEchouee(f"moins de 2 tokens générés ({tokens}) : débit non mesurable")
++    if dernier <= premier:
++        raise MesureEchouee("durée de génération nulle : débit non mesurable")
++    return MesureQuestion(
++        delai_premier_token_s=premier - debut,
++        debit_tokens_s=(tokens - 1) / (dernier - premier),
++        duree_s=total,
++        prompt_tokens=usage.get("prompt_tokens"),
++        completion_tokens=tokens,
++        raison=fin.raison,
++    )
++
++
++__all__ = ["MesureEchouee", "MesureQuestion", "mediane_p95", "mesurer_question"]
+diff --git a/src/slmsp/measure/protocole.py b/src/slmsp/measure/protocole.py
+new file mode 100644
+index 0000000..8e6179f
+--- /dev/null
++++ b/src/slmsp/measure/protocole.py
+@@ -0,0 +1,187 @@
++"""Protocole de mesure FR-26 : exclusivité, répétitions, conformité aux NFR, run `measure`.
++
++1. `verrou_mesure` refuse de mesurer pendant une autre commande (`gpu.lock`, `pids/`) ; il
++   est pris avant l'assemblage et tenu jusqu'à l'arrêt des serveurs ;
++2. la taille installée est relevée, puis le run `runs/measure/<run_id>/` est créé ;
++3. les questions sont posées en répétitions entrelacées, RAM échantillonnée en continu ;
++4. `resultat.json` (`ResultatMesure`) est écrit, puis le run est terminé `complet`, que les
++   NFR soient tenues ou non.
++"""
++
++from __future__ import annotations
++
++import json
++from collections.abc import Callable, Iterator, Mapping
++from contextlib import contextmanager
++from dataclasses import asdict
++from datetime import datetime
++from pathlib import Path
++from time import perf_counter
++from typing import Any, Final
++
++from slmsp.core.artefacts import nouveau_run
++from slmsp.core.canonique import json_canonique
++from slmsp.core.erreurs import RessourceOccupee
++from slmsp.core.schemas.mesure import ResultatMesure
++from slmsp.core.var import verrou_gpu
++from slmsp.harness.service import AssistantService
++from slmsp.index.config import NOM_MANIFESTE
++from slmsp.inference.processus import (
++    EntreePid,
++    dossier_pids,
++    nettoyer_orphelins,
++    processus_identique,
++)
++from slmsp.measure.config import ConfigMesures, SeuilsNfr
++from slmsp.measure.debit import mediane_p95, mesurer_question
++from slmsp.measure.ram import EchantillonneurRam, somme_arbre
++from slmsp.measure.taille import taille_octets
++
++MESURE: Final = "fr-26"
++HYPOTHESE: Final = "H-RAM"
++NOM_RESULTAT: Final = "resultat.json"
++AVERTISSEMENT_PC: Final = "la machine de développement n'est pas le PC cible"
++REPLI_H_RAM: Final = (
++    "leviers de l'addendum §D, à arbitrer : embedding plus léger ou BGE-M3 quantifié ; index "
++    "en mmap avec vecteurs int8 ou binaires et reranking léger ; corpus restreint ; cache KV "
++    "quantifié ; fenêtre de contexte limitée"
++)
++
++
++@contextmanager
++def verrou_mesure() -> Iterator[None]:
++    """Exclusivité de la mesure (AD-27) ; lève `RessourceOccupee` sans attendre."""
++    nettoyer_orphelins()
++    with verrou_gpu(commande="slmsp measure run"):
++        for chemin in sorted(dossier_pids().glob("*.json")):
++            try:
++                entree = EntreePid.depuis_dict(json.loads(chemin.read_text(encoding="utf-8")))
++            except (OSError, ValueError):
++                continue  # retirée ou remplacée entre-temps
++            if processus_identique(entree.pid, entree.creation) is None:
++                continue
++            commande = " ".join(entree.commande)
++            raise RessourceOccupee(
++                f"mesure refusée : processus en cours, PID {entree.pid} ({commande})",
++                pid=entree.pid,
++                commande=commande,
++            )
++        yield
++
++
++def _conformite(valeurs: Mapping[str, float], seuils: SeuilsNfr) -> dict[str, bool]:
++    """Conformité aux NFR des `valeurs` de `ResultatMesure`."""
++    ram = valeurs["ram_max_octets"]
++    return {
++        "nfr-1": ram <= seuils.ram_max_octets,
++        "nfr-1-cible": ram <= seuils.ram_cible_octets,
++        "nfr-2": valeurs["debit_median_tokens_s"] >= seuils.debit_min_tokens_s,
++        "nfr-3": valeurs["delai_premier_token_p95_s"] < seuils.delai_premier_token_max_s,
++        "nfr-6": valeurs["taille_totale_octets"] <= seuils.taille_max_octets,
++    }
++
++
++def mesurer(
++    service: AssistantService,
++    config: ConfigMesures,
++    *,
++    chemins: Mapping[str, Path],
++    modele_ref: str,
++    quantification: str,
++    llamacpp_tag: str,
++    index_version: str,
++    racine: str | Path | None = None,
++    horloge: Callable[[], float] = perf_counter,
++    relever: Callable[[], int] = somme_arbre,
++) -> ResultatMesure:
++    """Mesure l'Assistant `service` déjà assemblé et écrit le run `measure`.
++
++    `chemins` associe chaque poste de la taille installée à son fichier ou dossier (le poste
++    `index` est le dossier de la version utilisée). Une répétition en échec termine le run
++    `partiel-erreur` sans `resultat.json` et relance l'erreur ; Ctrl+C le termine
++    `interrompu`.
++    """
++    tailles = {poste: taille_octets(chemin) for poste, chemin in chemins.items()}
++    manifeste_index = Path(chemins["index"]) / NOM_MANIFESTE if "index" in chemins else None
++    run = nouveau_run(
++        "measure",
++        modele_ref.split(":", 1)[1],
++        {"mesure": MESURE, "hypothese": HYPOTHESE, **config.model_dump(mode="json")},
++        entrees=(
++            {"index/MANIFEST.json": manifeste_index}
++            if manifeste_index is not None and manifeste_index.is_file()
++            else None
++        ),
++        graine=config.generation.seed,
++        racine=racine,
++        modele_ref=modele_ref,
++        quantification=quantification,
++        variante_llamacpp="cpu",
++        llamacpp_tag=llamacpp_tag,
++        index_version=index_version,
++    )
++    try:
++        options = config.generation.model_dump()
++        repetitions: list[dict[str, Any]] = []
++        with EchantillonneurRam(config.periode_echantillonnage_ms / 1000, relever) as ram:
++            for repetition in range(1, config.repetitions + 1):
++                for numero, question in enumerate(config.questions, start=1):
++                    mesure = mesurer_question(service, question, options, horloge)
++                    repetitions.append(
++                        {"repetition": repetition, "question": numero, **asdict(mesure)}
++                    )
++        debit = mediane_p95([r["debit_tokens_s"] for r in repetitions])
++        delai = mediane_p95([r["delai_premier_token_s"] for r in repetitions])
++        valeurs: dict[str, float | int | None] = {
++            "ram_max_octets": ram.pic,
++            "debit_median_tokens_s": debit[0],
++            "debit_p95_tokens_s": debit[1],
++            "delai_premier_token_median_s": delai[0],
++            "delai_premier_token_p95_s": delai[1],
++            "taille_totale_octets": sum(tailles.values()),
++        }
++        conformite = _conformite(valeurs, config.seuils)
++        resultat = ResultatMesure(
++            mesure=MESURE,
++            hypothese=HYPOTHESE,
++            run_id=run.run_id,
++            mesure_le=datetime.now().astimezone(),
++            index_version=index_version,
++            parametres={
++                "modele_ref": modele_ref,
++                "quantification": quantification,
++                "variante_llamacpp": "cpu",
++                "llamacpp_tag": llamacpp_tag,
++                "version_protocole": config.version_protocole,
++                "repetitions": config.repetitions,
++                "questions": len(config.questions),
++                "plafond_threads": config.plafond_threads,
++                "periode_echantillonnage_ms": config.periode_echantillonnage_ms,
++                "generation": options,
++            },
++            valeurs=valeurs,
++            seuils=config.seuils.model_dump(),
++            verdict="confirmee" if conformite["nfr-1"] else "infirmee",
++            repli=None if conformite["nfr-1"] else REPLI_H_RAM,
++            details={
++                "repetitions": repetitions,
++                "taille_octets_par_poste": tailles,
++                "releves_ram": ram.nombre,
++                "unite": "octets (1 Go = 10⁹ octets)",
++            },
++            environnement=run.manifeste.environnement,
++            conformite=conformite,
++            avertissements=[AVERTISSEMENT_PC],
++        )
++        run.ecrire(NOM_RESULTAT, json_canonique(resultat.model_dump(mode="json")) + b"\n")
++    except KeyboardInterrupt:
++        run.terminer("interrompu", "arrêt demandé")
++        raise
++    except Exception as exc:
++        run.terminer("partiel-erreur", f"{type(exc).__name__} : {exc}")
++        raise
++    run.terminer("complet")
++    return resultat
++
++
++__all__ = ["AVERTISSEMENT_PC", "HYPOTHESE", "MESURE", "mesurer", "verrou_mesure"]
+diff --git a/src/slmsp/measure/ram.py b/src/slmsp/measure/ram.py
+new file mode 100644
+index 0000000..4e3985d
+--- /dev/null
++++ b/src/slmsp/measure/ram.py
+@@ -0,0 +1,95 @@
++"""RAM de l'Assistant : pic de la somme des working sets de l'arbre de processus (NFR-1)."""
++
++from __future__ import annotations
++
++import threading
++import time
++from collections.abc import Callable
++from typing import Self
++
++import psutil
++
++from slmsp.measure.debit import MesureEchouee
++
++
++def somme_arbre(pid: int | None = None) -> int:
++    """Somme des `rss` (octets) du processus `pid` (courant par défaut) et de ses enfants.
++
++    Les enfants sont pris récursivement ; un enfant disparu entre-temps est ignoré.
++    """
++    processus = psutil.Process(pid)
++    total = processus.memory_info().rss
++    for enfant in processus.children(recursive=True):
++        try:
++            total += enfant.memory_info().rss
++        except psutil.NoSuchProcess:
++            continue
++    return int(total)
++
++
++class EchantillonneurRam:
++    """Relève `relever()` toutes les `periode_s` secondes dans un fil dédié.
++
++    Un relevé a lieu à l'entrée du bloc et un à sa sortie ; `pic` (octets) et `nombre` de
++    relevés se lisent ensuite. La période est tenue par échéance : la durée du relevé ne
++    s'y ajoute pas. Une erreur de relevé lève `MesureEchouee` (à la sortie du bloc pour le
++    fil) : un pic sous-estimé n'est jamais rendu en silence.
++    """
++
++    def __init__(self, periode_s: float = 0.1, relever: Callable[[], int] = somme_arbre) -> None:
++        if periode_s <= 0:
++            raise ValueError("période d'échantillonnage : valeur positive attendue")
++        self.periode_s = periode_s
++        self.pic = 0
++        self.nombre = 0
++        self._relever = relever
++        self._arret = threading.Event()
++        self._erreur: Exception | None = None
++        self._fil: threading.Thread | None = None
++
++    def _noter(self) -> None:
++        valeur = self._relever()
++        self.pic = max(self.pic, valeur)
++        self.nombre += 1
++
++    def _boucle(self) -> None:
++        echeance = time.monotonic() + self.periode_s
++        try:
++            while not self._arret.wait(max(0.0, echeance - time.monotonic())):
++                self._noter()
++                echeance += self.periode_s
++                retard = time.monotonic() - echeance
++                if retard >= 0:  # relevé plus long que la période : échéances passées sautées
++                    echeance += self.periode_s * (int(retard // self.periode_s) + 1)
++        except Exception as exc:
++            self._erreur = exc
++
++    @staticmethod
++    def _echec(exc: Exception) -> MesureEchouee:
++        return MesureEchouee(f"relevé de la RAM impossible : {type(exc).__name__} : {exc}")
++
++    def __enter__(self) -> Self:
++        try:
++            self._noter()
++        except Exception as exc:
++            raise self._echec(exc) from exc
++        self._fil = threading.Thread(target=self._boucle, name="slmsp-ram", daemon=True)
++        self._fil.start()
++        return self
++
++    def __exit__(self, type_exc: type[BaseException] | None, *_: object) -> None:
++        self._arret.set()
++        assert self._fil is not None
++        self._fil.join()
++        if type_exc is not None:
++            return  # l'erreur en cours prime
++        if self._erreur is None:
++            try:
++                self._noter()
++            except Exception as exc:
++                self._erreur = exc
++        if self._erreur is not None:
++            raise self._echec(self._erreur) from self._erreur
++
++
++__all__ = ["EchantillonneurRam", "somme_arbre"]
+diff --git a/src/slmsp/measure/taille.py b/src/slmsp/measure/taille.py
+new file mode 100644
+index 0000000..b026c0d
+--- /dev/null
++++ b/src/slmsp/measure/taille.py
+@@ -0,0 +1,23 @@
++"""Taille installée sur le disque (NFR-6)."""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++from slmsp.core.erreurs import ConfigurationInvalide
++
++
++def taille_octets(chemin: str | Path) -> int:
++    """Octets du fichier `chemin`, ou de tous les fichiers du dossier (récursif).
++
++    Lève `ConfigurationInvalide` si `chemin` n'existe pas.
++    """
++    chemin = Path(chemin)
++    if chemin.is_file():
++        return chemin.stat().st_size
++    if chemin.is_dir():
++        return sum(f.stat().st_size for f in chemin.rglob("*") if f.is_file())
++    raise ConfigurationInvalide(f"chemin à peser absent : {chemin}")
++
++
++__all__ = ["taille_octets"]
+diff --git a/tests/cli/test_measure.py b/tests/cli/test_measure.py
+new file mode 100644
+index 0000000..e38440e
+--- /dev/null
++++ b/tests/cli/test_measure.py
+@@ -0,0 +1,272 @@
++"""`slmsp measure run` et threads plafonnés (story 6.4).
++
++GGUF, binaires et Index factices sous `tmp_path` ; `assembler` reçoit des ports factices :
++aucun serveur, aucun réseau.
++"""
++
++from __future__ import annotations
++
++import contextlib
++import functools
++import importlib.util
++import os
++import sys
++import time
++from pathlib import Path, PurePosixPath
++from types import SimpleNamespace
++from typing import Any
++
++import pytest
++
++from slmsp.cli import CodeSortie, main
++from slmsp.cli import _assemblage as assemblage
++from slmsp.core.config import racine_projet
++from slmsp.core.erreurs import RessourceOccupee
++from slmsp.core.var import verrou_gpu
++from slmsp.inference import serveur
++from slmsp.net.journal import JournalMemoire
++
++MODELE = "base:granite-4.0-1b"
++SLUG = "granite-4.0-1b"
++
++
++def _charger(nom: str, *relatif: str) -> Any:
++    if nom not in sys.modules:
++        chemin = Path(__file__).resolve().parents[1].joinpath(*relatif)
++        spec = importlib.util.spec_from_file_location(nom, chemin)
++        assert spec is not None and spec.loader is not None
++        module = importlib.util.module_from_spec(spec)
++        sys.modules[nom] = module
++        spec.loader.exec_module(module)
++    return sys.modules[nom]
++
++
++F = _charger("harness_factices", "harness", "factices.py")
++
++
++@pytest.fixture
++def depot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
++    """Modèles, llama.cpp et Index factices ; renvoie la racine `--racine`."""
++    monkeypatch.setenv("SLMSP_MODELS_DIR", str(tmp_path / "models"))
++    monkeypatch.setenv("SLMSP_VENDOR_DIR", str(tmp_path / "vendor"))
++    for slug in (SLUG, "bge-m3"):
++        fichier = PurePosixPath(serveur.charger_config_modele(slug).gguf.fichier).name
++        gguf = tmp_path / "models" / slug / "gguf" / fichier
++        gguf.parent.mkdir(parents=True)
++        gguf.write_bytes(b"x" * 10)
++    binaires = serveur.dossier_llamacpp() / "bin-cpu"
++    binaires.mkdir(parents=True)
++    (binaires / "llama-server.exe").write_bytes(b"x" * 7)
++    racine = tmp_path / "racine"
++    (racine / "index" / "20260101").mkdir(parents=True)
++    (racine / "index" / "20260101" / "vecteurs").write_bytes(b"x" * 3)
++    return racine
++
++
++class Llm(F.FakeLlm):
++    def _jouer(self, elements: list[Any]) -> Any:
++        for element in super()._jouer(elements):
++            time.sleep(0.002)
++            yield element
++
++
++def _injecter(monkeypatch: pytest.MonkeyPatch, llm: Any) -> list[dict[str, Any]]:
++    """Ports factices ; note chaque assemblage et vérifie que le verrou l'encadre."""
++    appels: list[dict[str, Any]] = []
++    reel = functools.partial(
++        assemblage.assembler,
++        journal=JournalMemoire(),
++        llm=llm,
++        embedder=F.FakeEmbedder(),
++        vector_store=F.FakeVectorStore([F.passage(1, 0.9)]),
++    )
++
++    def verrou_tenu() -> None:
++        with pytest.raises(RessourceOccupee), verrou_gpu():
++            pass
++
++    @contextlib.contextmanager
++    def espion(*args: Any, **options: Any) -> Any:
++        appels.append({"modele": args[0], "tache": args[1].code, **options})
++        verrou_tenu()
++        with reel(*args, **options) as resultat:
++            yield resultat
++            verrou_tenu()
++
++    monkeypatch.setattr(assemblage, "assembler", espion)
++    return appels
++
++
++def test_run_affiche_et_ecrit(monkeypatch, depot: Path, capsys) -> None:
++    appels = _injecter(monkeypatch, Llm(F.script("un deux trois quatre")))
++    code = main(["measure", "run", "--modele", MODELE, "--racine", str(depot)])
++    sortie = capsys.readouterr().out
++    assert code == CodeSortie.SUCCES
++    assert appels == [
++        {
++            "modele": MODELE,
++            "tache": "Q",
++            "hors_ligne": True,
++            "variante": "cpu",
++            "racine": depot.resolve(),
++            "plafond_threads": 4,
++        }
++    ]
++    assert "la machine de développement n'est pas le PC cible" in sortie
++    assert "nfr-1 : conforme" in sortie and "nfr-6 : conforme" in sortie
++    (dossier,) = (depot / "runs" / "measure").iterdir()
++    assert (dossier / "resultat.json").is_file()
++    with verrou_gpu():
++        pass
++
++
++def test_echec_de_repetition_code_1(monkeypatch, depot: Path, capsys) -> None:
++    _injecter(monkeypatch, Llm([RuntimeError("panne")]))
++    assert main(["measure", "run", "--modele", MODELE, "--racine", str(depot)]) == 1
++    assert "l'Assistant a renvoyé une erreur" in capsys.readouterr().err
++    (dossier,) = (depot / "runs" / "measure").iterdir()
++    assert not (dossier / "resultat.json").exists()
++
++
++def test_ressource_occupee_code_5_sans_serveur_ni_run(monkeypatch, depot: Path, capsys) -> None:
++    appels = _injecter(monkeypatch, Llm())
++    with verrou_gpu(commande="autre commande"):
++        code = main(["measure", "run", "--modele", MODELE, "--racine", str(depot)])
++    assert code == CodeSortie.RESSOURCE_OCCUPEE
++    assert "GPU occupé" in capsys.readouterr().err
++    assert appels == []
++    assert not (depot / "runs").exists()
++
++
++@pytest.mark.parametrize(
++    "arguments",
++    [
++        ["--modele", "granite"],
++        ["--modele", "base:"],
++        ["--modele", "base:MAJUSCULE"],
++        ["--modele", "ft:20260101-000000-granite-abcd"],
++        ["--modele", MODELE, "--quantification", "f16"],
++    ],
++)
++def test_erreurs_d_usage(monkeypatch, depot: Path, arguments: list[str], capsys) -> None:
++    appels = _injecter(monkeypatch, Llm())
++    assert main(["measure", "run", *arguments]) == CodeSortie.USAGE
++    assert appels == []
++    capsys.readouterr()
++
++
++@pytest.mark.parametrize(
++    ("modele", "motif"),
++    [
++        ("base:bge-m3", "embedding"),
++        ("base:inconnu", "inconnu.toml"),
++        ("base:qwen-4b", "GGUF absent"),
++    ],
++)
++def test_modele_inutilisable(monkeypatch, depot: Path, modele: str, motif: str, capsys) -> None:
++    appels = _injecter(monkeypatch, Llm())
++    code = main(["measure", "run", "--modele", modele, "--racine", str(depot)])
++    erreur = capsys.readouterr().err
++    assert code == CodeSortie.ERREUR
++    assert motif in erreur and "Traceback" not in erreur
++    assert appels == []
++
++
++@pytest.mark.parametrize(
++    ("threads", "plafond", "attendu"),
++    [(None, 4, 4), (8, 4, 4), (2, 4, 2), (4, 4, 4), (8, None, 8), (None, None, None)],
++)
++def test_plafonner_threads(threads: int | None, plafond: int | None, attendu: int | None) -> None:
++    config = serveur.charger_config_modele(SLUG).model_copy(update={"threads": threads})
++    plafonnee = assemblage.plafonner_threads(config, plafond)
++    assert plafonnee.threads == attendu
++    assert plafonnee is not config and config.threads == threads
++
++
++@pytest.mark.parametrize("plafond", [3, None])
++def test_assembler_plafonne_les_deux_serveurs(monkeypatch, plafond: int | None) -> None:
++    lances: list[tuple[str, str, int | None]] = []
++
++    class Serveur:
++        """Remplace le processus `llama-server` (frontière externe)."""
++
++        def __init__(self, config: Any, variante: str, *, slug: str) -> None:
++            lances.append((slug, variante, config.threads))
++
++        def __enter__(self) -> Any:
++            return SimpleNamespace(client=lambda: F.FakeLlm(), embedder=lambda: F.FakeEmbedder())
++
++        def __exit__(self, *exc: object) -> None:
++            return None
++
++    monkeypatch.setattr(serveur, "ServeurLlama", Serveur)
++    with assemblage.assembler(
++        MODELE,
++        hors_ligne=True,
++        journal=JournalMemoire(),
++        vector_store=F.FakeVectorStore(),
++        plafond_threads=plafond,
++    ):
++        pass
++    attendus = [
++        (slug, "cpu", assemblage.plafonner_threads(serveur.charger_config_modele(slug), plafond))
++        for slug in (SLUG, "bge-m3")
++    ]
++    assert lances == [(slug, variante, c.threads) for slug, variante, c in attendus]
++    if plafond is not None:
++        assert [threads for _, _, threads in lances] == [3, 3]
++
++
++@pytest.mark.lent
++def test_reel_mesure_granite(tmp_path: Path) -> None:
++    """Vrais `llama-server`, GGUF Granite 1B, BGE-M3 et Index (`SLMSP_VENDOR_DIR`,
++    `SLMSP_MODELS_DIR`, `SLMSP_INDEX_RACINE`) ; une question, une répétition."""
++    from slmsp.index.config import dossier_index
++    from slmsp.index.lecture import versions_disponibles
++    from slmsp.measure.config import charger_config_mesures
++    from slmsp.measure.protocole import mesurer, verrou_mesure
++
++    binaire = serveur.dossier_llamacpp() / "bin-cpu" / "llama-server.exe"
++    if not binaire.is_file():
++        pytest.skip(f"llama.cpp absent : {binaire} (définir SLMSP_VENDOR_DIR)")
++    ggufs = []
++    for slug in (SLUG, "bge-m3"):
++        gguf = serveur.ServeurLlama(serveur.charger_config_modele(slug), slug=slug).gguf
++        if not gguf.is_file():
++            pytest.skip(f"modèle absent : {gguf} (définir SLMSP_MODELS_DIR)")
++        ggufs.append(gguf)
++    racine = Path(os.environ.get("SLMSP_INDEX_RACINE", "").strip() or racine_projet())
++    if not versions_disponibles(racine):
++        pytest.skip(f"Index local absent sous {racine} (définir SLMSP_INDEX_RACINE)")
++
++    config = charger_config_mesures()
++    config = config.model_copy(update={"repetitions": 1, "questions": config.questions[:1]})
++    version = versions_disponibles(racine)[-1]
++    with (
++        verrou_mesure(),
++        assemblage.assembler(
++            MODELE,
++            hors_ligne=True,
++            racine=racine,
++            journal=JournalMemoire(),
++            plafond_threads=config.plafond_threads,
++        ) as a,
++    ):
++        resultat = mesurer(
++            a.service,
++            config,
++            chemins={
++                "gguf_generation": ggufs[0],
++                "gguf_embedding": ggufs[1],
++                "index": dossier_index(racine) / version,
++                "binaires_cpu": binaire.parent,
++            },
++            modele_ref=MODELE,
++            quantification="q4_k_m",
++            llamacpp_tag=serveur.charger_config_llamacpp().tag,
++            index_version=version,
++            racine=tmp_path,
++        )
++    assert resultat.valeurs["ram_max_octets"] > 500_000_000
++    assert resultat.valeurs["debit_median_tokens_s"] > 0
++    assert resultat.valeurs["delai_premier_token_median_s"] > 0
+diff --git a/tests/inference/test_client.py b/tests/inference/test_client.py
+index c606923..221b036 100644
+--- a/tests/inference/test_client.py
++++ b/tests/inference/test_client.py
+@@ -96,9 +96,11 @@ def test_options_transmises_et_kwargs_fusionnes(serveur_factice: Any) -> None:
+             "top_k": 40,
+             "stop": ["\n"],
+             "chat_template_kwargs": {"b": 2},
++            "cache_prompt": False,
+         }
+         list(client.generer(MESSAGES, options=options))
+     (corps,) = serveur_factice.corps("/v1/chat/completions")
++    assert corps["cache_prompt"] is False
+     assert corps["max_tokens"] == 5 and corps["top_p"] == 0.9 and corps["top_k"] == 40
+     assert corps["stop"] == ["\n"]
+     assert corps["chat_template_kwargs"] == {"a": 1, "b": 2}
+diff --git a/tests/measure/conftest.py b/tests/measure/conftest.py
+new file mode 100644
+index 0000000..cf963e5
+--- /dev/null
++++ b/tests/measure/conftest.py
+@@ -0,0 +1,23 @@
++"""Doublures des ports (`tests/harness/factices.py`, chargé par chemin) pour les mesures."""
++
++from __future__ import annotations
++
++import importlib.util
++import sys
++from pathlib import Path
++from typing import Any
++
++import pytest
++
++
++@pytest.fixture(scope="session")
++def factices() -> Any:
++    nom = "harness_factices"
++    if nom not in sys.modules:
++        chemin = Path(__file__).resolve().parents[1] / "harness" / "factices.py"
++        spec = importlib.util.spec_from_file_location(nom, chemin)
++        assert spec is not None and spec.loader is not None
++        module = importlib.util.module_from_spec(spec)
++        sys.modules[nom] = module
++        spec.loader.exec_module(module)
++    return sys.modules[nom]
+diff --git a/tests/measure/test_debit.py b/tests/measure/test_debit.py
+new file mode 100644
+index 0000000..6f5e917
+--- /dev/null
++++ b/tests/measure/test_debit.py
+@@ -0,0 +1,94 @@
++"""Débit et délai au premier token avec une horloge pilotée par les doublures (story 6.4)."""
++
++from __future__ import annotations
++
++from typing import Any
++
++import numpy as np
++import pytest
++
++from slmsp.core.evenements import Fin, Jeton
++from slmsp.harness.service import AssistantService
++from slmsp.measure.debit import MesureEchouee, mediane_p95, mesurer_question
++
++USAGE = {"prompt_tokens": 40, "completion_tokens": 11}
++
++
++class Horloge:
++    def __init__(self) -> None:
++        self.t = 100.0
++
++    def __call__(self) -> float:
++        return self.t
++
++
++def _service(factices: Any, horloge: Horloge, elements: list[Any]) -> AssistantService:
++    """`elements` : un flottant avance l'horloge, le reste est émis par le modèle."""
++
++    class Llm(factices.FakeLlm):
++        def _jouer(self, script: list[Any]) -> Any:
++            for element in script:
++                if isinstance(element, float):
++                    horloge.t += element
++                elif isinstance(element, BaseException):
++                    raise element
++                else:
++                    yield element
++
++    class Embedder(factices.FakeEmbedder):
++        def vectoriser(self, textes: Any) -> Any:
++            horloge.t += 2.0  # la recherche compte dans le délai
++            return super().vectoriser(textes)
++
++    return AssistantService(
++        Llm(elements), Embedder(), factices.FakeVectorStore([factices.passage(1, 0.9)])
++    )
++
++
++def _fin(raison: str = "terminee", usage: dict[str, int] | None = None) -> Fin:
++    return Fin(raison=raison, usage=USAGE if usage is None else usage)
++
++
++A, B = Jeton(texte="abc"), Jeton(texte="def")
++
++
++@pytest.mark.parametrize("raison", ["terminee", "longueur"])
++def test_delai_et_debit_exacts(factices: Any, raison: str) -> None:
++    horloge = Horloge()
++    service = _service(factices, horloge, [0.5, A, 1.0, B, 1.0, A, 3.0, _fin(raison)])
++    mesure = mesurer_question(service, "question", {"max_tokens": 20}, horloge)
++    assert mesure.delai_premier_token_s == pytest.approx(2.5)
++    assert mesure.debit_tokens_s == pytest.approx(5.0)  # (11 - 1) / 2 s
++    assert mesure.duree_s == pytest.approx(7.5)
++    assert (mesure.prompt_tokens, mesure.completion_tokens, mesure.raison) == (40, 11, raison)
++
++
++@pytest.mark.parametrize(
++    ("elements", "motif"),
++    [
++        ([0.1, A, RuntimeError("x")], "erreur"),
++        ([0.1, A, 1.0, B, _fin("interrompue")], "interrompue"),
++        ([0.1, A, 1.0, B], "interrompue"),  # flux coupé sans Fin du modèle
++        ([0.1, _fin()], "aucun jeton"),
++        ([0.1, A, 1.0, B, Fin(raison="terminee")], "usage absent"),
++        ([0.1, A, 1.0, B, _fin(usage={"prompt_tokens": 3})], "usage absent"),
++        ([0.1, A, 1.0, B, _fin(usage={"completion_tokens": 1})], "moins de 2 tokens"),
++        ([0.1, A, B, _fin()], "durée de génération nulle"),
++    ],
++)
++def test_mesure_impossible(factices: Any, elements: list[Any], motif: str) -> None:
++    horloge = Horloge()
++    service = _service(factices, horloge, elements)
++    with pytest.raises(MesureEchouee, match=motif):
++        mesurer_question(service, "question", {}, horloge)
++
++
++@pytest.mark.parametrize("valeurs", [[3.0, 1.0, 2.0], [5.0, 1.0, 9.0, 2.0], list(range(15))])
++def test_mediane_p95_comme_numpy(valeurs: list[float]) -> None:
++    assert mediane_p95(valeurs) == pytest.approx(tuple(np.percentile(valeurs, [50, 95])))
++
++
++def test_mediane_p95_bornes() -> None:
++    assert mediane_p95([4.0]) == (4.0, 4.0)
++    with pytest.raises(ValueError, match="aucune valeur"):
++        mediane_p95([])
+diff --git a/tests/measure/test_exclusivite.py b/tests/measure/test_exclusivite.py
+new file mode 100644
+index 0000000..fdcaac3
+--- /dev/null
++++ b/tests/measure/test_exclusivite.py
+@@ -0,0 +1,66 @@
++"""`verrou_mesure` : verrou GPU, registre `pids/`, libération (story 6.4)."""
++
++from __future__ import annotations
++
++import os
++import subprocess
++import sys
++
++import psutil
++import pytest
++
++from slmsp.core.erreurs import RessourceOccupee
++from slmsp.core.var import verrou_gpu
++from slmsp.inference.processus import EntreePid, dossier_pids, inscrire, lancer
++from slmsp.measure.protocole import verrou_mesure
++
++
++def _libre() -> None:
++    with verrou_gpu():
++        pass
++
++
++def test_verrou_tenu_pendant_le_bloc_puis_rendu() -> None:
++    with verrou_mesure(), pytest.raises(RessourceOccupee), verrou_gpu():
++        pass
++    _libre()
++
++
++@pytest.mark.parametrize("erreur", [RuntimeError, KeyboardInterrupt])
++def test_verrou_rendu_sur_erreur(erreur: type[BaseException]) -> None:
++    with pytest.raises(erreur), verrou_mesure():
++        raise erreur
++    _libre()
++
++
++def test_refus_si_verrou_gpu_tenu() -> None:
++    with verrou_gpu(commande="autre"), pytest.raises(RessourceOccupee), verrou_mesure():
++        pytest.fail("mesure non exclusive")
++
++
++def test_refus_si_processus_vivant_dans_pids(tmp_path) -> None:
++    gere = lancer(
++        [sys.executable, "-c", "import time; time.sleep(60)"],
++        role="outil",
++        journal=tmp_path / "journal.log",
++    )
++    try:
++        with pytest.raises(RessourceOccupee) as info, verrou_mesure():
++            pytest.fail("mesure non exclusive")
++        assert info.value.pid == gere.pid
++        assert "time.sleep(60)" in info.value.commande
++        assert str(gere.pid) in str(info.value)
++        assert gere.vivant
++    finally:
++        gere.arreter()
++    _libre()
++
++
++def test_entree_d_un_processus_disparu_ne_bloque_pas() -> None:
++    mort = subprocess.Popen([sys.executable, "-c", "pass"])
++    creation = psutil.Process(mort.pid).create_time()
++    mort.wait()
++    moi = psutil.Process()
++    inscrire(EntreePid(mort.pid, None, "outil", os.getpid(), moi.create_time(), creation))
++    with verrou_mesure():
++        assert list(dossier_pids().glob("*.json")) == []
+diff --git a/tests/measure/test_protocole.py b/tests/measure/test_protocole.py
+new file mode 100644
+index 0000000..0714654
+--- /dev/null
++++ b/tests/measure/test_protocole.py
+@@ -0,0 +1,229 @@
++"""Protocole : run, `resultat.json`, conformité, taille et configuration (story 6.4)."""
++
++from __future__ import annotations
++
++import json
++import time
++import tomllib
++from pathlib import Path
++from typing import Any
++
++import pytest
++
++from slmsp.core.artefacts import ouvrir_run
++from slmsp.core.config import racine_projet
++from slmsp.core.erreurs import ConfigurationInvalide
++from slmsp.core.evenements import Fin
++from slmsp.core.schemas.mesure import ResultatMesure
++from slmsp.core.texte import normaliser
++from slmsp.harness.service import AssistantService
++from slmsp.measure.config import ConfigMesures, charger_config_mesures
++from slmsp.measure.debit import MesureEchouee
++from slmsp.measure.protocole import _conformite, mesurer
++from slmsp.measure.taille import taille_octets
++
++CONFIG = charger_config_mesures()
++
++
++def _service(factices: Any, *scripts: list[Any]) -> tuple[AssistantService, Any]:
++    class Llm(factices.FakeLlm):
++        def _jouer(self, elements: list[Any]) -> Any:
++            for element in super()._jouer(elements):
++                time.sleep(0.002)  # durée de génération non nulle
++                yield element
++
++    llm = Llm(*scripts)
++    store = factices.FakeVectorStore([factices.passage(1, 0.9)])
++    return AssistantService(llm, factices.FakeEmbedder(), store), llm
++
++
++def _chemins(tmp_path: Path) -> dict[str, Path]:
++    (tmp_path / "g.gguf").write_bytes(b"x" * 100)
++    (tmp_path / "e.gguf").write_bytes(b"x" * 20)
++    (tmp_path / "index" / "sous").mkdir(parents=True)
++    (tmp_path / "index" / "a").write_bytes(b"x" * 3)
++    (tmp_path / "index" / "sous" / "b").write_bytes(b"x" * 4)
++    (tmp_path / "bin").mkdir()
++    (tmp_path / "bin" / "exe").write_bytes(b"x" * 5)
++    return {
++        "gguf_generation": tmp_path / "g.gguf",
++        "gguf_embedding": tmp_path / "e.gguf",
++        "index": tmp_path / "index",
++        "binaires_cpu": tmp_path / "bin",
++    }
++
++
++def _mesurer(service: AssistantService, tmp_path: Path, **options: Any) -> ResultatMesure:
++    return mesurer(
++        service,
++        CONFIG,
++        chemins=_chemins(tmp_path),
++        modele_ref="base:granite-4.0-1b",
++        quantification="q4_k_m",
++        llamacpp_tag="b1",
++        index_version="20260101",
++        racine=tmp_path,
++        **options,
++    )
++
++
++def _run_unique(tmp_path: Path) -> Any:
++    (dossier,) = (tmp_path / "runs" / "measure").iterdir()
++    return ouvrir_run(dossier.name, racine=tmp_path)
++
++
++def test_run_complet_meme_si_nfr_non_tenue(factices: Any, tmp_path: Path) -> None:
++    service, llm = _service(factices, factices.script("un deux trois quatre cinq"))
++    resultat = _mesurer(service, tmp_path, relever=lambda: 6_000_000_000)
++
++    run = _run_unique(tmp_path)
++    assert run.statut_courant() == "complet"
++    assert "-granite-4.0-1b-" in run.run_id
++    manifeste = run.manifeste
++    assert manifeste.modele_ref == "base:granite-4.0-1b"
++    assert (manifeste.quantification, manifeste.variante_llamacpp) == ("q4_k_m", "cpu")
++    assert (manifeste.llamacpp_tag, manifeste.index_version) == ("b1", "20260101")
++    assert manifeste.config["questions"] == CONFIG.questions
++
++    contenu = (run.dossier / "resultat.json").read_text(encoding="utf-8")
++    assert ResultatMesure.model_validate_json(contenu) == resultat
++    assert (resultat.mesure, resultat.hypothese, resultat.verdict) == ("fr-26", "H-RAM", "infirmee")
++    assert "addendum §D" in resultat.repli
++    assert resultat.valeurs["ram_max_octets"] == 6_000_000_000
++    assert resultat.valeurs["taille_totale_octets"] == 132
++    assert resultat.details["taille_octets_par_poste"] == {
++        "gguf_generation": 100,
++        "gguf_embedding": 20,
++        "index": 7,
++        "binaires_cpu": 5,
++    }
++    assert set(resultat.conformite) == {"nfr-1", "nfr-1-cible", "nfr-2", "nfr-3", "nfr-6"}
++    assert resultat.conformite["nfr-1"] is False
++    assert resultat.avertissements == ["la machine de développement n'est pas le PC cible"]
++    assert resultat.environnement == manifeste.environnement
++    assert resultat.seuils["debit_min_tokens_s"] == 8
++    assert resultat.valeurs["debit_median_tokens_s"] > 0
++    assert resultat.valeurs["delai_premier_token_p95_s"] > 0
++
++    repetitions = resultat.details["repetitions"]
++    ordre = [(r["repetition"], r["question"]) for r in repetitions]
++    assert ordre == [(i, q) for i in range(1, 6) for q in range(1, 4)]  # entrelacées
++    assert {r["prompt_tokens"] for r in repetitions} == {11}
++    assert all(a["options"]["cache_prompt"] is False for a in llm.appels)
++    assert llm.appels[0]["options"]["max_tokens"] == 256
++
++
++@pytest.mark.parametrize(
++    ("erreur", "statut", "attendue"),
++    [
++        (RuntimeError("panne"), "partiel-erreur", MesureEchouee),
++        (KeyboardInterrupt(), "interrompu", KeyboardInterrupt),
++    ],
++)
++def test_repetition_en_echec(
++    factices: Any, tmp_path: Path, erreur: BaseException, statut: str, attendue: type
++) -> None:
++    service, _ = _service(factices, factices.script("un deux trois"), [erreur])
++    with pytest.raises(attendue):
++        _mesurer(service, tmp_path)
++    run = _run_unique(tmp_path)
++    assert run.statut_courant() == statut
++    assert not (run.dossier / "resultat.json").exists()
++    motif = json.loads((run.dossier / "etat.jsonl").read_text("utf-8").splitlines()[-1])["motif"]
++    if statut == "interrompu":
++        assert motif == "arrêt demandé"
++    else:
++        assert motif.startswith("MesureEchouee : l'Assistant a renvoyé une erreur")
++
++
++def test_flux_sans_usage_exploitable(factices: Any, tmp_path: Path) -> None:
++    service, _ = _service(factices, [*factices.jetons("un deux trois"), Fin(raison="terminee")])
++    with pytest.raises(MesureEchouee, match="usage absent"):
++        _mesurer(service, tmp_path)
++
++
++def _valeurs(**changes: float) -> dict[str, float]:
++    base = {
++        "ram_max_octets": 1,
++        "debit_median_tokens_s": 100.0,
++        "delai_premier_token_p95_s": 0.1,
++        "taille_totale_octets": 1,
++    }
++    return base | changes
++
++
++@pytest.mark.parametrize(
++    ("cle", "valeur", "nfr", "conforme"),
++    [
++        ("ram_max_octets", 5_000_000_000, "nfr-1", True),
++        ("ram_max_octets", 5_000_000_001, "nfr-1", False),
++        ("ram_max_octets", 4_000_000_000, "nfr-1-cible", True),
++        ("ram_max_octets", 4_000_000_001, "nfr-1-cible", False),
++        ("debit_median_tokens_s", 8.0, "nfr-2", True),
++        ("debit_median_tokens_s", 7.99, "nfr-2", False),
++        ("delai_premier_token_p95_s", 5.0, "nfr-3", False),
++        ("delai_premier_token_p95_s", 4.99, "nfr-3", True),
++        ("taille_totale_octets", 4_000_000_000, "nfr-6", True),
++        ("taille_totale_octets", 4_000_000_001, "nfr-6", False),
++    ],
++)
++def test_bornes_de_conformite(cle: str, valeur: float, nfr: str, conforme: bool) -> None:
++    assert _conformite(_valeurs(**{cle: valeur}), CONFIG.seuils)[nfr] is conforme
++
++
++def test_taille_d_un_chemin_absent(tmp_path: Path) -> None:
++    with pytest.raises(ConfigurationInvalide, match="absent"):
++        taille_octets(tmp_path / "rien")
++
++
++def test_config_reelle() -> None:
++    assert (CONFIG.repetitions, len(CONFIG.questions), CONFIG.plafond_threads) == (5, 3, 4)
++    assert CONFIG.periode_echantillonnage_ms == 100
++    assert CONFIG.generation.model_dump() == {
++        "temperature": 0.0,
++        "seed": 42,
++        "max_tokens": 256,
++        "cache_prompt": False,
++    }
++
++
++def test_questions_absentes_du_jeu_d_evaluation() -> None:
++    jeux = sorted((racine_projet() / "eval" / "jeu").glob("*/items.jsonl"))
++    assert jeux
++    corpus = normaliser(" ".join(j.read_text(encoding="utf-8") for j in jeux))
++    assert not [q for q in CONFIG.questions if normaliser(q) in corpus]
++
++
++@pytest.mark.parametrize(
++    "changement",
++    [
++        {"inconnue": 1},
++        {"questions": []},
++        {"questions": [" "]},
++        {"repetitions": 0},
++        {"plafond_threads": -1},
++        {"periode_echantillonnage_ms": 0},
++        {"generation": {"temperature": 0, "seed": 1, "max_tokens": 0, "cache_prompt": False}},
++        {"seuils": {**CONFIG.seuils.model_dump(), "debit_min_tokens_s": 0}},
++    ],
++)
++def test_config_refusee(changement: dict[str, Any]) -> None:
++    donnees = tomllib.loads((racine_projet() / "config" / "mesures.toml").read_text("utf-8"))
++    with pytest.raises(ValueError):
++        ConfigMesures.model_validate(donnees | changement)
++
++
++def test_fichier_de_config_invalide(tmp_path: Path) -> None:
++    chemin = tmp_path / "mesures.toml"
++    chemin.write_text("schema_version = 1\ninconnue = 2\n", encoding="utf-8")
++    with pytest.raises(ConfigurationInvalide):
++        charger_config_mesures(chemin)
++
++
++def test_resultats_h_vec_versionnes_relisibles() -> None:
++    chemins = sorted((racine_projet() / "runs" / "measure").glob("*-h-vec-*/resultat.json"))
++    assert chemins
++    for chemin in chemins:
++        resultat = ResultatMesure.model_validate_json(chemin.read_bytes())
++        assert resultat.environnement is None and resultat.conformite is None
++        assert resultat.avertissements == []
+diff --git a/tests/measure/test_ram.py b/tests/measure/test_ram.py
+new file mode 100644
+index 0000000..76572b8
+--- /dev/null
++++ b/tests/measure/test_ram.py
+@@ -0,0 +1,103 @@
++"""Échantillonneur RAM : arbre de vrais processus, période, erreurs (story 6.4)."""
++
++from __future__ import annotations
++
++import subprocess
++import sys
++import time
++
++import psutil
++import pytest
++
++from slmsp.measure.debit import MesureEchouee
++from slmsp.measure.ram import EchantillonneurRam, somme_arbre
++
++MIO = 1024**2
++ALLOUES = 200
++
++ENFANT = (
++    "import sys\n"
++    "print('pret', flush=True)\n"
++    "sys.stdin.readline()\n"
++    f"bloc = b'\\x01' * ({ALLOUES} * 1024 * 1024)\n"
++    "print('alloue', flush=True)\n"
++    "sys.stdin.readline()\n"
++)
++PARENT = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {ENFANT!r}])\n"
++
++
++@pytest.mark.parametrize("programme", [ENFANT, PARENT], ids=["enfant", "petit-enfant"])
++def test_allocation_d_un_descendant_augmente_le_pic(programme: str) -> None:
++    with subprocess.Popen(
++        [sys.executable, "-c", programme], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
++    ) as processus:
++        assert processus.stdin is not None and processus.stdout is not None
++        try:
++            assert processus.stdout.readline().strip() == "pret"
++            base = somme_arbre()
++            with EchantillonneurRam(0.02) as ram:
++                processus.stdin.write("\n")
++                processus.stdin.flush()
++                assert processus.stdout.readline().strip() == "alloue"
++            assert (ALLOUES - 30) * MIO < ram.pic - base < (ALLOUES + 60) * MIO
++        finally:
++            processus.stdin.close()
++
++
++def test_enfant_disparu_ignore(monkeypatch: pytest.MonkeyPatch) -> None:
++    mort = subprocess.Popen([sys.executable, "-c", "pass"])
++    disparu = psutil.Process(mort.pid)
++    mort.wait()
++    monkeypatch.setattr(psutil.Process, "children", lambda self, recursive=False: [disparu])
++    seul = psutil.Process().memory_info().rss
++    assert somme_arbre() == pytest.approx(seul, rel=0.2)
++
++
++def test_releve_au_debut_et_a_la_fin() -> None:
++    valeurs = iter([10, 30])
++    with EchantillonneurRam(60, lambda: next(valeurs)) as ram:
++        assert (ram.pic, ram.nombre) == (10, 1)
++    assert (ram.pic, ram.nombre) == (30, 2)
++
++
++def test_periode_tenue_par_echeance() -> None:
++    def lent() -> int:
++        time.sleep(0.06)
++        return 1
++
++    with EchantillonneurRam(0.1, lent) as ram:
++        time.sleep(1.0)
++    # Échéances : environ 10 relevés du fil, plus 2. En ajoutant la durée : environ 8 au total.
++    assert ram.nombre >= 10
++
++
++def test_erreur_du_fil_fait_echouer() -> None:
++    appels = 0
++
++    def relever() -> int:
++        nonlocal appels
++        appels += 1
++        if appels == 2:
++            raise psutil.AccessDenied(1)
++        return 1
++
++    with pytest.raises(MesureEchouee, match="AccessDenied"), EchantillonneurRam(0.01, relever):
++        time.sleep(0.2)
++    assert appels == 2
++
++
++def test_erreur_du_bloc_prime_et_le_fil_s_arrete() -> None:
++    ram = EchantillonneurRam(0.01, lambda: 1)
++    with pytest.raises(KeyboardInterrupt), ram:
++        raise KeyboardInterrupt
++    nombre = ram.nombre
++    time.sleep(0.05)
++    assert ram.nombre == nombre
++
++
++def test_erreur_au_premier_releve() -> None:
++    def relever() -> int:
++        raise OSError("refus")
++
++    with pytest.raises(MesureEchouee, match="refus"), EchantillonneurRam(0.01, relever):
++        pytest.fail("le bloc ne doit pas s'exécuter")

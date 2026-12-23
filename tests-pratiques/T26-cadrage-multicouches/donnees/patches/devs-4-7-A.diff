@@ -1,0 +1,970 @@
+diff --git a/src/wavedevsecops/engine/operations.py b/src/wavedevsecops/engine/operations.py
+index 3a815b8..efa7f6d 100644
+--- a/src/wavedevsecops/engine/operations.py
++++ b/src/wavedevsecops/engine/operations.py
+@@ -533,32 +533,43 @@ class WorkspaceEngine:
+                 log.exception("Opération %s en échec dans %s", op.intent, self.workspace_id)
+                 future.set_exception(exc)
+ 
+-    def _submit_facts(self, drafts: list[dict[str, Any]], op_id: str | None) -> None:
+-        """Soumet les faits à `progress` (après `run.json`) ; `progress_updated` si du neuf."""
++    def _submit_facts(self, drafts: list[dict[str, Any]], op_id: str | None) -> list[Fact]:
++        """Soumet les faits à `progress` (après `run.json`) ; rend ceux qui sont nouveaux."""
+         if self._progress is None or not drafts:
+-            return
++            return []
+         key = {"workspace_id": self.workspace_id, "epoch": self.epoch, "op_id": op_id or "replay"}
+-        added = self._progress.submit([Fact(**draft, **key) for draft in drafts])
+-        if added:
+-            first = added[0]
+-            self.publish(
+-                Kind.PROGRESS_UPDATED,
+-                ProgressUpdated(
+-                    track=first.track,
+-                    scenario_id=first.scenario_id,
+-                    mode=first.mode,
+-                    facts=[f.kind for f in added],
+-                    step_ids=[f.step_id for f in added if f.step_id],
+-                ),
+-                op_id=op_id,
+-            )
++        return self._progress.submit([Fact(**draft, **key) for draft in drafts])
++
++    def _publish_progress(
++        self,
++        drafts: list[dict[str, Any]],
++        added: list[Fact],
++        op_id: str | None,
++        *,
++        finished: bool = False,
++    ) -> None:
++        """`progress_updated` si du neuf, ou à la fin du scénario (`finished`), même sans fait
++        nouveau ; la fin porte alors le bilan (`summary`), lu dans le panneau."""
++        finished = finished or any(f.kind == "scenario_completed" for f in added)
++        if not drafts or not (added or finished):
++            return
++        payload: dict[str, Any] = {
++            **{key: drafts[0].get(key) for key in ("track", "scenario_id", "mode")},
++            "facts": [f.kind for f in added],
++            "step_ids": [f.step_id for f in added if f.step_id],
++        }
++        summary = (self._step_panel() or {}).get("summary") if finished else None
++        if summary is not None:
++            payload["summary"] = summary
++        self.publish(Kind.PROGRESS_UPDATED, ProgressUpdated(**payload), op_id=op_id)
+ 
+     def _replay_facts(self) -> None:
+         """Reprise après un arrêt brutal : `run.json` est écrit avant les faits (AD-14)."""
+         if self._replay is None or self._progress is None or not self.layout.run_json.exists():
+             return
+         try:
+-            self._submit_facts(self._replay(self), None)
++            drafts = self._replay(self)
++            self._publish_progress(drafts, self._submit_facts(drafts, None), None)
+         except Exception:  # noqa: BLE001 - un suivi illisible ne bloque pas l'ouverture
+             log.exception("Rejeu des faits de %s", self.workspace_id)
+ 
+@@ -666,10 +677,16 @@ class WorkspaceEngine:
+                     self.publish(Kind.STEP_VERDICT, outcome.verdict, op_id=op.op_id)
+                     if outcome.explanation is not None:
+                         self.publish(Kind.STEP_EXPLANATION, outcome.explanation, op_id=op.op_id)
+-                    self._guarded(
+-                        ctx,
+-                        "Progression",
+-                        lambda: self._submit_facts(list(outcome.facts), op.op_id),
++                    drafts = list(outcome.facts)
++                    _, added = self._guarded(
++                        ctx, "Progression", lambda: self._submit_facts(drafts, op.op_id)
++                    )
++                    verdict = outcome.verdict
++                    self._publish_progress(
++                        drafts,
++                        added or [],
++                        op.op_id,
++                        finished=verdict.passed and not verdict.next_step_id,
+                     )
+                     if outcome.views is not None:
+                         projection = replace(projection, views=outcome.views)
+diff --git a/src/wavedevsecops/engine/steps.py b/src/wavedevsecops/engine/steps.py
+index 56b7d4c..30eef90 100644
+--- a/src/wavedevsecops/engine/steps.py
++++ b/src/wavedevsecops/engine/steps.py
+@@ -20,7 +20,7 @@ from typing import Any
+ from pydantic import ValidationError
+ 
+ from wavedevsecops.config import Settings
+-from wavedevsecops.contracts import RepoState
++from wavedevsecops.contracts import AppError, RepoState
+ from wavedevsecops.engine.designation import accepted_types, mark_views
+ from wavedevsecops.engine.operations import (
+     OpContext,
+@@ -31,7 +31,10 @@ from wavedevsecops.engine.operations import (
+ )
+ from wavedevsecops.engine.runfile import load_run, save_run
+ from wavedevsecops.events import StepObserved, StepVerdict
++from wavedevsecops.progress.facts import ProgressStore
++from wavedevsecops.progress.summary import build_summary
+ from wavedevsecops.scenarios import STEP_TYPES, Scenario, ScenarioError, load_scenario
++from wavedevsecops.scenarios.order import SOCLE_SECTION, next_candidates
+ from wavedevsecops.scenarios.steps import StepContext
+ from wavedevsecops.wsfs import Layout
+ 
+@@ -305,4 +308,34 @@ class StepRunner:
+             "mode_text": MODE_TEXTS[scenario.mode],
+             "current_step_id": current if position < len(ids) else "",
+             "steps": steps,
++            "summary": self._summary(run) if "step_id" in run and run["step_id"] is None else None,
+         }
++
++    def _summary(self, run: dict[str, Any]) -> dict[str, Any]:
++        """Bilan d'un scénario terminé, dérivé de `progress.json` à chaque lecture (AD-14)."""
++        track, scenario_id, mode = (str(run.get(k)) for k in ("track", "scenario_id", "mode"))
++        try:
++            store = ProgressStore.for_dir(self._settings.resolved_data_dir())
++            progress = store.progress(track, scenario_id, mode)
++        except AppError as error:  # le panneau survit à un suivi illisible
++            log.warning("Bilan sans score : %s", error.cause_text)
++            progress = None
++        except Exception:  # noqa: BLE001 - JSON valide mais faits malformés : même message
++            log.exception("Bilan sans score : faits malformés dans progress.json")
++            progress = None
++        return build_summary(progress, self._next_scenario(track, scenario_id, mode))
++
++    def _next_scenario(
++        self, track: str, scenario_id: str, mode: str
++    ) -> tuple[str, str, str] | None:
++        """Premier suivant chargeable, visible au catalogue et servant le parcours."""
++        for next_id, next_mode in next_candidates(scenario_id, mode):
++            found = self.scenario({"scenario_id": next_id, "mode": next_mode})
++            if (
++                found is not None
++                and found.catalogue
++                and found.section in (None, SOCLE_SECTION)
++                and track in found.tracks
++            ):
++                return next_id, next_mode, found.title_text
++        return None
+diff --git a/src/wavedevsecops/progress/summary.py b/src/wavedevsecops/progress/summary.py
+new file mode 100644
+index 0000000..9be0156
+--- /dev/null
++++ b/src/wavedevsecops/progress/summary.py
+@@ -0,0 +1,55 @@
++"""Textes du score et bilan de fin de scénario (Story 4.7, AD-14, AD-2).
++
++Le catalogue et le bilan passent par les mêmes fonctions : leurs textes ne divergent pas.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++from wavedevsecops.progress.facts import ScenarioProgress
++
++UNAVAILABLE_TEXT = (
++    "Le bilan n'a pas pu être lu dans progress.json. "
++    "Relancez WaveDevSecOps, puis rouvrez le scénario."
++)
++NO_NEXT_TEXT = "Aucun autre scénario ne suit dans ce parcours."
++
++
++def score_text(correct: int, total: int) -> str:
++    """« n sur m du premier coup » ; vide sans question."""
++    return f"{correct} sur {total} du premier coup" if total else ""
++
++
++def hints_text(count: int) -> str:
++    return f"{count} indice" + ("s" if count > 1 else "")
++
++
++def build_summary(
++    progress: ScenarioProgress | None, next_scenario: tuple[str, str, str] | None = None
++) -> dict[str, Any]:
++    """Bilan d'un scénario terminé. `next_scenario` : `(scenario_id, mode, title_text)`.
++
++    Sans suivi (`None`) ou sans fait de fin, aucun score : `unavailable_text` le dit.
++    """
++    score = hints = ""
++    done = progress is not None and progress.state == "done"
++    if done:
++        score = score_text(progress.quiz_correct, progress.quiz_total)
++        hints = hints_text(progress.hints)
++    following = None
++    if next_scenario is not None:
++        scenario_id, mode, title_text = next_scenario
++        following = {
++            "scenario_id": scenario_id,
++            "mode": mode,
++            "label_text": f"Scénario suivant : {title_text}",
++        }
++    return {
++        "score_text": score,
++        "hints_text": hints,
++        "text": " · ".join(part for part in (score, hints) if part),
++        "unavailable_text": "" if done else UNAVAILABLE_TEXT,
++        "next": following,
++        "next_reason_text": "" if following else NO_NEXT_TEXT,
++    }
+diff --git a/src/wavedevsecops/scenarios/order.py b/src/wavedevsecops/scenarios/order.py
+new file mode 100644
+index 0000000..35d2e48
+--- /dev/null
++++ b/src/wavedevsecops/scenarios/order.py
+@@ -0,0 +1,34 @@
++"""Ordre conseillé du socle git (FR-9), partagé par le catalogue et le bilan de fin."""
++
++from __future__ import annotations
++
++SOCLE_SECTION = "socle-git"
++SOCLE_ORDER: tuple[str, ...] = (
++    "add-commit",
++    "push-pull",
++    "branche",
++    "pr-merge",
++    "conflit",
++    "stash",
++    "rebase",
++    "recuperation",
++)
++"""Par `scenario_id`. Un identifiant qui n'est pas encore livré est simplement absent du
++catalogue ; un scénario déclaré mais absent de cette liste vient après, par ordre alphabétique."""
++
++
++def socle_rank(scenario_id: str) -> tuple[int, str]:
++    if scenario_id in SOCLE_ORDER:
++        return SOCLE_ORDER.index(scenario_id), scenario_id
++    return len(SOCLE_ORDER), scenario_id
++
++
++def next_candidates(scenario_id: str, mode: str) -> list[tuple[str, str]]:
++    """`(scenario_id, mode)` qui peuvent suivre, dans l'ordre : les suivants du même mode, puis,
++    depuis le mode A, tout le socle en mode B. Vide hors du socle."""
++    if scenario_id not in SOCLE_ORDER:
++        return []
++    found = [(sid, mode) for sid in SOCLE_ORDER[SOCLE_ORDER.index(scenario_id) + 1 :]]
++    if mode == "A":
++        found += [(sid, "B") for sid in SOCLE_ORDER]
++    return found
+diff --git a/src/wavedevsecops/web/catalogue.py b/src/wavedevsecops/web/catalogue.py
+index 46a9ffd..b33e566 100644
+--- a/src/wavedevsecops/web/catalogue.py
++++ b/src/wavedevsecops/web/catalogue.py
+@@ -35,29 +35,18 @@ from wavedevsecops.engine import (
+     workspace_id_for,
+ )
+ from wavedevsecops.progress.facts import ProgressStore, ScenarioProgress
++from wavedevsecops.progress.summary import hints_text, score_text
+ from wavedevsecops.scenarios import LoadedScenario, ScenarioError, load_scenario, scenario_files
++from wavedevsecops.scenarios.order import SOCLE_ORDER as SOCLE_ORDER  # réexporté
++from wavedevsecops.scenarios.order import SOCLE_SECTION, socle_rank
+ from wavedevsecops.web.shell import TRACKS, track_options
+ 
+ log = logging.getLogger("wavedevsecops")
+ 
+ DEFAULT_TRACK = "no_ai"
+ """Parcours d'ouverture par défaut : le parcours sans IA (le choix de parcours vient en 6.1)."""
+-SOCLE_SECTION = "socle-git"
+ SOCLE_TITLE = "Socle git"
+ SOCLE_SUBTITLE = "Les gestes git de base, dans un dépôt qui ne risque rien."
+-SOCLE_ORDER: tuple[str, ...] = (
+-    "add-commit",
+-    "push-pull",
+-    "branche",
+-    "pr-merge",
+-    "conflit",
+-    "stash",
+-    "rebase",
+-    "recuperation",
+-)
+-"""Ordre conseillé du socle git (FR-9), par `scenario_id`. Un identifiant qui n'est pas encore
+-livré est simplement absent du catalogue ; un scénario déclaré mais absent de cette liste vient
+-après, par ordre alphabétique."""
+ PICKER_QUESTION = (
+     "Choisissez votre parcours. Les deux suivent la même progression ; "
+     "seul le code d'exercice change."
+@@ -235,19 +224,12 @@ def default_track(loaded: LoadedScenario) -> str:
+     return DEFAULT_TRACK if DEFAULT_TRACK in tracks else tracks[0]
+ 
+ 
+-def _hint_text(count: int) -> str:
+-    return f"{count} indice" + ("s" if count > 1 else "")
+-
+-
+ def detail_text(progress: ScenarioProgress) -> str:
+     """« n sur m du premier coup · k indice(s) » ; rien tant que le scénario n'est pas commencé."""
+     if progress.state == "todo":
+         return ""
+-    parts = []
+-    if progress.quiz_total:
+-        parts.append(f"{progress.quiz_correct} sur {progress.quiz_total} du premier coup")
+-    parts.append(_hint_text(progress.hints))
+-    return " · ".join(parts)
++    score = score_text(progress.quiz_correct, progress.quiz_total)
++    return " · ".join(part for part in (score, hints_text(progress.hints)) if part)
+ 
+ 
+ def _missing_tool(
+@@ -272,12 +254,6 @@ def tool_labels(settings: Settings) -> dict[str, str]:
+     return {k: v.get("label", k) for k, v in tool_texts.items() if isinstance(v, dict)}
+ 
+ 
+-def _socle_rank(scenario_id: str) -> tuple[int, str]:
+-    if scenario_id in SOCLE_ORDER:
+-        return SOCLE_ORDER.index(scenario_id), scenario_id
+-    return len(SOCLE_ORDER), scenario_id
+-
+-
+ def catalogue_body(settings: Settings, track: str | None = None) -> dict[str, Any]:
+     """Catalogue du `track` choisi ; sans parcours, seulement le choix du parcours.
+ 
+@@ -329,7 +305,7 @@ def catalogue_body(settings: Settings, track: str | None = None) -> dict[str, An
+                 "diagnostic_path": DIAGNOSTIC_PATH,
+             }
+         entry["modes"].append(mode)
+-    scenarios = sorted(grouped.values(), key=lambda s: _socle_rank(s["scenario_id"]))
++    scenarios = sorted(grouped.values(), key=lambda s: socle_rank(s["scenario_id"]))
+     for number, entry in enumerate(scenarios, start=1):
+         entry["number"] = number
+         entry["modes"].sort(key=lambda m: m["mode"])
+diff --git a/src/wavedevsecops/web/static/css/workspace.css b/src/wavedevsecops/web/static/css/workspace.css
+index 3dd8802..1ce45a8 100644
+--- a/src/wavedevsecops/web/static/css/workspace.css
++++ b/src/wavedevsecops/web/static/css/workspace.css
+@@ -474,6 +474,37 @@ main.is-workspace {
+   border-radius: var(--radius-sm);
+ }
+ 
++.score-summary {
++  padding: var(--space-3);
++  background: var(--color-surface);
++  border-radius: var(--radius-sm);
++}
++
++.score-summary-title {
++  margin: 0 0 var(--space-1);
++  font-size: var(--font-size-chat);
++}
++
++.score-summary p {
++  margin: 0 0 var(--space-1);
++}
++
++.score-summary-score {
++  font: var(--font-weight-number-lg) var(--font-size-number-lg) / 1.3 var(--font-family-number-lg);
++}
++
++.score-summary-hints {
++  font: var(--font-weight-number) var(--font-size-number) / 1.3 var(--font-family-number);
++}
++
++.score-summary-actions {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: var(--space-2);
++  margin-top: var(--space-2);
++}
++
+ .notice-card.notice-warning {
+   margin: 0;
+   background: var(--color-warning-soft);
+diff --git a/src/wavedevsecops/web/static/js/main.js b/src/wavedevsecops/web/static/js/main.js
+index 64e6bad..8a3a3df 100644
+--- a/src/wavedevsecops/web/static/js/main.js
++++ b/src/wavedevsecops/web/static/js/main.js
+@@ -8,7 +8,7 @@ import { currentSurface, renderNav } from "./nav.js";
+ import { connectWorkspace, createStore } from "./store.js";
+ import { getTrack, renderPathMenu, setTrack } from "./track.js";
+ import "./views.js";
+-import { mountWorkspace } from "./workspace.js";
++import { mountWorkspace, openNextScenario } from "./workspace.js";
+ 
+ const WORKSPACE_PATH = /^\/espace\/([^/]+)$/;
+ let tracks = [];
+@@ -73,7 +73,18 @@ async function showWorkspace(container, workspaceId) {
+   showPathMenu();
+   document.title = `${info.title} · WaveDevSecOps`;
+   const store = createStore();
+-  mountWorkspace(container, { title: info.title, store, chain: info.chain, track: info.track });
++  mountWorkspace(container, {
++    title: info.title,
++    store,
++    chain: info.chain,
++    track: info.track,
++    onOpenScenario: (next) =>
++      openNextScenario(next, {
++        store,
++        track: info.track,
++        navigate: (path) => window.location.assign(path),
++      }),
++  });
+   connectWorkspace(store, workspaceId);
+ }
+ 
+diff --git a/src/wavedevsecops/web/static/js/scenario.js b/src/wavedevsecops/web/static/js/scenario.js
+index 7050883..d4cac43 100644
+--- a/src/wavedevsecops/web/static/js/scenario.js
++++ b/src/wavedevsecops/web/static/js/scenario.js
+@@ -2,13 +2,17 @@
+ // l'étape et encart « État inattendu ». Le serveur écrit tous les textes (AD-2) : ce module n'en
+ // invente aucun hors des libellés fixes de l'interface, et ne calcule aucun verdict. Il ne garde
+ // que des choix d'affichage : l'étape rouverte par un segment, l'encart écarté par « Continuer ».
++import { bindAction } from "./actions.js";
+ import { el, richText } from "./dom.js";
+-import { alteredExplanation, quizChoices, restoreFailedNotice } from "./quiz.js";
++import { alteredExplanation, quizChoices, RESTART_LABEL, restoreFailedNotice } from "./quiz.js";
+ 
+ export const UNEXPECTED_TITLE = "État inattendu";
+ export const CONTINUE_LABEL = "Continuer";
+ export const PASSED_TEXT = "Étape réussie.";
+ export const SEES_LABEL = "Ce que l'étape voit :";
++export const SUMMARY_TITLE = "Bilan";
++export const NEXT_LABEL = "Scénario suivant";
++export const CATALOGUE_LABEL = "Catalogue";
+ 
+ let counter = 0;
+ 
+@@ -40,11 +44,13 @@ export function statusFor(state) {
+     parts.push(verdict.reason_text.replaceAll("`", ""));
+   } else if (verdict && verdict.status === "unexpected") parts.push(`${UNEXPECTED_TITLE}.`);
+   if (current) parts.push(`${progressLabel(panel)} : ${current.title_text}.`);
++  const summary = panel.restore_failed ? null : panel.summary;
++  if (summary) parts.push(summary.text || summary.unavailable_text);
+   return parts.join(" ");
+ }
+ 
+ /** Monte le contenu du panneau ; `update(state)` le redessine depuis le magasin. */
+-export function createScenarioView({ onSelect, onIntent } = {}) {
++export function createScenarioView({ onSelect, onIntent, onOpenScenario } = {}) {
+   const root = el("div", "scenario-body", { "data-zone": "scenario-body" });
+   root.hidden = true;
+   let shownId = null; // étape rouverte par un segment terminé
+@@ -120,6 +126,44 @@ export function createScenarioView({ onSelect, onIntent } = {}) {
+     return block;
+   }
+ 
++  /** `score-summary` : textes du serveur, et les trois suites possibles. */
++  function summaryBlock(summary) {
++    const id = `summary-${uid}`;
++    const block = el("section", "score-summary", { "aria-labelledby": id });
++    const title = el("h3", "score-summary-title", { id });
++    title.textContent = SUMMARY_TITLE;
++    block.append(title);
++    for (const [className, value] of [
++      ["score-summary-score", summary.score_text],
++      ["score-summary-hints", summary.hints_text],
++      ["score-summary-unavailable", summary.unavailable_text],
++    ]) {
++      if (!value) continue;
++      const line = el("p", className);
++      line.textContent = value;
++      block.append(line);
++    }
++    const actions = el("div", "score-summary-actions");
++    const button = (kind, action, label) => {
++      const node = el("button", `btn ${kind}`, { type: "button", "data-summary-action": action });
++      node.textContent = label;
++      actions.append(node);
++      return node;
++    };
++    const following = summary.next;
++    const next = button("btn-primary", "next", following ? following.label_text : NEXT_LABEL);
++    bindAction(next, following ? null : summary.next_reason_text);
++    if (following) next.addEventListener("click", () => onOpenScenario && onOpenScenario(following));
++    const home = el("a", "btn btn-secondary", { href: "/", "data-summary-action": "catalogue" });
++    home.textContent = CATALOGUE_LABEL;
++    actions.append(home);
++    const restart = button("btn-secondary", "restart", RESTART_LABEL);
++    bindAction(restart);
++    restart.addEventListener("click", () => onIntent && onIntent("restart", {}));
++    block.append(actions);
++    return block;
++  }
++
+   function notice(verdict) {
+     const id = `notice-${uid}`;
+     const card = el("div", "notice-card notice-warning", {
+@@ -230,6 +274,7 @@ export function createScenarioView({ onSelect, onIntent } = {}) {
+       explained = byId.get(verdict.step_id) || null;
+     }
+     if (explained && explained.explanation_text) children.push(explanationBlock(explained));
++    if (panel.summary && !panel.restore_failed) children.push(summaryBlock(panel.summary));
+     const focusKey = focusKeyOf(document.activeElement);
+     root.replaceChildren(...children);
+     if (focusKey) restoreFocus(focusKey);
+@@ -243,6 +288,9 @@ export function createScenarioView({ onSelect, onIntent } = {}) {
+       return `.step-segment[data-step="${active.dataset.step}"]`;
+     }
+     if (active.classList.contains("mode-info")) return ".mode-info";
++    if (active.dataset && active.dataset.summaryAction) {
++      return `[data-summary-action="${active.dataset.summaryAction}"]`;
++    }
+     if (active.classList.contains("quiz-radio")) return `.quiz-radio[value="${active.getAttribute("value")}"]`;
+     if (active.classList.contains("quiz-run")) return ".quiz-run";
+     if (active.dataset && active.dataset.elementId) {
+diff --git a/src/wavedevsecops/web/static/js/store.js b/src/wavedevsecops/web/static/js/store.js
+index 5590efc..324e590 100644
+--- a/src/wavedevsecops/web/static/js/store.js
++++ b/src/wavedevsecops/web/static/js/store.js
+@@ -192,6 +192,8 @@ export function createStore() {
+             ? { ...state.stepPanel, quiz_altered: null, restore_failed: null }
+             : { ...state.stepPanel, restore_failed: { reason_text: payload.reason_text || "" } };
+         patch.restored = payload.status === "ok";
++      } else if (envelope.kind === "progress_updated" && payload.summary && state.stepPanel) {
++        patch.stepPanel = { ...state.stepPanel, summary: payload.summary };
+       } else if (envelope.kind === "app_error") {
+         patch.errorText = `${payload.cause_text} ${payload.action_text}`.trim();
+       }
+diff --git a/src/wavedevsecops/web/static/js/workspace.js b/src/wavedevsecops/web/static/js/workspace.js
+index 3a96dec..e070713 100644
+--- a/src/wavedevsecops/web/static/js/workspace.js
++++ b/src/wavedevsecops/web/static/js/workspace.js
+@@ -2,12 +2,13 @@
+ // aucune vue en particulier : il lit le registre (panes.js) et la logique de disposition pure
+ // (layout.js). Le front ne mémorise que la disposition (AD-2).
+ import { bindAction } from "./actions.js";
++import { openMode, workspacePath } from "./catalogue.js";
+ import { buildChainBand, mountChain } from "./chain.js";
+ import { el, richText } from "./dom.js";
+ import * as L from "./layout.js";
+ import { mountNetworkRun } from "./network-run.js";
+ import { listPanes } from "./panes.js";
+-import { createQuizBanner, postIntent, quizStatus } from "./quiz.js";
++import { createQuizBanner, postIntent, quizStatus, SEND_FAILED_TEXT } from "./quiz.js";
+ import { createScenarioView } from "./scenario.js";
+ import { LOADING } from "./store.js";
+ 
+@@ -20,10 +21,22 @@ export const LAST_VIEW_TEXT = "Au moins une vue reste visible.";
+ const TOOL_HIDE = "—";
+ const TOOL_MAXIMIZE = "⛶";
+ 
++/** « Scénario suivant » : ouvre son espace dans le même parcours ; un refus s'affiche. */
++export async function openNextScenario(next, { store, track, fetchImpl, navigate }) {
++  try {
++    const opened = await openMode(next, next, { track, ...(fetchImpl ? { fetchImpl } : {}) });
++    navigate(workspacePath(opened.workspace_id));
++  } catch (err) {
++    // `openMode` porte le `reason_text` du serveur ; réseau coupé ou corps illisible : repli.
++    const unreadable = err instanceof TypeError || err instanceof SyntaxError;
++    store.fail(unreadable ? SEND_FAILED_TEXT : err.message);
++  }
++}
++
+ /** Monte l'espace de travail dans `container` et rend `{ destroy }`. */
+ export function mountWorkspace(
+   container,
+-  { title, store, storage, chain = null, onSelect, track, fetchImpl },
++  { title, store, storage, chain = null, onSelect, onOpenScenario, track, fetchImpl },
+ ) {
+   const panes = listPanes();
+   const byId = new Map(panes.map((pane) => [pane.id, pane]));
+@@ -47,6 +60,7 @@ export function mountWorkspace(
+   const scenarioView = createScenarioView({
+     onSelect,
+     onIntent: (intent, body) => postIntent(store, intent, body),
++    onOpenScenario,
+   });
+   panel.append(panelTitle, scenarioView.root, panelStatus, panelError);
+   // Seul le parcours LLM a du code d'exercice à lancer ; le serveur revérifie le parcours.
+diff --git a/src/wavedevsecops/web/workspaces.py b/src/wavedevsecops/web/workspaces.py
+index b29bc9f..1ad34d5 100644
+--- a/src/wavedevsecops/web/workspaces.py
++++ b/src/wavedevsecops/web/workspaces.py
+@@ -68,7 +68,8 @@ def install_workspace_routes(app: FastAPI, manager: WorkspaceManager) -> None:
+             engine = await _engine(manager, workspace_id)
+         except _Refused as refused:
+             return refused.response
+-        return JSONResponse(engine.snapshot())
++        # Le panneau lit `progress.json` sous verrou : hors de la boucle d'événements.
++        return JSONResponse(await asyncio.to_thread(engine.snapshot))
+ 
+     @app.get("/api/ws/{workspace_id}/resolve_sha")
+     async def ws_resolve_sha(workspace_id: str, prefix: str = "") -> Response:
+diff --git a/tests/test_progress_engine.py b/tests/test_progress_engine.py
+index 8c5258b..fc73cb5 100644
+--- a/tests/test_progress_engine.py
++++ b/tests/test_progress_engine.py
+@@ -145,3 +145,100 @@ def _reopen(manager: WorkspaceManager, workspace_id: str) -> None:
+     """Rouvre l espace puis attend que sa file ait fini son rejeu (elle le fait avant tout)."""
+     engine = manager.get(workspace_id)
+     engine.submit(Operation("sync", lambda _ctx: 0, writes=False, validate=False)).result(60)
++
++
++# ------------------------------------------------------------ bilan de fin (Story 4.7)
++def _finish(box: Box) -> list[Envelope]:
++    """Déroule les trois étapes ; rend les événements de la dernière."""
++    box.run("switch", "-c", "feature")
++    box.run("commit", "-q", "--allow-empty", "-m", "Travail")
++    box.run(write={"README.md": "# Projet modifié\n"})
++    return box.run("stash", "push", "-q")
++
++
++def _progress_events(events: list[Envelope]) -> list[dict]:
++    return [e.payload for e in events if e.kind == Kind.PROGRESS_UPDATED]
++
++
++def test_bilan_en_direct_puis_au_second_passage(make_box) -> None:  # noqa: F811
++    box = make_box()
++    box.run("switch", "-c", "feature")
++    assert box.engine.snapshot()["step_panel"]["summary"] is None
++    box.run("commit", "-q", "--allow-empty", "-m", "Travail")
++    box.run(write={"README.md": "# Projet modifié\n"})
++    events = box.run("stash", "push", "-q")
++    [payload] = _progress_events(events)
++    summary = payload["summary"]
++    assert (summary["score_text"], summary["text"]) == ("", "0 indice")
++    assert summary["unavailable_text"] == ""
++    assert summary["next"] is None  # `etapes` est hors du socle
++    assert payload["facts"] == ["step_validated", "scenario_completed"]
++    wanted = (
++        Kind.STATE_PROJECTED,
++        Kind.STEP_VERDICT,
++        Kind.STEP_EXPLANATION,
++        Kind.PROGRESS_UPDATED,
++    )
++    assert [e.kind for e in events if e.kind in wanted] == list(wanted)
++    # Second passage de la dernière étape : aucun fait nouveau, même bilan publié.
++    save_run(box.engine.layout, {**load_run(box.engine.layout), "step_id": "mettre_de_cote"})
++    [again] = _progress_events(box.run("status"))
++    assert (again["facts"], again["step_ids"]) == ([], [])
++    assert (again["track"], again["scenario_id"], again["mode"]) == ("llm", "etapes", "A")
++    assert again["summary"] == summary
++
++
++def test_le_bilan_survit_au_redemarrage(make_box, git_path) -> None:  # noqa: F811
++    box = make_box()
++    _finish(box)
++    before = box.engine.snapshot()["step_panel"]["summary"]
++    assert before["text"] == "0 indice"
++    workspace_id = box.engine.workspace_id
++    box.manager.close()
++    manager = WorkspaceManager(box.settings, git_path=git_path, watch=False)
++    try:
++        _reopen(manager, workspace_id)
++        assert manager.get(workspace_id).snapshot()["step_panel"]["summary"] == before
++    finally:
++        manager.close()
++
++
++def test_le_rejeu_de_la_fin_porte_le_bilan(make_box) -> None:  # noqa: F811
++    box = make_box()
++    save_run(box.engine.layout, {**load_run(box.engine.layout), "step_id": None})
++    workspace_id = box.engine.workspace_id
++    box.manager.sleep(workspace_id)
++    events: list[Envelope] = []
++    box.manager.events(workspace_id).attach(None, events.append)
++    _reopen(box.manager, workspace_id)
++    [payload] = _progress_events(events)
++    assert payload["summary"]["text"] == "0 indice"
++
++
++def test_suivi_illisible_ou_sans_fait_de_fin(make_box) -> None:  # noqa: F811
++    box = make_box()
++    _finish(box)
++    path = box.settings.resolved_data_dir() / "progress.json"
++    unnamed = {"kind": "step_validated", "track": "llm", "scenario_id": "etapes", "mode": "A"}
++    # JSON valide, mais faits malformés : `derive` lève alors autre chose qu'une `AppError`.
++    malformed = [json.dumps({"schema_version": 1, "facts": f}) for f in (["texte"], 5, [unnamed])]
++    for content in ("{", '{"schema_version": 1, "facts": []}', *malformed):
++        path.write_text(content, encoding="utf-8")
++        panel = box.engine.snapshot()["step_panel"]
++        assert panel is not None, content
++        assert len(panel["steps"]) == 3
++        assert panel["summary"]["text"] == ""
++        assert panel["summary"]["unavailable_text"].startswith("Le bilan n'a pas pu être lu")
++
++
++def test_suivi_illisible_a_la_derniere_etape(make_box) -> None:  # noqa: F811
++    box = make_box()
++    box.run("switch", "-c", "feature")
++    box.run("commit", "-q", "--allow-empty", "-m", "Travail")
++    box.run(write={"README.md": "# Projet modifié\n"})
++    (box.settings.resolved_data_dir() / "progress.json").write_text("{", encoding="utf-8")
++    events = box.run("stash", "push", "-q")
++    assert Kind.APP_ERROR in kinds(events)
++    [payload] = _progress_events(events)
++    assert payload["facts"] == []
++    assert payload["summary"]["unavailable_text"].startswith("Le bilan n'a pas pu être lu")
+diff --git a/tests/test_quiz.py b/tests/test_quiz.py
+index c1ce3f6..2f562d9 100644
+--- a/tests/test_quiz.py
++++ b/tests/test_quiz.py
+@@ -34,6 +34,7 @@ from wavedevsecops.gitio import Git
+ from wavedevsecops.progress.facts import ProgressStore
+ from wavedevsecops.scenarios import load_scenario
+ from wavedevsecops.scenarios.steps.quiz import Args
++from wavedevsecops.web.catalogue import detail_text
+ 
+ WAIT = 60.0
+ ALLOWLIST = Path(__file__).resolve().parent.parent / "content" / "terminal-allowlist.yaml"
+@@ -451,3 +452,19 @@ def test_un_quiz_a_exactement_une_bonne_reponse() -> None:
+     assert bare.authoring_warnings() == [
+         (("choices", 1, "effect_text"), "une mauvaise réponse sans explication de son effet")
+     ]
++
++
++def test_bilan_d_un_quiz_rate_puis_reussi(make_box) -> None:
++    box = make_box()
++    box.choose("branche")
++    box.restore()
++    box.choose("revert")
++    start = len(box.events)
++    op = build_operation(box.engine, "terminal_line", {"line": "git branch feature"})
++    box.engine.submit(op).result(WAIT)
++    [payload] = [e.payload for e in _of(box.events[start:], Kind.PROGRESS_UPDATED)]
++    text = "0 sur 1 du premier coup · 0 indice"
++    assert payload["summary"]["text"] == text
++    assert box.engine.snapshot()["step_panel"]["summary"] == payload["summary"]
++    store = ProgressStore.for_dir(box.settings.resolved_data_dir())
++    assert detail_text(store.progress("llm", "quiz", "A")) == text
+diff --git a/tests/test_scenario_panel_dom.py b/tests/test_scenario_panel_dom.py
+index 9af2486..442ff91 100644
+--- a/tests/test_scenario_panel_dom.py
++++ b/tests/test_scenario_panel_dom.py
+@@ -253,3 +253,137 @@ console.log(JSON.stringify({ afterVerdict, afterContinue: document.activeElement
+     assert out["afterVerdict"] == "creer_branche"
+     assert out["afterContinue"] == "step-title"
+     assert out["body"] is False
++
++
++# ------------------------------------------------------------ bilan de fin (Story 4.7)
++SUMMARY = """
++const SUMMARY = { score_text: "2 sur 3 du premier coup", hints_text: "0 indice",
++  text: "2 sur 3 du premier coup · 0 indice", unavailable_text: "",
++  next: { scenario_id: "pr-merge", mode: "A", label_text: "Scénario suivant : PR et merge" },
++  next_reason_text: "" };
++const DONE = { ...PANEL, current_step_id: "", summary: SUMMARY,
++  steps: PANEL.steps.map((s) => ({ ...s, state: "done", explanation_text: "Expliqué." })) };
++const act = (name) => $(`[data-summary-action="${name}"]`);
++"""
++
++
++def test_bilan_en_direct_apres_l_explication(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        SUMMARY
++        + """
++const last = [{ ...PANEL.steps[0], state: "done" }, { ...PANEL.steps[1], state: "current" }];
++const store = setup({ ...PANEL, current_step_id: "commiter", steps: last, summary: null });
++const before = $(".score-summary") !== null;
++event(store, "step_verdict", { step_id: "commiter", passed: true, status: "passed", next_step_id: "" });
++event(store, "step_explanation", { step_id: "commiter", explanation_text: "Expliqué.", explain_ref: "" });
++event(store, "progress_updated", { facts: [], summary: SUMMARY });
++console.log(JSON.stringify({ before, title: text(".score-summary-title"), score: text(".score-summary-score"),
++  hints: text(".score-summary-hints"), status: text(".scenario-status"),
++  order: $(".scenario-body").children.map((c) => c.className.split(" ")[0]).slice(-2),
++  actions: ["next", "catalogue", "restart"].map((n) => [act(n).textContent, act(n).getAttribute("aria-disabled")]),
++  href: act("catalogue").getAttribute("href"), inert: $(".views-grid").getAttribute("inert") }));
++""",
++    )
++    assert out == {
++        "before": False,
++        "title": "Bilan",
++        "score": "2 sur 3 du premier coup",
++        "hints": "0 indice",
++        "status": "Étape réussie. 2 sur 3 du premier coup · 0 indice",
++        "order": ["step-explanation", "score-summary"],
++        "actions": [
++            ["Scénario suivant : PR et merge", None],
++            ["Catalogue", None],
++            ["Recommencer", None],
++        ],
++        "href": "/",
++        "inert": None,
++    }
++
++
++def test_bilan_rouvert_sans_suivant_et_illisible(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        SUMMARY
++        + """
++setup({ ...DONE, summary: { ...SUMMARY, score_text: "", hints_text: "", text: "", unavailable_text: "Illisible.",
++  next: null, next_reason_text: "Aucun autre scénario ne suit dans ce parcours." } });
++$$(".step-segment")[0].click();
++const next = act("next");
++next.click();
++console.log(JSON.stringify({ title: text(".step-title"), status: text(".scenario-status"),
++  unavailable: text(".score-summary-unavailable"), score: $(".score-summary-score") !== null,
++  next: [next.textContent, next.getAttribute("aria-disabled")], reason: text(".score-summary-actions .btn-reason") }));
++""",
++    )
++    assert out == {
++        "title": "Créer la branche",
++        "status": "Illisible.",
++        "unavailable": "Illisible.",
++        "score": False,
++        "next": ["Scénario suivant", "true"],
++        "reason": "Aucun autre scénario ne suit dans ce parcours.",
++    }
++
++
++def test_bilan_masque_apres_un_retablissement_echoue(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        SUMMARY
++        + """
++setup({ ...DONE, restore_failed: { reason_text: "x" } });
++console.log(JSON.stringify({ shown: $(".score-summary") !== null, status: text(".scenario-status") }));
++""",
++    )
++    assert out["shown"] is False
++    assert "premier coup" not in out["status"]
++
++
++def test_actions_du_bilan_focus_et_refus(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        SUMMARY
++        + """
++const { openNextScenario } = await import("@JS@/workspace.js");
++const calls = [];
++const answer = (ok, body) => async (url, options) => {
++  calls.push([url, options.body]);
++  return { ok, json: async () => body };
++};
++globalThis.fetch = answer(false, { reason_text: "Pas de recommencement." });
++const opened = [];
++const store = createStore();
++store.applySnapshot(snapshot(DONE));
++main.replaceChildren();
++mountWorkspace(main, { title: "t", store, storage: memoryStorage(), onOpenScenario: (n) => opened.push(n.scenario_id) });
++act("next").click();
++act("restart").focus();
++event(store, "progress_updated", { summary: { ...SUMMARY } });
++const focus = document.activeElement.dataset.summaryAction;
++act("restart").click();
++await new Promise((resolve) => setTimeout(resolve, 0));
++const refused = text(".scenario-error");
++const visited = [];
++const options = (fetchImpl) => ({ store, track: "llm", navigate: (path) => visited.push(path), fetchImpl });
++await openNextScenario(SUMMARY.next, options(answer(true, { workspace_id: "llm.pr-merge.A" })));
++await openNextScenario(SUMMARY.next, options(answer(false, { reason_text: "Outil absent." })));
++const blocked = text(".scenario-error");
++await openNextScenario(SUMMARY.next, options(async () => { throw new TypeError("Failed to fetch"); }));
++console.log(JSON.stringify({ opened, focus, refused, visited, blocked, offline: text(".scenario-error"),
++  calls: calls.filter(([url]) => url === "/api/open" || url.endsWith("/restart")) }));
++""",
++    )
++    assert out["opened"] == ["pr-merge"]
++    assert out["focus"] == "restart"
++    assert out["refused"] == "Pas de recommencement."
++    assert out["visited"] == ["/espace/llm.pr-merge.A"]
++    assert out["blocked"] == "Outil absent."
++    assert out["offline"] == "L'action n'a pas pu être envoyée. Réessayez."
++    assert out["calls"][0] == ["/api/ws/llm.essai.A/restart", "{}"]
++    assert out["calls"][1][0] == "/api/open"
++    assert json.loads(out["calls"][1][1]) == {
++        "scenario_id": "pr-merge",
++        "mode": "A",
++        "track": "llm",
++    }
+diff --git a/tests/test_summary.py b/tests/test_summary.py
+new file mode 100644
+index 0000000..9a47a0c
+--- /dev/null
++++ b/tests/test_summary.py
+@@ -0,0 +1,103 @@
++"""Bilan de fin de scénario (Story 4.7) : textes, ordre du socle et choix du suivant."""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++from test_steps import SCENARIO
++
++from wavedevsecops.config import Settings
++from wavedevsecops.engine.steps import StepRunner
++from wavedevsecops.progress.facts import ScenarioProgress
++from wavedevsecops.progress.summary import build_summary, hints_text, score_text
++from wavedevsecops.scenarios.order import SOCLE_ORDER, next_candidates, socle_rank
++from wavedevsecops.web import catalogue
++
++UNAVAILABLE = (
++    "Le bilan n'a pas pu être lu dans progress.json. "
++    "Relancez WaveDevSecOps, puis rouvrez le scénario."
++)
++NO_NEXT = "Aucun autre scénario ne suit dans ce parcours."
++
++
++@pytest.mark.parametrize(("count", "text"), [(0, "0 indice"), (1, "1 indice"), (2, "2 indices")])
++def test_accord_des_indices(count: int, text: str) -> None:
++    assert hints_text(count) == text
++
++
++def test_score_du_premier_coup() -> None:
++    assert score_text(2, 3) == "2 sur 3 du premier coup"
++    assert score_text(0, 1) == "0 sur 1 du premier coup"
++    assert score_text(0, 0) == ""
++
++
++def test_bilan_complet_et_identique_au_catalogue() -> None:
++    progress = ScenarioProgress(state="done", quiz_total=3, quiz_correct=2)
++    assert build_summary(progress, ("pr-merge", "A", "PR et merge")) == {
++        "score_text": "2 sur 3 du premier coup",
++        "hints_text": "0 indice",
++        "text": "2 sur 3 du premier coup · 0 indice",
++        "unavailable_text": "",
++        "next": {
++            "scenario_id": "pr-merge",
++            "mode": "A",
++            "label_text": "Scénario suivant : PR et merge",
++        },
++        "next_reason_text": "",
++    }
++    assert catalogue.detail_text(progress) == "2 sur 3 du premier coup · 0 indice"
++
++
++def test_bilan_sans_question() -> None:
++    summary = build_summary(ScenarioProgress(state="done", hints=2))
++    assert (summary["score_text"], summary["text"]) == ("", "2 indices")
++    assert summary["next"] is None
++    assert summary["next_reason_text"] == NO_NEXT
++
++
++@pytest.mark.parametrize(
++    "progress", [None, ScenarioProgress(state="in_progress", quiz_total=1, quiz_correct=1)]
++)
++def test_bilan_illisible_ou_sans_fait_de_fin(progress: ScenarioProgress | None) -> None:
++    summary = build_summary(progress)
++    assert [summary[k] for k in ("score_text", "hints_text", "text")] == ["", "", ""]
++    assert summary["unavailable_text"] == UNAVAILABLE
++
++
++def test_ordre_des_candidats() -> None:
++    assert next_candidates("rebase", "A")[:2] == [("recuperation", "A"), ("add-commit", "B")]
++    assert len(next_candidates("rebase", "A")) == 1 + len(SOCLE_ORDER)
++    assert next_candidates("rebase", "B") == [("recuperation", "B")]
++    assert next_candidates("recuperation", "B") == []
++    assert next_candidates("hors-socle", "A") == []
++    assert socle_rank("push-pull") == (1, "push-pull")
++    assert socle_rank("zzz") == (len(SOCLE_ORDER), "zzz")
++    assert catalogue.SOCLE_ORDER is SOCLE_ORDER
++
++
++def _write(
++    folder: Path, scenario_id: str, mode: str = "A", tracks: str = "[llm]", extra: str = ""
++) -> None:
++    text = SCENARIO.replace("scenario_id: etapes", f"scenario_id: {scenario_id}")
++    text = text.replace("mode: A", f"mode: {mode}")
++    text = text.replace("title_text: Scénario d'essai des étapes", f"title_text: T {scenario_id}")
++    text = text.replace("tracks: [llm, no_ai]\n", f"tracks: {tracks}\n{extra}")
++    (folder / f"{scenario_id}.{mode}.yaml").write_text(text, encoding="utf-8", newline="\n")
++
++
++def test_le_suivant_est_le_premier_candidat_utilisable(tmp_path: Path) -> None:
++    folder = tmp_path / "content" / "scenarios"
++    folder.mkdir(parents=True)
++    # `push-pull` absent ; `branche` invalide ; puis hors catalogue, autre section, autre parcours.
++    (folder / "branche.A.yaml").write_text("pas un scénario", encoding="utf-8")
++    _write(folder, "pr-merge", extra="catalogue: false\n")
++    _write(folder, "conflit", extra="section: ailleurs\n")
++    _write(folder, "stash", tracks="[no_ai]")
++    _write(folder, "rebase", extra="section: socle-git\n")
++    runner = StepRunner(Settings(data_dir=tmp_path / "data", content_dir=tmp_path / "content"))
++    assert runner._next_scenario("llm", "add-commit", "A") == ("rebase", "A", "T rebase")
++    assert runner._next_scenario("no_ai", "add-commit", "A") == ("stash", "A", "T stash")
++    assert runner._next_scenario("llm", "rebase", "A") is None
++    _write(folder, "add-commit", mode="B")  # fin du socle en A : on passe au mode B
++    assert runner._next_scenario("llm", "rebase", "A") == ("add-commit", "B", "T add-commit")

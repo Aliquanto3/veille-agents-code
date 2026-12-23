@@ -1,0 +1,966 @@
+diff --git a/src/wavelibrarian/cli.py b/src/wavelibrarian/cli.py
+index 353d91f..cef2b2f 100644
+--- a/src/wavelibrarian/cli.py
++++ b/src/wavelibrarian/cli.py
+@@ -31,6 +31,7 @@ from wavelibrarian.llm.preflight import preflight
+ from wavelibrarian.measure.tokenizers import make_tokenizer
+ from wavelibrarian.runner import installer as installation
+ from wavelibrarian.runner.context import Context
++from wavelibrarian.runner.execute import load_questions, run_experiment
+ 
+ app = typer.Typer(
+     name="wl",
+@@ -79,7 +80,7 @@ def run(
+         Path, typer.Argument(help="Fichier YAML de l'Expérience à valider puis exécuter.")
+     ],
+ ) -> None:
+-    """Valide une Expérience, vérifie ses dépendances (préflight) ; le runner arrive à l'epic 4."""
++    """Valide une Expérience, vérifie son Jeu Gelé et ses dépendances, puis l'exécute."""
+     try:
+         resultat = validate_file(experience)
+     except ValidationFailed as echec:
+@@ -88,6 +89,11 @@ def run(
+             typer.echo(f"  - {e.path} : {e.message}", err=True)
+         raise typer.Exit(2) from echec
+     typer.echo("Validation réussie.")
++    try:
++        jeu, questions = load_questions(resultat.resolved)
++    except ConfigError as erreur:
++        typer.echo(f"Erreur : {erreur}", err=True)
++        raise typer.Exit(2) from erreur
+     modeles = {m for c in resultat.resolved.configurations for m in c.models}
+     modeles |= set(resultat.resolved.judges.pool or ())
+     if resultat.resolved.judges.calibration_judge is not None:
+@@ -101,6 +107,23 @@ def run(
+             typer.echo(f"  - {e}", err=True)
+         raise typer.Exit(4)
+     typer.echo("Préflight réussi.")
++    try:
++        execution = run_experiment(resultat.resolved, jeu, questions)
++    except (ConfigError, ValidationFailed) as erreur:
++        typer.echo(f"Erreur : {erreur}", err=True)
++        raise typer.Exit(2) from erreur
++    except BudgetExceeded as erreur:
++        typer.echo(f"Plafond atteint : {erreur} ; Exécution arrêtée.", err=True)
++        raise typer.Exit(3) from erreur
++    except ProviderError as erreur:
++        typer.echo(f"Erreur : {erreur}", err=True)
++        raise typer.Exit(4) from erreur
++    except WlError as erreur:
++        typer.echo(f"Erreur : {erreur}", err=True)
++        raise typer.Exit(1) from erreur
++    typer.echo(f"Exécution {execution.run_id} terminée : {execution.dossier}")
++    comptes = ", ".join(f"{statut} {n}" for statut, n in sorted(execution.comptes.items()))
++    typer.echo(f"Réponses par statut : {comptes}")
+ 
+ 
+ @app.command("installer")
+diff --git a/src/wavelibrarian/runner/execute.py b/src/wavelibrarian/runner/execute.py
+new file mode 100644
+index 0000000..ae23eb0
+--- /dev/null
++++ b/src/wavelibrarian/runner/execute.py
+@@ -0,0 +1,247 @@
++"""Exécution d'une Expérience (story 4.4, AD-6, AD-11, AD-15, contracts.md §1 et §5).
++
++Ordre : Gel et sélection des Questions (`load_questions`, avant le préflight de `cli`), puis
++verrou, dossier d'Exécution, ingestion, profil, tous les `check()`, et par Configuration l'index
++puis les Questions. Une Question en échec ou une Configuration inapplicable n'arrête pas les autres.
++"""
++
++import json
++import logging
++import sqlite3
++from collections import Counter
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
++
++from wavelibrarian.config.experiment import ResolvedConfiguration, ResolvedExperiment
++from wavelibrarian.config.resolve import fingerprint
++from wavelibrarian.core.errors import (
++    BudgetExceeded,
++    ConfigError,
++    NonConformantOutput,
++    ProviderError,
++    WlError,
++)
++from wavelibrarian.core.ids import new_run_id
++from wavelibrarian.core.types import Answer, ArchAnswer, CorpusProfile, Question, QuestionInput
++from wavelibrarian.corpus.declare import DeclaredCorpus, declare
++from wavelibrarian.corpus.ingest import ingest
++from wavelibrarian.corpus.profile import profile as profiler
++from wavelibrarian.evalset import io
++from wavelibrarian.evalset.freeze import select_questions, verify_frozen
++from wavelibrarian.llm._db import resolve_wl_home
++from wavelibrarian.llm.gateway import Providers
++from wavelibrarian.ports.architecture import ArchitectureBase
++from wavelibrarian.ports.components import ComponentSpec
++from wavelibrarian.runner.context import Context
++from wavelibrarian.runner.index_cache import IndexCache
++from wavelibrarian.runner.rundir import (
++    JsonlWriter,
++    Status,
++    attach_run_log,
++    create_run_dir,
++    detach_run_log,
++    resolve_parsers,
++    set_status,
++)
++
++_log = logging.getLogger(__name__)
++
++
++@dataclass(frozen=True)
++class RunResult:
++    """Bilan d'une Exécution terminée ; `comptes` : statut de Réponse -> nombre."""
++
++    run_id: str
++    dossier: Path
++    comptes: dict[str, int]
++
++
++def _refuser_options(experience: ResolvedExperiment) -> None:
++    """Une option que le runner ne prend pas encore en charge est refusée, jamais ignorée."""
++    message = "option pas encore prise en charge par `wl run`"
++    if experience.conditions != ("standard",):
++        raise ConfigError("conditions", f"seule [standard] est prise en charge ; {message}")
++    if experience.tier is not None:
++        raise ConfigError("tier", message)
++    if experience.scenario is not None:
++        raise ConfigError("scenario", message)
++    for i, conf in enumerate(experience.configurations):
++        if conf.reuse_index is not None:
++            raise ConfigError(f"configurations[{i}].reuse_index", message)
++
++
++def load_questions(experience: ResolvedExperiment) -> tuple[io.QuestionsFile, tuple[Question, ...]]:
++    """Jeu Gelé et Questions à poser : partie demandée, triées par `id`, au plus `max_questions`.
++
++    `ConfigError` : option non prise en charge, Jeu illisible, non Gelé ou modifié, ou aucune
++    Question sélectionnée.
++    """
++    _refuser_options(experience)
++    jeu = io.load(Path(experience.questions))
++    verify_frozen(jeu)
++    questions = sorted(select_questions(jeu, experience.split), key=lambda q: q.id)
++    if not questions:
++        raise ConfigError(
++            "split", f"aucune Question validée ou corrigée dans la partie `{experience.split}`"
++        )
++    return jeu, tuple(questions[: experience.max_questions])
++
++
++def _ecrire_json(chemin: Path, donnees: Any) -> None:
++    chemin.write_text(
++        json.dumps(donnees, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
++    )
++
++
++def run_experiment(
++    experience: ResolvedExperiment,
++    jeu: io.QuestionsFile,
++    questions: tuple[Question, ...],
++    *,
++    wl_home: Path | None = None,
++    providers: Providers | None = None,
++) -> RunResult:
++    """Exécute `questions` (rendues par `load_questions`) sur chaque Configuration.
++
++    `providers` : adaptateurs injectés (Faux LLM scénarisé) ; sinon ceux du Catalogue.
++    `BudgetExceeded` et les pannes du banc sont propagées, après mise à jour du manifeste.
++    """
++    wl_home = resolve_wl_home(wl_home)
++    corpus = declare(Path(experience.corpus))
++    if jeu.freeze is None:
++        raise ConfigError("freeze", "jeu non gelé")
++    if jeu.corpus_id != corpus.corpus_id:
++        raise ConfigError(
++            experience.questions,
++            f"le fichier de Questions vise le Corpus {jeu.corpus_id!r}, pas {corpus.corpus_id!r}",
++        )
++    experience = resolve_parsers(experience, corpus)
++    run_id = new_run_id(fingerprint(experience))
++    # Le Context prend `run.lock` avant la création du dossier : pas de dossier orphelin.
++    with Context.from_experiment(
++        experience, wl_home=wl_home, run_id=run_id, providers=providers
++    ) as ctx:
++        dossier = create_run_dir(wl_home, run_id, experience, freeze_sha256=jeu.freeze.sha256)
++        journal = None
++        statut: Status = "failed"
++        try:
++            journal = attach_run_log(dossier)
++            comptes = _executer(ctx, dossier, experience, corpus, questions)
++            statut = "completed"
++        except BaseException as exc:
++            if isinstance(exc, BudgetExceeded):
++                statut = "budget_exceeded"
++            _log.error("Exécution %s arrêtée : %s : %s", run_id, type(exc).__name__, exc)
++            raise
++        finally:
++            try:
++                set_status(dossier, statut)
++            finally:
++                if journal is not None:
++                    detach_run_log(journal)
++    return RunResult(run_id=run_id, dossier=dossier, comptes=comptes)
++
++
++def _architecture(ctx: Context, conf: ResolvedConfiguration) -> ArchitectureBase:
++    return ctx.build("architecture", ComponentSpec(name=conf.architecture, params=conf.params))
++
++
++def _executer(
++    ctx: Context,
++    dossier: Path,
++    experience: ResolvedExperiment,
++    corpus: DeclaredCorpus,
++    questions: tuple[Question, ...],
++) -> dict[str, int]:
++    ingeres = {}
++    profils: dict[str, CorpusProfile] = {}
++    for parser in dict.fromkeys(c.parser.name for c in experience.configurations):
++        ingeres[parser] = ingest(corpus, parser, wl_home=ctx.wl_home)
++        profils[parser] = profiler(
++            ingeres[parser],
++            parser=parser,
++            tokenizer=ctx.tokenizer,
++            volatility=corpus.spec.volatility,
++        )
++    premier = experience.configurations[0].parser.name
++    _ecrire_json(dossier / "corpus_profile.json", profils[premier].model_dump(mode="json"))
++
++    # Tous les `check()` avant la première indexation : l'applicabilité est connue d'avance.
++    inapplicables: dict[str, str] = {}
++    for conf in experience.configurations:
++        ctx.config_id, ctx.parser = conf.id, conf.parser.name
++        verdict = _architecture(ctx, conf).check(profils[conf.parser.name])
++        if not verdict.applicable:
++            inapplicables[conf.id] = verdict.reason or "raison non précisée"
++            _log.warning("Configuration %s inapplicable : %s", conf.id, inapplicables[conf.id])
++    _ecrire_json(dossier / "applicability.json", inapplicables)
++
++    comptes: Counter[str] = Counter()
++    cache = IndexCache(ctx.wl_home)
++    with JsonlWriter(dossier, "answers.jsonl") as sortie:
++
++        def ecrire(reponse: Answer) -> None:
++            sortie.append(reponse.model_dump(mode="json"))
++            comptes[reponse.status] += 1
++
++        for conf in experience.configurations:
++            ctx.config_id, ctx.parser = conf.id, conf.parser.name  # avant tout `ctx.build`
++            if conf.id in inapplicables:
++                for question in questions:
++                    ecrire(_sans_reponse(ctx, question, "inapplicable", inapplicables[conf.id]))
++                continue
++            arch, _ = cache.build(
++                ctx, lambda conf=conf: _architecture(ctx, conf), ingeres[conf.parser.name]
++            )
++            for question in questions:
++                ecrire(_poser(ctx, arch, question))
++    return dict(comptes)
++
++
++def _identite(ctx: Context, question: Question) -> dict[str, Any]:
++    """Champs d'un `Answer` posés par le runner ; aucun champ de référence (AD-6)."""
++    return {
++        "answer_id": f"{ctx.run_id}/{ctx.config_id}/standard/all/base/{question.id}",
++        "question_id": question.id,
++        "config_id": ctx.config_id,
++    }
++
++
++def _sans_reponse(ctx: Context, question: Question, statut: str, message: str) -> Answer:
++    """`Answer` sans Réponse (`error`, `inapplicable`) : ni texte ni abstention."""
++    return Answer.model_validate(
++        {
++            **_identite(ctx, question),
++            "status": statut,
++            "error": message,
++            "text": "",
++            "abstained": False,
++            "retrieval_method": "none",
++        }
++    )
++
++
++def _poser(ctx: Context, arch: ArchitectureBase, question: Question) -> Answer:
++    vue = QuestionInput(
++        question_id=question.id, text=question.text, lang=question.lang, history=question.history
++    )
++    try:
++        with ctx.scope(post="query", question_id=question.id):
++            resultat = arch.answer(vue)
++        champs = {nom: getattr(resultat, nom) for nom in ArchAnswer.model_fields}
++        return Answer.model_validate({**champs, **_identite(ctx, question), "status": "ok"})
++    # L'ordre des `except` porte la règle d'arrêt.
++    except BudgetExceeded:
++        raise
++    except (NonConformantOutput, ProviderError) as exc:
++        erreur: Exception = exc
++    except WlError:
++        raise  # trace perdue, devise du plafond… : panne du banc, pas de la Question
++    except sqlite3.Error as exc:  # registre de dépense ou Cache de réponses : panne du banc aussi
++        raise WlError(f"registre de dépense ou Cache de réponses en panne : {exc}") from exc
++    except Exception as exc:  # défaut d'un Composant
++        erreur = exc
++    message = f"{type(erreur).__name__} : {erreur}"
++    _log.warning("Question %s (%s) en échec : %s", question.id, ctx.config_id, message)
++    return _sans_reponse(ctx, question, "error", message)
+diff --git a/tests/unit/config/test_validate.py b/tests/unit/config/test_validate.py
+index 5fb2abc..dcd4436 100644
+--- a/tests/unit/config/test_validate.py
++++ b/tests/unit/config/test_validate.py
+@@ -4,6 +4,7 @@ import json
+ import sys
+ from collections.abc import Callable, Iterator
+ from pathlib import Path
++from types import SimpleNamespace
+ from typing import Annotated, Any, ClassVar
+ 
+ import pytest
+@@ -11,6 +12,7 @@ import yaml
+ from pydantic import BaseModel, ConfigDict
+ from typer.testing import CliRunner
+ 
++import wavelibrarian.cli as cli
+ from wavelibrarian import registry
+ from wavelibrarian.cli import app
+ from wavelibrarian.config.catalog import load_catalog
+@@ -400,7 +402,13 @@ def test_cli_experience_invalide(
+     assert "Validation réussie" not in res.output
+ 
+ 
+-def test_cli_experience_valide(ecrire: Callable[..., Path], wl_home: Path) -> None:
++def test_cli_experience_valide(
++    ecrire: Callable[..., Path], wl_home: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    # `c.yaml` et `q.yaml` n'existent pas : le Jeu et l'Exécution sont remplacés.
++    bilan = SimpleNamespace(run_id="r", dossier=Path("r"), comptes={})
++    monkeypatch.setattr(cli, "load_questions", lambda _e: (None, ()))
++    monkeypatch.setattr(cli, "run_experiment", lambda *_a, **_k: bilan)
+     res = CliRunner().invoke(app, ["run", str(ecrire(BASE))])
+     assert res.exit_code == 0
+     assert "Validation réussie" in res.output
+diff --git a/tests/unit/runner/test_execute.py b/tests/unit/runner/test_execute.py
+new file mode 100644
+index 0000000..8ff41a6
+--- /dev/null
++++ b/tests/unit/runner/test_execute.py
+@@ -0,0 +1,563 @@
++"""Story 4.4 : `wl run` exécute une Expérience (Faux LLM, Mini-corpus, `WL_HOME` neuf)."""
++
++import json
++import logging
++import sqlite3
++from collections.abc import Iterator
++from contextlib import closing
++from pathlib import Path
++from typing import Any
++
++import pytest
++import yaml
++from typer.testing import CliRunner, Result
++
++import wavelibrarian.cli as cli
++from wavelibrarian import registry
++from wavelibrarian.architectures.bm25_only import Bm25Only
++from wavelibrarian.architectures.long_context import LongContext
++from wavelibrarian.architectures.no_context import NoContext
++from wavelibrarian.cli import app
++from wavelibrarian.components.parsers.markdown import MarkdownParser
++from wavelibrarian.config.experiment import ResolvedExperiment
++from wavelibrarian.config.load import load_experiment
++from wavelibrarian.config.resolve import resolve_experiment
++from wavelibrarian.core.errors import BudgetExceeded, ConfigError, ProviderError, WlError
++from wavelibrarian.core.types import (
++    ArchAnswer,
++    CorpusProfile,
++    ParsedCorpus,
++    Question,
++    QuestionInput,
++)
++from wavelibrarian.evalset import io
++from wavelibrarian.evalset.freeze import geler
++from wavelibrarian.llm.providers.fake import FakeProvider, default_output
++from wavelibrarian.ports.gateway import LLMRequest
++from wavelibrarian.runner.execute import RunResult, load_questions, run_experiment
++from wavelibrarian.runner.lock import RunLock
++
++CORPUS = Path(__file__).resolve().parents[3] / "corpora" / "minicorpus" / "corpus.yaml"
++JEU = CORPUS.parent / "questions.yaml"
++BASELINES: list[dict[str, Any]] = [
++    {"id": "sans", "architecture": "no_context"},
++    {"id": "long", "architecture": "long_context"},
++    {"id": "bm25", "architecture": "bm25_only"},
++]
++SANS = [BASELINES[0]]
++TROP_GRAND = {
++    "id": "long",
++    "architecture": "long_context",
++    "params": {"generator": {"name": "llm", "params": {"max_tokens": 100000}}},
++}
++
++
++def _yaml(tmp_path: Path, **champs: Any) -> Path:
++    donnees: dict[str, Any] = {
++        "experiment_id": "exp-run",
++        "seed": 7,
++        "profile": "test",
++        "corpus": str(CORPUS),
++        "questions": str(JEU),
++        "configurations": BASELINES,
++        **champs,
++    }
++    chemin = tmp_path / "exp.yaml"
++    chemin.write_text(yaml.safe_dump(donnees, sort_keys=False), encoding="utf-8")
++    return chemin
++
++
++def _experience(tmp_path: Path, wl_home: Path, **champs: Any) -> ResolvedExperiment:
++    chemin = _yaml(tmp_path, **champs)
++    return resolve_experiment(load_experiment(chemin), chemin, wl_home)
++
++
++def _lancer(
++    tmp_path: Path, wl_home: Path, fake: FakeProvider | None = None, **champs: Any
++) -> RunResult:
++    experience = _experience(tmp_path, wl_home, **champs)
++    jeu, questions = load_questions(experience)
++    providers = None if fake is None else {"fake": fake}
++    return run_experiment(experience, jeu, questions, wl_home=wl_home, providers=providers)
++
++
++def _wl_run(tmp_path: Path, **champs: Any) -> Result:
++    return CliRunner().invoke(app, ["run", str(_yaml(tmp_path, **champs))])
++
++
++def _dossiers(wl_home: Path) -> list[Path]:
++    racine = wl_home / "runs"
++    return sorted(racine.iterdir()) if racine.is_dir() else []
++
++
++def _jsonl(chemin: Path) -> list[dict[str, Any]]:
++    return [json.loads(ligne) for ligne in chemin.read_text(encoding="utf-8").splitlines()]
++
++
++def _json(chemin: Path) -> Any:
++    return json.loads(chemin.read_text(encoding="utf-8"))
++
++
++def _question(id_: str) -> Question:
++    return next(q for q in io.load(JEU).questions if q.id == id_)
++
++
++def _echouer_sur(id_: str, echec: BaseException | str) -> FakeProvider:
++    """Faux LLM dont la seule Question `id_` échoue (exception) ou sort `echec` (texte)."""
++    texte = _question(id_).text
++
++    def sortie(requete: LLMRequest) -> str:
++        if requete.inputs["question"] != texte:
++            return default_output(requete.role, requete.inputs)
++        if isinstance(echec, BaseException):
++            raise echec
++        return echec
++
++    fake = FakeProvider()
++    fake.script("generate", "*", sortie)
++    return fake
++
++
++def _verrou_libre(wl_home: Path) -> None:
++    verrou = RunLock(wl_home, "apres")
++    verrou.acquire()
++    verrou.release()
++
++
++def _handlers_de_journal() -> list[logging.Handler]:
++    return [
++        h
++        for h in logging.getLogger().handlers
++        if isinstance(h, logging.FileHandler) and h.baseFilename.endswith("run.log")
++    ]
++
++
++# --- nominal ----------------------------------------------------------------------------------
++
++
++def test_nominal_trois_baselines(tmp_path: Path, wl_home: Path) -> None:
++    res = _wl_run(tmp_path, split="dev")
++    assert res.exit_code == 0, res.output
++    [dossier] = _dossiers(wl_home)
++    assert f"Exécution {dossier.name} terminée" in res.output
++    assert "Réponses par statut : ok 57" in res.output
++    for nom in (
++        "experiment.resolved.yaml",
++        "experiment.sha256",
++        "manifest.json",
++        "corpus_profile.json",
++        "applicability.json",
++        "answers.jsonl",
++        "traces.jsonl",
++        "run.log",
++    ):
++        assert (dossier / nom).is_file(), nom
++    resolu = yaml.safe_load((dossier / "experiment.resolved.yaml").read_text(encoding="utf-8"))
++    assert [c["parser"]["name"] for c in resolu["configurations"]] == ["markdown+pdf_text"] * 3
++    manifeste = _json(dossier / "manifest.json")
++    assert manifeste["status"] == "completed" and manifeste["freeze_sha256"]
++    assert _json(dossier / "applicability.json") == {}
++    assert _json(dossier / "corpus_profile.json")["parser"] == "markdown+pdf_text"
++
++    reponses = _jsonl(dossier / "answers.jsonl")
++    attendues = sorted(q.id for q in io.load(JEU).questions if q.split == "dev")
++    assert len(attendues) == 19
++    assert [(r["config_id"], r["question_id"]) for r in reponses] == [
++        (c, q) for c in ("sans", "long", "bm25") for q in attendues
++    ]
++    for r in reponses:
++        attendu = f"{dossier.name}/{r['config_id']}/standard/all/base/{r['question_id']}"
++        assert r["answer_id"] == attendu
++        assert (r["tier"], r["phase"], r["condition"]) == (None, "base", "standard")
++        assert (r["status"], r["error"], r["latency_s"]) == ("ok", None, 0.0)
++        assert "reference_answer" not in r and "reference_anchors" not in r
++
++    spans = _jsonl(dossier / "traces.jsonl")
++    appels = [a for a in spans if a["wl.step"] == "generate"]
++    assert [(a["wl.config_id"], a["wl.question_id"], a["wl.post"]) for a in appels] == [
++        (r["config_id"], r["question_id"], "query") for r in reponses
++    ]
++
++
++def test_no_context_s_abstient(tmp_path: Path, wl_home: Path) -> None:
++    sans_reponse = next(
++        q for q in io.load(JEU).questions if q.type == "unanswerable" and q.split == "dev"
++    )
++    bilan = _lancer(tmp_path, wl_home, configurations=SANS)
++    reponse = next(
++        r for r in _jsonl(bilan.dossier / "answers.jsonl") if r["question_id"] == sans_reponse.id
++    )
++    assert (reponse["status"], reponse["abstained"]) == ("ok", True)
++
++
++def test_architecture_ne_recoit_que_question_input(
++    tmp_path: Path, wl_home: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    recus: list[tuple[Any, ...]] = []
++    original = NoContext.answer
++
++    def espion(self: NoContext, *args: Any, **kwargs: Any) -> ArchAnswer:
++        recus.append((*args, *kwargs.values()))
++        return original(self, *args, **kwargs)
++
++    monkeypatch.setattr(NoContext, "answer", espion)
++    _lancer(tmp_path, wl_home, configurations=SANS, max_questions=2)
++    assert [len(a) for a in recus] == [1, 1]
++    assert all(type(a[0]) is QuestionInput for a in recus)
++    assert [a[0].question_id for a in recus] == ["q-002", "q-004"]
++
++
++def test_max_questions_dans_l_ordre_des_id(tmp_path: Path, wl_home: Path) -> None:
++    # Jeu à l'envers, re-gelé : le tri vient du runner, pas de l'ordre du fichier.
++    jeu = io.load(JEU)
++    envers = jeu.model_copy(update={"questions": jeu.questions[::-1], "freeze": None})
++    assert jeu.freeze is not None
++    chemin = tmp_path / "q.yaml"
++    io.save(chemin, geler(envers, jeu.freeze.dev_ratio, jeu.freeze.seed))
++    bilan = _lancer(tmp_path, wl_home, configurations=SANS, questions=str(chemin), max_questions=3)
++    ids = [r["question_id"] for r in _jsonl(bilan.dossier / "answers.jsonl")]
++    assert ids == ["q-002", "q-004", "q-011"]
++    assert bilan.comptes == {"ok": 3}
++
++
++def test_rejetees_et_autre_partie_jamais_posees(tmp_path: Path, wl_home: Path) -> None:
++    jeu = io.load(JEU)
++    questions = tuple(
++        q.model_copy(update={"status": "rejected"}) if q.id == "q-002" else q for q in jeu.questions
++    )
++    assert jeu.freeze is not None
++    modifie = jeu.model_copy(update={"questions": questions, "freeze": None})
++    gele = geler(modifie, jeu.freeze.dev_ratio, jeu.freeze.seed)
++    chemin = tmp_path / "q.yaml"
++    io.save(chemin, gele)
++    bilan = _lancer(tmp_path, wl_home, configurations=SANS, questions=str(chemin), split="test")
++    posees = {r["question_id"] for r in _jsonl(bilan.dossier / "answers.jsonl")}
++    assert posees == {
++        q.id for q in gele.questions if q.split == "test" and q.status in ("validated", "corrected")
++    }
++    assert "q-002" not in posees and posees
++
++
++# --- refus avant paiement ---------------------------------------------------------------------
++
++
++def _jeu_sans_gel(tmp_path: Path) -> str:
++    chemin = tmp_path / "q.yaml"
++    io.save(chemin, io.load(JEU).model_copy(update={"freeze": None}))
++    return str(chemin)
++
++
++def _jeu_modifie(tmp_path: Path) -> str:
++    jeu = io.load(JEU)
++    premiere = jeu.questions[0].model_copy(update={"text": "Modifiée ?"})
++    chemin = tmp_path / "q.yaml"
++    io.save(chemin, jeu.model_copy(update={"questions": (premiere, *jeu.questions[1:])}))
++    return str(chemin)
++
++
++def _jeu_regele(tmp_path: Path, **champs: Any) -> str:
++    jeu = io.load(JEU)
++    assert jeu.freeze is not None
++    chemin = tmp_path / "q.yaml"
++    nouveau = jeu.model_copy(update={**champs, "freeze": None})
++    io.save(chemin, geler(nouveau, jeu.freeze.dev_ratio, jeu.freeze.seed))
++    return str(chemin)
++
++
++def _jeu_tout_rejete(tmp_path: Path) -> str:
++    rejetees = tuple(q.model_copy(update={"status": "rejected"}) for q in io.load(JEU).questions)
++    return _jeu_regele(tmp_path, questions=rejetees)
++
++
++@pytest.mark.parametrize(
++    ("fabrique", "message"),
++    [
++        (_jeu_sans_gel, "jeu non gelé"),
++        (_jeu_modifie, "empreinte différente"),
++        (_jeu_tout_rejete, "aucune Question validée ou corrigée"),
++        (lambda t: _jeu_regele(t, corpus_id="autre"), "vise le Corpus 'autre'"),
++    ],
++)
++def test_jeu_refuse(tmp_path: Path, wl_home: Path, fabrique: Any, message: str) -> None:
++    res = _wl_run(tmp_path, questions=fabrique(tmp_path))
++    assert res.exit_code == 2, res.output
++    assert message in res.output
++    assert not (wl_home / "runs").exists()
++
++
++@pytest.mark.parametrize(
++    ("cle", "champs"),
++    [
++        ("conditions", {"conditions": ["standard", "perfect_context"]}),
++        ("tier", {"tier": 5}),
++        ("tier", {"tier": "all"}),
++        ("scenario", {"scenario": "s.yaml"}),
++    ],
++)
++def test_option_non_prise_en_charge(
++    tmp_path: Path,
++    wl_home: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    cle: str,
++    champs: dict[str, Any],
++) -> None:
++    experience = _experience(tmp_path, wl_home, **champs)
++    with pytest.raises(ConfigError) as info:
++        load_questions(experience)
++    assert info.value.path == cle
++    assert "pas encore prise en charge" in info.value.message
++
++    # La CLI refuse avant le préflight.
++    appels: list[Any] = []
++    monkeypatch.setattr(cli, "preflight", lambda *a: appels.append(a))
++    resultat = type("R", (), {"resolved": experience})()
++    monkeypatch.setattr(cli, "validate_file", lambda _c: resultat)
++    res = CliRunner().invoke(app, ["run", "e.yaml"])
++    assert res.exit_code == 2 and f"Erreur : {cle} :" in res.output
++    assert appels == [] and _dossiers(wl_home) == []
++
++
++def test_reuse_index_refuse(tmp_path: Path, wl_home: Path) -> None:
++    experience = _experience(tmp_path, wl_home)
++    confs = list(experience.configurations)
++    confs[2] = confs[2].model_copy(update={"reuse_index": "abc"})
++    with pytest.raises(ConfigError) as info:
++        load_questions(experience.model_copy(update={"configurations": tuple(confs)}))
++    assert info.value.path == "configurations[2].reuse_index"
++
++
++# --- inapplicable -----------------------------------------------------------------------------
++
++
++def test_configuration_inapplicable(
++    tmp_path: Path, wl_home: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    index: list[Any] = []
++    monkeypatch.setattr(LongContext, "index", lambda self, c, d: index.append(d))
++    bilan = _lancer(tmp_path, wl_home, configurations=[TROP_GRAND, BASELINES[2]], max_questions=2)
++    raisons = _json(bilan.dossier / "applicability.json")
++    assert list(raisons) == ["long"] and "dépasse la fenêtre de 100000 tokens" in raisons["long"]
++    reponses = _jsonl(bilan.dossier / "answers.jsonl")
++    for r in reponses[:2]:
++        assert (r["config_id"], r["status"], r["error"]) == (
++            "long",
++            "inapplicable",
++            raisons["long"],
++        )
++        assert (r["text"], r["abstained"], r["retrieval_method"]) == ("", False, "none")
++    assert [(r["config_id"], r["status"]) for r in reponses[2:]] == [("bm25", "ok")] * 2
++    assert bilan.comptes == {"inapplicable": 2, "ok": 2}
++    assert index == []
++    assert {s["wl.config_id"] for s in _jsonl(bilan.dossier / "traces.jsonl")} == {"bm25"}
++    assert _json(bilan.dossier / "manifest.json")["status"] == "completed"
++
++
++# --- Question en échec, panne du banc, plafond ------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    ("echec", "type_"),
++    [
++        ("pas du json", "NonConformantOutput"),
++        (ProviderError("service coupé"), "ProviderError"),
++        (RuntimeError("défaut du composant"), "RuntimeError"),
++    ],
++)
++def test_question_en_echec(
++    tmp_path: Path, wl_home: Path, echec: Exception | str, type_: str
++) -> None:
++    bilan = _lancer(
++        tmp_path,
++        wl_home,
++        _echouer_sur("q-004", echec),
++        configurations=SANS,
++        max_questions=3,
++    )
++    reponses = _jsonl(bilan.dossier / "answers.jsonl")
++    assert [(r["question_id"], r["status"]) for r in reponses] == [
++        ("q-002", "ok"),
++        ("q-004", "error"),
++        ("q-011", "ok"),
++    ]
++    erreur = reponses[1]
++    assert erreur["error"].startswith(f"{type_} : ") and len(erreur["error"]) > len(type_) + 3
++    assert (erreur["text"], erreur["abstained"], erreur["retrieval_method"]) == ("", False, "none")
++    assert _json(bilan.dossier / "manifest.json")["status"] == "completed"
++    journal = (bilan.dossier / "run.log").read_text(encoding="utf-8")
++    assert f"Question q-004 (sans) en échec : {type_}" in journal
++
++
++@pytest.mark.parametrize(
++    ("echec", "statut", "code"),
++    [
++        (WlError("trace non écrite"), "failed", 1),
++        (BudgetExceeded("plafond anthropic"), "budget_exceeded", 3),
++        (KeyboardInterrupt(), "failed", None),
++    ],
++)
++def test_arret_pendant_answer(
++    tmp_path: Path, wl_home: Path, echec: BaseException, statut: str, code: int | None
++) -> None:
++    fake = _echouer_sur("q-004", echec)
++    with pytest.raises(type(echec)):
++        _lancer(tmp_path, wl_home, fake, configurations=SANS, max_questions=3)
++    [dossier] = _dossiers(wl_home)
++    assert _json(dossier / "manifest.json")["status"] == statut
++    assert [r["question_id"] for r in _jsonl(dossier / "answers.jsonl")] == ["q-002"]
++    _verrou_libre(wl_home)
++    assert _handlers_de_journal() == []
++
++
++@pytest.mark.parametrize(
++    ("base", "table"), [("ledger.sqlite", "reservations"), ("llm_cache.sqlite", "responses")]
++)
++def test_panne_sqlite_pendant_answer_arrete_l_execution(
++    tmp_path: Path, wl_home: Path, base: str, table: str
++) -> None:
++    """Registre ou cache cassé après l'appel de q-004 : panne du banc, pas `status: error`."""
++    texte = _question("q-004").text
++
++    def sortie(requete: LLMRequest) -> str:
++        if requete.inputs["question"] == texte:
++            with closing(sqlite3.connect(wl_home / base)) as conn:
++                conn.execute(f"DROP TABLE {table}")
++        return default_output(requete.role, requete.inputs)
++
++    fake = FakeProvider()
++    fake.script("generate", "*", sortie)
++    with pytest.raises(WlError, match="en panne : no such table"):
++        _lancer(tmp_path, wl_home, fake, configurations=SANS, max_questions=3)
++    [dossier] = _dossiers(wl_home)
++    assert _json(dossier / "manifest.json")["status"] == "failed"
++    assert [r["question_id"] for r in _jsonl(dossier / "answers.jsonl")] == ["q-002"]
++    _verrou_libre(wl_home)
++
++
++@pytest.mark.parametrize(
++    ("echec", "code", "statut"),
++    [
++        (BudgetExceeded("plafond atteint"), 3, "budget_exceeded"),
++        (ProviderError("coupé"), 4, "failed"),
++        (WlError("disque plein"), 1, "failed"),
++    ],
++)
++def test_codes_de_sortie_d_un_arret(
++    tmp_path: Path,
++    wl_home: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    echec: Exception,
++    code: int,
++    statut: str,
++) -> None:
++    def casser(self: Bm25Only, corpus: ParsedCorpus, directory: Path) -> None:
++        raise echec
++
++    monkeypatch.setattr(Bm25Only, "index", casser)
++    res = _wl_run(tmp_path, configurations=[BASELINES[0], BASELINES[2]], max_questions=1)
++    assert res.exit_code == code, res.output
++    assert str(echec) in res.output
++    [dossier] = _dossiers(wl_home)
++    assert _json(dossier / "manifest.json")["status"] == statut
++    assert [r["config_id"] for r in _jsonl(dossier / "answers.jsonl")] == ["sans"]
++
++
++def test_exception_ordinaire_dans_index_propagee(
++    tmp_path: Path, wl_home: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    def casser(self: Bm25Only, corpus: ParsedCorpus, directory: Path) -> None:
++        raise RuntimeError("index cassé")
++
++    monkeypatch.setattr(Bm25Only, "index", casser)
++    with pytest.raises(RuntimeError, match="index cassé"):
++        _lancer(tmp_path, wl_home, configurations=[BASELINES[2]], max_questions=1)
++    [dossier] = _dossiers(wl_home)
++    assert _json(dossier / "manifest.json")["status"] == "failed"
++    assert "index cassé" in (dossier / "run.log").read_text(encoding="utf-8")
++    _verrou_libre(wl_home)
++    assert _handlers_de_journal() == []
++
++
++def test_execution_concurrente(tmp_path: Path, wl_home: Path) -> None:
++    verrou = RunLock(wl_home, "en-cours-1")
++    verrou.acquire()
++    try:
++        res = _wl_run(tmp_path, configurations=SANS)
++    finally:
++        verrou.release()
++    assert res.exit_code == 1, res.output
++    assert "Exécution en-cours-1 en cours" in res.output
++    assert _dossiers(wl_home) == []
++
++
++def test_deux_executions_de_suite_liberent_tout(tmp_path: Path, wl_home: Path) -> None:
++    premiere = _lancer(tmp_path, wl_home, configurations=SANS, max_questions=1)
++    seconde = _lancer(tmp_path, wl_home, configurations=SANS, max_questions=1)
++    assert premiere.run_id != seconde.run_id
++    _verrou_libre(wl_home)
++    assert _handlers_de_journal() == []
++
++
++# --- parsers multiples ------------------------------------------------------------------------
++
++
++@pytest.fixture
++def parser_bis() -> Iterator[None]:
++    """Second Parser Markdown, pour deux Configurations aux parsers différents."""
++    registry.discover()
++    avant = dict(registry._REGISTRE)  # pyright: ignore[reportPrivateUsage]
++
++    class Bis(MarkdownParser):
++        pass
++
++    registry.register("parser", "markdown_bis")(Bis)
++    yield
++    registry._REGISTRE.clear()  # pyright: ignore[reportPrivateUsage]
++    registry._REGISTRE.update(avant)  # pyright: ignore[reportPrivateUsage]
++
++
++@pytest.mark.usefixtures("parser_bis")
++def test_chaque_configuration_a_le_corpus_et_le_profil_de_son_parser(
++    tmp_path: Path, wl_home: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    (tmp_path / "docs").mkdir()
++    (tmp_path / "docs" / "a.md").write_text("# Titre\n\nBram garde le phare.\n", encoding="utf-8")
++    corpus = tmp_path / "corpus.yaml"
++    corpus.write_text(
++        yaml.safe_dump(
++            {
++                "corpus_id": "minicorpus",
++                "path": "docs",
++                "lang": "fr",
++                "license": "CC-BY-4.0",
++                "publishable": True,
++                "volatility": "low",
++            }
++        ),
++        encoding="utf-8",
++    )
++    verifies: list[str] = []
++    indexes: list[str] = []
++    original_check, original_index = NoContext.check, NoContext.index
++
++    def check(self: NoContext, profile: CorpusProfile) -> Any:
++        verifies.append(f"{self.ctx.config_id}:{self.ctx.parser}:{profile.parser}")
++        return original_check(self, profile)
++
++    def index(self: NoContext, parsed: ParsedCorpus, directory: Path) -> None:
++        indexes.append(f"{self.ctx.config_id}:{self.ctx.parser}")
++        original_index(self, parsed, directory)
++
++    monkeypatch.setattr(NoContext, "check", check)
++    monkeypatch.setattr(NoContext, "index", index)
++    confs = [
++        {"id": "a", "architecture": "no_context", "parser": {"name": "markdown"}},
++        {"id": "b", "architecture": "no_context", "parser": {"name": "markdown_bis"}},
++    ]
++    bilan = _lancer(tmp_path, wl_home, corpus=str(corpus), configurations=confs, max_questions=1)
++    assert verifies == ["a:markdown:markdown", "b:markdown_bis:markdown_bis"]
++    assert indexes == ["a:markdown", "b:markdown_bis"]
++    assert _json(bilan.dossier / "corpus_profile.json")["parser"] == "markdown"
++    assert sorted(p.name for p in (wl_home / "parse_cache").iterdir()) == [
++        "markdown",
++        "markdown_bis",
++    ]
+diff --git a/tests/unit/runner/test_installer.py b/tests/unit/runner/test_installer.py
+index 0740fae..b543069 100644
+--- a/tests/unit/runner/test_installer.py
++++ b/tests/unit/runner/test_installer.py
+@@ -121,6 +121,15 @@ def _resultat(modeles: list[str], profil: str = "cpu", juge_calibration: str | N
+     return SimpleNamespace(resolved=resolu, catalog=load_catalog())
+ 
+ 
++@pytest.fixture
++def sans_execution(monkeypatch: pytest.MonkeyPatch) -> None:
++    """Ces tests s'arrêtent au préflight : ni Jeu lu, ni Exécution."""
++    monkeypatch.setattr(cli, "load_questions", lambda _e: (None, ()))
++    bilan = SimpleNamespace(run_id="r", dossier=Path("r"), comptes={})
++    monkeypatch.setattr(cli, "run_experiment", lambda *_a, **_k: bilan)
++
++
++@pytest.mark.usefixtures("sans_execution")
+ def test_wl_run_preflight_en_echec_code_4(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+     monkeypatch.setattr(cli, "validate_file", lambda _c: _resultat(["claude-haiku-5-5"]))
+     monkeypatch.setattr(
+@@ -131,6 +140,7 @@ def test_wl_run_preflight_en_echec_code_4(monkeypatch: pytest.MonkeyPatch, tmp_p
+     assert "Préflight échoué" in res.output and "injoignable" in res.output
+ 
+ 
++@pytest.mark.usefixtures("sans_execution")
+ def test_wl_run_cle_manquante_code_4(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+     monkeypatch.chdir(tmp_path)  # pas de `.env`
+     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+@@ -140,6 +150,7 @@ def test_wl_run_cle_manquante_code_4(monkeypatch: pytest.MonkeyPatch, tmp_path:
+     assert "ANTHROPIC_API_KEY" in res.output
+ 
+ 
++@pytest.mark.usefixtures("sans_execution")
+ def test_wl_run_preflight_reussi(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+     monkeypatch.setattr(cli, "validate_file", lambda _c: _resultat(["fake-llm-a"], "test"))
+     res = CliRunner().invoke(app, ["run", str(tmp_path / "e.yaml")])
+@@ -147,6 +158,7 @@ def test_wl_run_preflight_reussi(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+     assert "Préflight réussi" in res.output
+ 
+ 
++@pytest.mark.usefixtures("sans_execution")
+ def test_wl_run_ollama_injoignable_code_4(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+     """Préflight réel jusqu'au transport : seule la connexion à Ollama est simulée."""
+     vrai_client = httpx.Client
+@@ -164,6 +176,7 @@ def test_wl_run_ollama_injoignable_code_4(monkeypatch: pytest.MonkeyPatch, tmp_p
+     assert "Ollama injoignable à http://localhost:11434" in res.output
+ 
+ 
++@pytest.mark.usefixtures("sans_execution")
+ def test_wl_run_juge_de_calibration_controle(
+     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+ ) -> None:

@@ -1,0 +1,913 @@
+diff --git a/config/llm.yaml b/config/llm.yaml
+index 7fc433d..102677b 100644
+--- a/config/llm.yaml
++++ b/config/llm.yaml
+@@ -6,7 +6,7 @@
+ fournisseur: anthropic
+ # Modèle du fournisseur, par exemple claude-sonnet-5-5 ou mistral-large-latest.
+ modele: claude-sonnet-5-5
+-# Plafond de coût estimé par Passage, en euros (NFR-9, calibré en Story 6.3).
++# Plafond de coût estimé par Passage, en euros (NFR-9, à recalibrer sur mesures en Story 6.10).
+ plafond_cout_passage_eur: 2.00
+ # Tentatives maximales d'un appel repris sur 429 (attente croissante, Retry-After respecté).
+ tentatives_max: 5
+diff --git a/src/usine/chaine/execution.py b/src/usine/chaine/execution.py
+index 037ce12..5d251ed 100644
+--- a/src/usine/chaine/execution.py
++++ b/src/usine/chaine/execution.py
+@@ -25,6 +25,7 @@ from usine.contrats.passage import (
+     StatutEtape,
+     former_passage_id,
+ )
++from usine.contrats.trace import TypeTrace
+ from usine.ports.consultation import Consultation
+ from usine.ports.etape import Etape as PortEtape
+ 
+@@ -69,6 +70,7 @@ def executer_passage(
+         consultation = fabrique_consultation(ecrivain.repertoire)
+         ctx = ContextePassage(date_arrete, passage_id, configuration, consultation)
+         executions: list[ExecutionEtape] = []
++        cout_llm = Decimal(0)
+         for etape in Etape:
+             etape_courante = etape
+             debut_etape = horloge()
+@@ -78,6 +80,10 @@ def executer_passage(
+                 raise UsineErreur(f"ResultatEtape attendu, pas {type(resultat).__name__}")
+             ecrivain.ecrire(resultat.sorties)
+             ecrivain.ajouter_traces(resultat.traces)
++            cout_llm += sum(
++                (t.cout_estime_eur for t in resultat.traces if t.type_trace is TypeTrace.llm),
++                Decimal(0),
++            )
+             executions.append(
+                 ExecutionEtape(
+                     etape=etape,
+@@ -104,7 +110,7 @@ def executer_passage(
+             horodatage_extraction=horodatage_extraction,
+             version_grille=donnees.version_grille,
+             version_donnees=donnees.version_donnees,
+-            cout_llm_eur=Decimal(0),
++            cout_llm_eur=cout_llm,
+             nb_alignements=0 if nb_alignements is None else nb_alignements(),
+             nb_tickets=nb_tickets,
+             etapes=tuple(executions),
+diff --git a/src/usine/composition.py b/src/usine/composition.py
+index b46cd9c..824584a 100644
+--- a/src/usine/composition.py
++++ b/src/usine/composition.py
+@@ -6,7 +6,10 @@ Elle lit `config/*.yaml` et les secrets (Mode repli), calcule `version_grille` e
+ sinon aux clés générées), charge le gabarit PowerPoint et construit le
+ registre des étapes de la Chaîne selon le Palier. En Palier 2, elle câble la passerelle LLM
+ (fournisseur injecté, cache `donnees/cache_llm.sqlite`) dans l'étape `explications` ; les
+-autres étapes LLM restent sautées. Sans pseudonymiseur injecté, elle construit
++autres étapes LLM restent sautées. La passerelle reçoit le plafond de coût par Passage de
++`config/llm.yaml` (aucun sans ce fichier) et le tarif du registre (coût nul, avec un
++avertissement, pour un fournisseur injecté au modèle hors registre). Sans pseudonymiseur
++injecté, elle construit
+ `PseudonymiseurHmac` sur la clé `USINE_CLE_PSEUDO`, les motifs de
+ `config/pseudonymisation.yaml` (ou `MOTIFS_PAR_DEFAUT`) et la table
+ `donnees/pseudonymes.sqlite`. Les secrets passent par `charger_secrets` (erreur nommant la
+@@ -41,10 +44,12 @@ Les services de l'UI vivent dans `ui/cli.py`, l'écriture du Journal dans
+ `generateur.journal.ecrire_journal`.
+ """
+ 
++import logging
+ import secrets
+ from collections.abc import Callable, Mapping, Sequence
+ from dataclasses import dataclass
+ from datetime import UTC, date, datetime, timedelta
++from decimal import Decimal
+ from functools import partial
+ from pathlib import Path
+ from types import MappingProxyType
+@@ -123,6 +128,8 @@ from usine.ports.fournisseur_llm import FournisseurLLM
+ from usine.ports.pseudonymiseur import Pseudonymiseur
+ from usine.rendu.etape import EtapeRendu
+ 
++journal_composition = logging.getLogger(__name__)
++
+ CHEMIN_GABARIT = Path("gabarits") / "rapport.pptx"
+ """Gabarit neutre du PowerPoint, relatif à la racine."""
+ 
+@@ -249,6 +256,34 @@ def construire_fournisseur(racine: Path, secrets_usine: Secrets | None = None) -
+     return construire_fournisseur_llm(config, cle.get_secret_value() if cle is not None else "")
+ 
+ 
++def _plafond_cout(repertoire_config: Path) -> Decimal | None:
++    """Plafond de coût par Passage de `config/llm.yaml`, ou `None` si le fichier est absent."""
++    chemin = repertoire_config / "llm.yaml"
++    return charger_yaml(chemin, ConfigLLM).plafond_cout_passage_eur if chemin.exists() else None
++
++
++def _passerelle(
++    fournisseur: FournisseurLLM,
++    pseudonymiseur: Pseudonymiseur,
++    cache: CacheLLMSqlite,
++    horloge: Callable[[], datetime],
++    plafond_eur: Decimal | None,
++) -> Passerelle:
++    """Passerelle chiffrée au tarif du registre ; coût nul si le modèle n'y est pas."""
++    # Import différé : mêmes raisons que dans `construire_fournisseur`.
++    from usine.adaptateurs.llm import cout_estime_eur, tarif
++
++    try:
++        tarif(fournisseur.version_modele)
++    except UsineErreur:
++        journal_composition.warning(
++            "modèle %s absent du registre des prix : coût des appels LLM compté nul",
++            fournisseur.version_modele,
++        )
++        return Passerelle(fournisseur, pseudonymiseur, cache, horloge, plafond_eur=plafond_eur)
++    return Passerelle(fournisseur, pseudonymiseur, cache, horloge, cout_estime_eur, plafond_eur)
++
++
+ def _config_jira(racine: Path) -> ConfigJira | None:
+     """`config/jira.yaml` validé, ou `None` s'il n'existe pas."""
+     chemin = racine / "config" / "jira.yaml"
+@@ -356,6 +391,7 @@ def construire_rapport(
+         if chaine.palier == 2
+         else None
+     )
++    plafond_cout = _plafond_cout(repertoire_config) if chaine.palier == 2 else None
+     programme = charger_yaml(repertoire_config / "programme.yaml", ConfigProgramme)
+     chemin_grille = repertoire_config / "grille_meteo.yaml"
+     grille = verifier_grille(charger_yaml(chemin_grille, GrilleMeteo), str(chemin_grille))
+@@ -420,9 +456,8 @@ def construire_rapport(
+                 pseudonymisation.motifs,
+                 TablePseudonymesSqlite(racine / CHEMIN_PSEUDONYMES),
+             )
+-        passerelle = Passerelle(
+-            fournisseur, pseudonymiseur, CacheLLMSqlite(racine / CHEMIN_CACHE_LLM), horloge
+-        )
++        cache = CacheLLMSqlite(racine / CHEMIN_CACHE_LLM)
++        passerelle = _passerelle(fournisseur, pseudonymiseur, cache, horloge, plafond_cout)
+         registre[Etape.explications] = EtapeExplications(passerelle, empreinte_donnees)
+     # En dernier : le client Jira n'est ouvert qu'une fois tout le reste validé.
+     if jira_actif is not None:
+diff --git a/src/usine/ia/explication.py b/src/usine/ia/explication.py
+index 0323ec5..d4f9249 100644
+--- a/src/usine/ia/explication.py
++++ b/src/usine/ia/explication.py
+@@ -6,6 +6,7 @@ qui citent un ticket en cause. Plus de la moitié des phrases retirées déclenc
+ régénération (`tentative = 1`) ; un échec persistant donne « explication indisponible »
+ (`statut_controle = rejete`) sans faire échouer le Passage. Sans ticket en cause, aucune
+ Citation n'est possible : l'explication est indisponible d'emblée, sans appel au fournisseur.
++Plafond de coût du Passage atteint : l'explication porte `TEXTE_PLAFOND`, sans échec d'étape.
+ 
+ Les titres et descriptions des tickets sont des données, placées entre délimiteurs dans le
+ prompt ; `version_prompt` est calculée à partir des octets du gabarit envoyé.
+@@ -32,11 +33,14 @@ from usine.contrats.tickets import rang_cle
+ from usine.contrats.trace import EntreeTrace
+ from usine.contrats.versions import version_prompt
+ from usine.ia.controles import controler_citations, retirer_citations_hors
+-from usine.ia.passerelle import ContexteAppel, Controle, Passerelle
++from usine.ia.passerelle import ContexteAppel, Controle, Passerelle, PlafondCoutAtteint
+ 
+ TEXTE_INDISPONIBLE = "explication indisponible"
+ """Texte d'une explication rejetée après régénération."""
+ 
++TEXTE_PLAFOND = "explication indisponible : plafond de coût du Passage atteint"
++"""Texte d'une explication non demandée au fournisseur, plafond de coût atteint."""
++
+ MAX_JETONS_SORTIE = 1024
+ """Plafond de jetons de sortie d'une explication."""
+ 
+@@ -162,7 +166,7 @@ def expliquer(
+     """Explication sourcée de `meteo_entite` et traces de chaque appel (zéro, une ou deux)."""
+     autorises = tickets_en_cause(meteo_entite)
+     if not autorises:
+-        return _indisponible(meteo_entite, 0), ()
++        return _indisponible(meteo_entite, TEXTE_INDISPONIBLE, 0), ()
+     prompt = rendre_prompt(
+         contexte.texte_gabarit,
+         {
+@@ -189,22 +193,29 @@ def expliquer(
+         parametres = ParametresAppel(
+             tache=Tache.explication, max_jetons_sortie=MAX_JETONS_SORTIE, tentative=tentative
+         )
+-        resultat = passerelle.executer_structure(
+-            prompt, ReponseExplication, parametres, appel, controleur
+-        )
++        try:
++            resultat = passerelle.executer_structure(
++                prompt, ReponseExplication, parametres, appel, controleur
++            )
++        except PlafondCoutAtteint as exc:
++            journal.warning("explication de %s dégradée : %s", meteo_entite.entite, exc)
++            degradee = _indisponible(meteo_entite, TEXTE_PLAFOND, phrases_retirees)
++            return degradee, tuple(traces)
+         traces.append(resultat.trace)
+         if resultat.statut is not StatutControle.rejete:
+             return resultat.sortie, tuple(traces)
+         phrases_retirees = resultat.phrases_retirees
+-    return _indisponible(meteo_entite, phrases_retirees), tuple(traces)
++    return _indisponible(meteo_entite, TEXTE_INDISPONIBLE, phrases_retirees), tuple(traces)
+ 
+ 
+-def _indisponible(meteo_entite: MeteoEntite, phrases_retirees: int) -> SortieExplication:
+-    """Repli « explication indisponible » (`rejete`)."""
++def _indisponible(
++    meteo_entite: MeteoEntite, texte: str, phrases_retirees: int
++) -> SortieExplication:
++    """Repli sur un libellé explicite (`rejete`)."""
+     return SortieExplication(
+         date_arrete=meteo_entite.date_arrete,
+         entite=meteo_entite.entite,
+-        texte=TEXTE_INDISPONIBLE,
++        texte=texte,
+         citations=(),
+         brouillon_commentaire="",
+         phrases_retirees=phrases_retirees,
+diff --git a/src/usine/ia/passerelle.py b/src/usine/ia/passerelle.py
+index 469164a..f64c4c4 100644
+--- a/src/usine/ia/passerelle.py
++++ b/src/usine/ia/passerelle.py
+@@ -9,6 +9,9 @@ dans l'entrée pseudonymisée de l'appel sont ré-identifiés ; tout autre jeton
+ Le cache est reçu par injection, par le port `CacheLLM` (implémenté par
+ `adaptateurs/stockage_sqlite`). La valeur stockée est une `contrats.llm.EnveloppeCache` JSON :
+ réponse brute et `version_modele` reçu. Les jetons suivent la grammaire de `contrats.llm`.
++
++Le coût de chaque appel réel est estimé par la fonction injectée, cumulé par `passage_id` et
++tracé ; une fois le plafond atteint, seul le cache répond (`PlafondCoutAtteint` sinon).
+ """
+ 
+ import hashlib
+@@ -18,14 +21,17 @@ import re
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ from datetime import date, datetime
++from decimal import Decimal
+ 
+ from pydantic import BaseModel, ValidationError
+ 
++from usine.contrats.erreurs import UsineErreur
+ from usine.contrats.llm import (
+     CANDIDAT_JETON,
+     EnveloppeCache,
+     ParametresAppel,
+     StatutControle,
++    Tache,
+     variantes_jeton,
+ )
+ from usine.contrats.trace import EntreeTrace, TypeTrace
+@@ -36,6 +42,20 @@ from usine.ports.pseudonymiseur import Pseudonymiseur
+ journal = logging.getLogger(__name__)
+ 
+ 
++class PlafondCoutAtteint(UsineErreur):
++    """Nouvel appel refusé : le plafond de coût du Passage est atteint."""
++
++    def __init__(self, cible: str, depense: Decimal, plafond: Decimal) -> None:
++        super().__init__(
++            f"appel LLM refusé pour {cible} : {depense:f} € dépensés, plafond de {plafond:f} €"
++            " atteint (config/llm.yaml, clé « plafond_cout_passage_eur »)"
++        )
++
++
++def _cout_nul(version_modele: str, jetons_entree: int, jetons_sortie: int) -> Decimal:
++    return Decimal(0)
++
++
+ @dataclass(frozen=True)
+ class ContexteAppel:
+     """Contexte d'un appel : identité du Passage, cible et versions tracées."""
+@@ -79,18 +99,21 @@ def cle_cache(
+ ) -> str:
+     """Clé de cache stable (JSON trié) ; `entree` est l'entrée déjà pseudonymisée.
+ 
+-    `version_donnees` n'y entre pas : elle figure seulement dans la trace.
++    `version_donnees` n'y entre pas : elle figure seulement dans la trace. La classification
++    d'un ticket ne dépend pas de la Date d'arrêté : sa clé ne la porte pas.
+     """
++    champs: dict[str, str | int] = {
++        "tache": parametres.tache.value,
++        "cible": contexte.cible,
++        "version_prompt": contexte.version_prompt,
++        "version_modele": version_modele,
++        "empreinte_entree": empreinte(entree),
++        "tentative": parametres.tentative,
++    }
++    if parametres.tache is not Tache.classification:
++        champs["date_arrete"] = contexte.date_arrete.isoformat()
+     return json.dumps(
+-        {
+-            "tache": parametres.tache.value,
+-            "cible": contexte.cible,
+-            "date_arrete": contexte.date_arrete.isoformat(),
+-            "version_prompt": contexte.version_prompt,
+-            "version_modele": version_modele,
+-            "empreinte_entree": empreinte(entree),
+-            "tentative": parametres.tentative,
+-        },
++        champs,
+         sort_keys=True,
+         ensure_ascii=False,
+         separators=(",", ":"),
+@@ -147,11 +170,16 @@ class Passerelle:
+         pseudonymiseur: Pseudonymiseur,
+         cache: CacheLLM,
+         horloge: Callable[[], datetime],
++        cout: Callable[[str, int, int], Decimal] = _cout_nul,
++        plafond_eur: Decimal | None = None,
+     ) -> None:
+         self._fournisseur = fournisseur
+         self._pseudonymiseur = pseudonymiseur
+         self._cache = cache
+         self._horloge = horloge
++        self._cout = cout
++        self._plafond_eur = plafond_eur
++        self._depenses: dict[str, Decimal] = {}
+ 
+     @property
+     def version_modele(self) -> str:
+@@ -171,6 +199,9 @@ class Passerelle:
+         La clé de cache porte le `version_modele` du fournisseur, connu avant l'appel ; la trace
+         porte celui de la `ReponseStructuree` reçue, gardé dans l'`EnveloppeCache` pour un succès
+         en cache.
++
++        Un nouvel appel lève `PlafondCoutAtteint` si le cumul du Passage a atteint le plafond ;
++        le coût n'étant connu qu'après la réponse, le dernier appel permis peut le dépasser.
+         """
+         entree = self._pseudonymiseur.pseudonymiser(prompt)
+         version_modele = self._fournisseur.version_modele
+@@ -179,6 +210,7 @@ class Passerelle:
+         reponse: T | None = None
+         version_reponse = version_modele
+         jetons_entree = jetons_sortie = 0
++        cout = Decimal(0)
+         stocke = self._cache.lire(cle)
+         if stocke is not None:
+             try:
+@@ -193,7 +225,12 @@ class Passerelle:
+                 )
+         depuis_cache = reponse is not None
+         if reponse is None:
++            depense = self._depenses.get(contexte.passage_id, Decimal(0))
++            if self._plafond_eur is not None and depense >= self._plafond_eur:
++                raise PlafondCoutAtteint(contexte.cible, depense, self._plafond_eur)
+             appel = self._fournisseur.generer_structure(entree, schema, parametres)
++            cout = self._cout(appel.version_modele, appel.jetons_entree, appel.jetons_sortie)
++            self._depenses[contexte.passage_id] = depense + cout
+             enveloppe = EnveloppeCache(brut=appel.brut, version_modele=appel.version_modele)
+             self._cache.ecrire(cle, enveloppe.model_dump_json())
+             reponse = appel.sortie
+@@ -226,5 +263,6 @@ class Passerelle:
+             depuis_cache=depuis_cache,
+             jetons_entree=jetons_entree,
+             jetons_sortie=jetons_sortie,
++            cout_estime_eur=cout,
+         )
+         return ResultatAppel(sortie, controle.statut, controle.phrases_retirees, trace)
+diff --git a/tests/unit/chaine/test_execution.py b/tests/unit/chaine/test_execution.py
+index fdfaddd..71c6274 100644
+--- a/tests/unit/chaine/test_execution.py
++++ b/tests/unit/chaine/test_execution.py
+@@ -5,10 +5,12 @@ import re
+ from collections.abc import Callable
+ from dataclasses import replace
+ from datetime import UTC, date, datetime, timedelta
++from decimal import Decimal
+ from pathlib import Path
+ 
+ import polars as pl
+ import pytest
++from pydantic import BaseModel
+ 
+ from tests.doublures.fournisseur_factice import FournisseurFactice
+ from tests.doublures.pseudonymiseur_factice import PseudonymiseurFactice
+@@ -33,7 +35,12 @@ from usine.consultation.passage import ConsultationPassage
+ from usine.contrats.calendrier import jours_ouvres
+ from usine.contrats.config import GrilleMeteo
+ from usine.contrats.erreurs import UsineErreur
+-from usine.contrats.llm import ReponseExplication, StatutControle
++from usine.contrats.llm import (
++    ParametresAppel,
++    ReponseExplication,
++    ReponseStructuree,
++    StatutControle,
++)
+ from usine.contrats.meteo import CodeIndicateur, Couleur, MeteoEntite
+ from usine.contrats.passage import (
+     CHEMIN_JOURNAL,
+@@ -57,7 +64,7 @@ from usine.domaine.meteo import meteo as calculer_meteo
+ from usine.domaine.prevision.baseline import prevoir_sortie
+ from usine.domaine.prevision.risque import risques_entree_rouge
+ from usine.domaine.prevision.serie import series_stock
+-from usine.ia.explication import lire_prompt
++from usine.ia.explication import TEXTE_PLAFOND, lire_prompt
+ from usine.ports.consultation import Consultation
+ from usine.ports.etape import Etape as PortEtape
+ 
+@@ -580,6 +587,198 @@ def test_palier_2_explications(tmp_path: Path) -> None:
+     assert (racine / "donnees" / "cache_llm.sqlite").is_file()
+ 
+ 
++MODELE_CHIFFRE = "anthropic:claude-sonnet-5-5"
++
++
++def _racine_palier_2(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plafond: str | None = None
++) -> tuple[Path, list[MeteoEntite]]:
++    """Racine Palier 2 (plafond de `llm.yaml` remplacé si donné) et Météos à expliquer."""
++    a_expliquer = _meteos_a_expliquer(preparer_racine(tmp_path / "p1"))
++    monkeypatch.setenv("USINE_CLE_PSEUDO", "cle-de-test-fictive")
++    racine = preparer_racine(tmp_path / "p2")
++    _passer_en_palier_2(racine)
++    if plafond is not None:
++        (racine / "config" / "llm.yaml").write_text(
++            "fournisseur: anthropic\nmodele: claude-sonnet-5-5\n"
++            f"plafond_cout_passage_eur: {plafond}\n",
++            encoding="utf-8",
++        )
++    return racine, a_expliquer
++
++
++def _traces_llm(lance: PassageLance) -> list[EntreeTrace]:
++    lignes = (lance.repertoire / "trace" / "llm.jsonl").read_text(encoding="utf-8")
++    return [EntreeTrace.model_validate_json(ligne) for ligne in lignes.splitlines()]
++
++
++def _cout_au_manifeste(lance: PassageLance) -> Decimal:
++    octets = (lance.repertoire / "manifeste.json").read_bytes()
++    return ManifestePassage.model_validate_json(octets).cout_llm_eur
++
++
++def test_cout_au_manifeste_puis_rejeu_gratuit(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    racine, a_expliquer = _racine_palier_2(tmp_path, monkeypatch)
++    fournisseur = FournisseurFactice(_reponses(a_expliquer), version_modele=MODELE_CHIFFRE)
++    premier = lancer_rapport(racine, DATE_ARRETE, horloge_pas_a_pas(), fournisseur=fournisseur)
++    traces = _traces_llm(premier)
++    for trace in traces:
++        assert trace.cout_estime_eur == (
++            Decimal("2.76") * trace.jetons_entree + Decimal("13.80") * trace.jetons_sortie
++        ) / Decimal(1_000_000)
++    total = sum((t.cout_estime_eur for t in traces), Decimal(0))
++    assert _cout_au_manifeste(premier) == premier.manifeste.cout_llm_eur == total > 0
++
++    rejeu = FournisseurFactice(version_modele=MODELE_CHIFFRE)
++    second = lancer_rapport(
++        racine, DATE_ARRETE, horloge_pas_a_pas(INSTANT + timedelta(hours=1)), fournisseur=rejeu
++    )
++    assert rejeu.appels == []
++    assert _cout_au_manifeste(second) == 0
++    a, b = (
++        json.loads((p.repertoire / FICHIERS_PASSAGE["explications"]).read_text(encoding="utf-8"))
++        for p in (premier, second)
++    )
++    assert sans_exclusions("explications", a) == sans_exclusions("explications", b)
++    assert [
++        sans_exclusions("trace_llm", t.model_dump(mode="json")) for t in _traces_llm(premier)
++    ] == [sans_exclusions("trace_llm", t.model_dump(mode="json")) for t in _traces_llm(second)]
++    for trace in _traces_llm(second):
++        assert trace.depuis_cache
++        assert (trace.jetons_entree, trace.jetons_sortie) == (0, 0)
++        assert trace.cout_estime_eur == 0
++
++
++class EtapeTracesChiffrees:
++    """Étape qui rend une trace LLM et une trace de Prévision, toutes deux chiffrées."""
++
++    def executer(self, ctx: ContextePassage[Consultation]) -> ResultatEtape:
++        commun: dict[str, object] = {
++            "horodatage": INSTANT,
++            "passage_id": ctx.passage_id,
++            "date_arrete": ctx.date_arrete,
++            "version_grille": "grille",
++            "version_donnees": "donnees",
++            "entree_pseudonymisee": "",
++            "sortie": "",
++        }
++        llm = EntreeTrace.model_validate(
++            commun
++            | {
++                "type_trace": TypeTrace.llm,
++                "tache": "explication",
++                "fournisseur": "factice",
++                "version_prompt": "p",
++                "version_modele": "factice:modele",
++                "statut_controle": StatutControle.conforme,
++                "cout_estime_eur": Decimal("0.25"),
++            }
++        )
++        prevision = EntreeTrace.model_validate(
++            commun | {"type_trace": TypeTrace.prevision, "cout_estime_eur": Decimal(9)}
++        )
++        return ResultatEtape(StatutEtape.reussie, traces=(llm, prevision))
++
++
++def test_cout_somme_des_seules_traces_llm_de_toutes_les_etapes(rapport: Rapport) -> None:
++    sans_llm, _ = _executer(rapport)
++    assert sans_llm.cout_llm_eur == 0
++    etape = EtapeTracesChiffrees()
++    manifeste, _ = _executer(
++        rapport,
++        remplacements={Etape.classification: etape, Etape.narration: etape},
++        horloge=horloge_pas_a_pas(INSTANT + timedelta(hours=1)),
++    )
++    assert manifeste.cout_llm_eur == Decimal("0.50")
++
++
++def test_plafond_atteint_le_passage_continue(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    racine, a_expliquer = _racine_palier_2(tmp_path, monkeypatch, plafond="0")
++    fournisseur = FournisseurFactice(version_modele=MODELE_CHIFFRE)
++    lance = lancer_rapport(racine, DATE_ARRETE, horloge_figee(), fournisseur=fournisseur)
++    assert fournisseur.appels == []
++    statuts = {e.etape: e.statut for e in lance.manifeste.etapes}
++    assert statuts[Etape.explications] is StatutEtape.reussie
++    explications = ConsultationPassage(lance.repertoire).explications()
++    assert [e.texte for e in explications] == [TEXTE_PLAFOND] * len(a_expliquer)
++    assert lance.manifeste.cout_llm_eur == 0
++    assert (lance.repertoire / "rapport-2026-10-09.pptx").is_file()
++
++
++def test_modele_hors_registre_cout_nul_et_avertissement(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
++) -> None:
++    racine, a_expliquer = _racine_palier_2(tmp_path, monkeypatch)
++    fournisseur = FournisseurFactice(_reponses(a_expliquer))
++    lance = lancer_rapport(racine, DATE_ARRETE, horloge_figee(), fournisseur=fournisseur)
++    assert lance.manifeste.cout_llm_eur == 0
++    assert any("factice:modele absent du registre" in m for m in caplog.messages)
++
++
++def test_llm_yaml_absent_pas_de_plafond(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    racine, a_expliquer = _racine_palier_2(tmp_path, monkeypatch)
++    (racine / "config" / "llm.yaml").unlink()
++    fournisseur = FournisseurFactice(_reponses(a_expliquer), version_modele=MODELE_CHIFFRE)
++    lancer_rapport(racine, DATE_ARRETE, horloge_figee(), fournisseur=fournisseur)
++    assert len(fournisseur.appels) == len(a_expliquer)
++
++
++def test_llm_yaml_invalide_refuse_avant_tout_passage(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("USINE_CLE_PSEUDO", "cle-de-test-fictive")
++    racine = preparer_racine(tmp_path)
++    _passer_en_palier_2(racine)
++    (racine / "config" / "llm.yaml").write_text("fournisseur: anthropic\n", encoding="utf-8")
++    with pytest.raises(UsineErreur, match=r"llm\.yaml"):
++        construire_rapport(racine, FournisseurFactice())
++    assert not (racine / "sorties").exists()
++    assert not (racine / "donnees" / "pseudonymes.sqlite").exists()
++
++
++class FournisseurInjoignable(FournisseurFactice):
++    """Fournisseur dont chaque appel lève `erreur`."""
++
++    def __init__(self, erreur: Exception) -> None:
++        super().__init__()
++        self._erreur = erreur
++
++    def generer_structure[T: BaseModel](
++        self, prompt: str, schema: type[T], parametres: ParametresAppel
++    ) -> ReponseStructuree[T]:
++        raise self._erreur
++
++
++@pytest.mark.parametrize(
++    "panne", [UsineErreur("fournisseur injoignable"), ConnectionError("fournisseur injoignable")]
++)
++def test_fournisseur_injoignable_echec_du_passage(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, panne: Exception
++) -> None:
++    racine, _ = _racine_palier_2(tmp_path, monkeypatch)
++    with pytest.raises(UsineErreur, match="étape « explications »") as erreur:
++        lancer_rapport(
++            racine,
++            DATE_ARRETE,
++            horloge_figee(),
++            lambda: "abc123",
++            FournisseurInjoignable(panne),
++        )
++    assert "fournisseur injoignable" in str(erreur.value)
++    sorties = racine / "sorties"
++    passage_id = "20261012T073000Z-abc123"
++    assert [p.name for p in (sorties / "echecs").iterdir() if p.is_dir()] == [passage_id]
++    assert not list(sorties.glob("passages/*/*"))
++    (progression,) = sorties.rglob(f"*{passage_id}*.jsonl")
++    dernier = progression.read_text(encoding="utf-8").splitlines()[-1]
++    evenement = EvenementProgression.model_validate_json(dernier)
++    assert (evenement.etape, evenement.statut) == (Etape.explications, StatutEtape.echouee)
++
++
+ def test_palier_2_sans_fournisseur(tmp_path: Path) -> None:
+     racine = preparer_racine(tmp_path)
+     _passer_en_palier_2(racine)
+diff --git a/tests/unit/ia/test_etape.py b/tests/unit/ia/test_etape.py
+index aa641e0..a91bb2c 100644
+--- a/tests/unit/ia/test_etape.py
++++ b/tests/unit/ia/test_etape.py
+@@ -1,6 +1,7 @@
+ """`EtapeExplications` : une Explication par Entité rouge ou orange, lue via la Consultation."""
+ 
+ from datetime import date
++from decimal import Decimal
+ from typing import cast
+ 
+ import polars as pl
+@@ -22,6 +23,7 @@ from usine.contrats.passage import ContextePassage, StatutEtape
+ from usine.contrats.trace import TypeTrace
+ from usine.contrats.versions import version_prompt
+ from usine.ia.etape import EtapeExplications
++from usine.ia.explication import TEXTE_PLAFOND
+ from usine.ia.passerelle import Passerelle
+ from usine.ports.consultation import Consultation
+ from usine.ports.etape import Etape as PortEtape
+@@ -145,6 +147,28 @@ def test_prompt_contient_les_titres_lus_via_la_consultation() -> None:
+     assert "Ticket hors cause" not in prompt
+ 
+ 
++def test_plafond_atteint_en_cours_d_etape() -> None:
++    consultation = ConsultationMinimale(
++        (meteo_rouge("ENT-A", ("DEMO-3",)), meteo_rouge("ENT-B", ("DEMO-5",))),
++        textes({"DEMO-3": ("Titre 3", "Desc 3"), "DEMO-5": ("Titre 5", "Desc 5")}),
++    )
++    factice = FournisseurFactice([ReponseExplication(texte="DEMO-3 bloque.")])
++    passerelle = Passerelle(
++        factice,
++        pseudonymiseur(),
++        CacheMemoire(),
++        horloge_espion([]),
++        lambda version, entree, sortie: Decimal(1),
++        Decimal(1),
++    )
++    resultat = EtapeExplications(passerelle, "d" * 64).executer(_ctx(consultation))
++    assert resultat.statut is StatutEtape.reussie
++    explications = resultat.sorties["explications"]
++    assert isinstance(explications, tuple)
++    assert [e.texte for e in explications] == ["DEMO-3 bloque.", TEXTE_PLAFOND]
++    assert [t.entite for t in resultat.traces] == ["ENT-A"]
++
++
+ def test_version_prompt_du_gabarit_envoye() -> None:
+     gabarit = "Explique {{entite}} ({{couleur}}, {{date_arrete}}).\n{{regles}}\n{{tickets}}\n"
+     octets = gabarit.encode("utf-8")
+diff --git a/tests/unit/ia/test_explication.py b/tests/unit/ia/test_explication.py
+index 9a969ef..2e21d41 100644
+--- a/tests/unit/ia/test_explication.py
++++ b/tests/unit/ia/test_explication.py
+@@ -2,6 +2,7 @@
+ 
+ import logging
+ from collections.abc import Iterable
++from decimal import Decimal
+ from pathlib import Path
+ 
+ import pytest
+@@ -28,6 +29,7 @@ from usine.ia import explication
+ from usine.ia.controles import ControleCitations, controler_citations
+ from usine.ia.explication import (
+     TEXTE_INDISPONIBLE,
++    TEXTE_PLAFOND,
+     ContexteExplication,
+     expliquer,
+     lire_prompt,
+@@ -257,3 +259,58 @@ def test_ticket_en_cause_sans_texte_journalise(caplog: pytest.LogCaptureFixture)
+         expliquer(passerelle, meteo_rouge(tickets=("DEMO-3", "DEMO-42")), TEXTES, _contexte())
+     assert any("DEMO-42" in message for message in caplog.messages)
+     assert not any("DEMO-3 " in message for message in caplog.messages)
++
++
++def _plafonnee(factice: FournisseurFactice, plafond: str) -> Passerelle:
++    return Passerelle(
++        factice,
++        pseudonymiseur(),
++        CacheMemoire(),
++        horloge_espion([]),
++        lambda version, entree, sortie: Decimal(1),
++        Decimal(plafond),
++    )
++
++
++def test_plafond_atteint_sans_appel(caplog: pytest.LogCaptureFixture) -> None:
++    factice = FournisseurFactice()
++    with caplog.at_level(logging.WARNING, logger="usine.ia.explication"):
++        sortie, traces = expliquer(_plafonnee(factice, "0"), meteo_rouge(), TEXTES, _contexte())
++    assert TEXTE_PLAFOND == "explication indisponible : plafond de coût du Passage atteint"
++    assert sortie.texte == TEXTE_PLAFOND
++    assert sortie.statut_controle is StatutControle.rejete
++    assert (sortie.citations, sortie.brouillon_commentaire) == ((), "")
++    assert sortie.phrases_retirees == 0
++    assert traces == ()
++    assert factice.appels == []
++    (message,) = caplog.messages
++    assert "ENT-A" in message
++    assert NUMERO_COMPTE not in message
++
++
++def test_plafond_atteint_avant_la_regeneration() -> None:
++    fautive = ReponseExplication(texte="DEMO-3 bloque. DEMO-9 aggrave. Rien ne va.")
++    factice = FournisseurFactice([fautive])
++    sortie, traces = expliquer(_plafonnee(factice, "1"), meteo_rouge(), TEXTES, _contexte())
++    assert sortie.texte == TEXTE_PLAFOND
++    assert sortie.phrases_retirees == 2
++    (trace,) = traces
++    assert (trace.statut_controle, trace.cout_estime_eur) == (StatutControle.rejete, Decimal(1))
++    assert len(factice.appels) == 1
++
++
++def test_regeneration_compte_ses_deux_appels() -> None:
++    fautive = ReponseExplication(texte="DEMO-3 bloque. DEMO-9 aggrave. Rien ne va.")
++    factice = FournisseurFactice([fautive, ReponseExplication(texte="DEMO-3 bloque.")])
++    passerelle = _plafonnee(factice, "2")
++    sortie, traces = expliquer(passerelle, meteo_rouge(), TEXTES, _contexte())
++    assert sortie.texte == "DEMO-3 bloque."
++    assert [t.cout_estime_eur for t in traces] == [Decimal(1), Decimal(1)]
++    # Les deux appels ont épuisé le plafond : l'Entité suivante est dégradée.
++    suivante, _ = expliquer(passerelle, meteo_rouge("ENT-B"), TEXTES, _contexte())
++    assert suivante.texte == TEXTE_PLAFOND
++
++
++def test_erreur_du_fournisseur_non_interceptee() -> None:
++    with pytest.raises(UsineErreur, match="plus de réponse"):
++        expliquer(_plafonnee(FournisseurFactice(), "5"), meteo_rouge(), TEXTES, _contexte())
+diff --git a/tests/unit/ia/test_passerelle.py b/tests/unit/ia/test_passerelle.py
+index f2c34bf..8353c60 100644
+--- a/tests/unit/ia/test_passerelle.py
++++ b/tests/unit/ia/test_passerelle.py
+@@ -1,9 +1,13 @@
+ """Passerelle LLM : ordre d'AD-12, jetons stables, cache, trace (Story 0.7)."""
+ 
++import json
+ import re
+ from dataclasses import replace
++from datetime import date
++from decimal import Decimal
+ from typing import cast
+ 
++import pytest
+ from pydantic import BaseModel
+ 
+ from tests.doublures.fournisseur_factice import FournisseurFactice
+@@ -19,6 +23,7 @@ from tests.unit.ia.espions import (
+     jeton_compte,
+     pseudonymiseur,
+ )
++from usine.adaptateurs.llm import cout_estime_eur
+ from usine.contrats.llm import (
+     ParametresAppel,
+     ReponseExplication,
+@@ -28,7 +33,14 @@ from usine.contrats.llm import (
+     Tache,
+ )
+ from usine.contrats.trace import TypeTrace
+-from usine.ia.passerelle import ContexteAppel, Controle, Passerelle, ResultatAppel, cle_cache
++from usine.ia.passerelle import (
++    ContexteAppel,
++    Controle,
++    Passerelle,
++    PlafondCoutAtteint,
++    ResultatAppel,
++    cle_cache,
++)
+ from usine.ports.fournisseur_llm import FournisseurLLM
+ 
+ PROMPT = f"Explique ENT-A. DEMO-3 : virement refusé sur le compte {NUMERO_COMPTE}."
+@@ -232,3 +244,143 @@ def test_jeton_hors_entree_non_reidentifie() -> None:
+     resultat, _ = _appeler(passerelle, [])
+     assert resultat.sortie.texte == f"DEMO-3 bloque {NUMERO_COMPTE} et {autre_jeton}."
+     assert autre_compte not in resultat.sortie.model_dump_json()
++
++
++@pytest.mark.parametrize("tache", [Tache.classification, Tache.explication, Tache.narration])
++def test_cle_de_cache_et_date_d_arrete(tache: Tache) -> None:
++    parametres = PARAMETRES.model_copy(update={"tache": tache})
++    autre_date = replace(CONTEXTE, date_arrete=date(2026, 10, 2))
++    cle = cle_cache(parametres, CONTEXTE, "factice:modele", "entrée")
++    autre = cle_cache(parametres, autre_date, "factice:modele", "entrée")
++    if tache is Tache.classification:
++        assert autre == cle
++        assert "date_arrete" not in json.loads(cle)
++    else:
++        assert autre != cle
++        assert json.loads(cle)["date_arrete"] == "2026-10-09"
++    autre_prompt = replace(CONTEXTE, version_prompt="q" * 64)
++    autre_cible = replace(CONTEXTE, cible="ENT-B")
++    assert cle_cache(parametres, autre_prompt, "factice:modele", "entrée") != cle
++    assert cle_cache(parametres, autre_cible, "factice:modele", "entrée") != cle
++
++
++class Texte(BaseModel):
++    """Schéma de test, commun aux trois tâches."""
++
++    texte: str
++
++
++def _conforme(reponse: Texte) -> Controle[Texte]:
++    return Controle(reponse, StatutControle.conforme)
++
++
++def _demander(
++    passerelle: Passerelle, cible: str = "ENT-A", passage_id: str = PASSAGE_ID
++) -> ResultatAppel[Texte]:
++    contexte = replace(CONTEXTE, cible=cible, passage_id=passage_id)
++    return passerelle.executer_structure(PROMPT, Texte, PARAMETRES, contexte, _conforme)
++
++
++@pytest.mark.parametrize("tache", [Tache.classification, Tache.explication, Tache.narration])
++def test_trois_taches(tache: Tache) -> None:
++    factice = FournisseurFactice([Texte(texte="ok")])
++    passerelle = Passerelle(factice, pseudonymiseur(), CacheMemoire(), horloge_espion([]))
++    parametres = PARAMETRES.model_copy(update={"tache": tache})
++    contexte = replace(CONTEXTE, cible="DEMO-3", entite="ENT-B")
++    resultat = passerelle.executer_structure(PROMPT, Texte, parametres, contexte, _conforme)
++    trace = resultat.trace
++    assert (trace.tache, trace.cible, trace.entite) == (tache, "DEMO-3", "ENT-B")
++    assert resultat.sortie == Texte(texte="ok")
++
++
++def test_cout_exact_au_tarif_du_registre() -> None:
++    factice = FournisseurFactice(
++        [Texte(texte="un deux trois")], version_modele="anthropic:claude-sonnet-5-5"
++    )
++    passerelle = Passerelle(
++        factice, pseudonymiseur(), CacheMemoire(), horloge_espion([]), cout_estime_eur
++    )
++    premier = _demander(passerelle).trace
++    assert premier.jetons_entree > 0
++    assert premier.jetons_sortie > 0
++    # 3 $ et 15 $ par million de jetons, au taux de 0,92.
++    attendu = (
++        Decimal("2.76") * premier.jetons_entree + Decimal("13.80") * premier.jetons_sortie
++    ) / Decimal(1_000_000)
++    assert premier.cout_estime_eur == attendu > 0
++    en_cache = _demander(passerelle).trace
++    assert en_cache.depuis_cache
++    assert en_cache.cout_estime_eur == 0
++
++
++def _cout_fixe(version_modele: str, jetons_entree: int, jetons_sortie: int) -> Decimal:
++    return Decimal("0.50")
++
++
++def _plafonnee(
++    plafond: str, reponses: int = 3, cache: CacheMemoire | None = None
++) -> tuple[Passerelle, FournisseurFactice]:
++    factice = FournisseurFactice([Texte(texte="ok")] * reponses)
++    passerelle = Passerelle(
++        factice,
++        pseudonymiseur(),
++        cache if cache is not None else CacheMemoire(),
++        horloge_espion([]),
++        _cout_fixe,
++        Decimal(plafond),
++    )
++    return passerelle, factice
++
++
++@pytest.mark.parametrize(("plafond", "permis"), [("0", 0), ("0.50", 1), ("0.51", 2), ("1.00", 2)])
++def test_plafond_refuse_des_que_le_cumul_l_atteint(plafond: str, permis: int) -> None:
++    passerelle, factice = _plafonnee(plafond)
++    for rang in range(permis):
++        assert _demander(passerelle, f"ENT-{rang}").trace.cout_estime_eur == Decimal("0.50")
++    with pytest.raises(PlafondCoutAtteint):
++        _demander(passerelle, "ENT-Z")
++    assert len(factice.appels) == permis
++
++
++def test_plafond_message_et_cache_intact() -> None:
++    cache = CacheMemoire()
++    passerelle, _ = _plafonnee("0.50", cache=cache)
++    _demander(passerelle)
++    avant = dict(cache.valeurs)
++    with pytest.raises(PlafondCoutAtteint) as erreur:
++        _demander(passerelle, "ENT-B")
++    message = str(erreur.value)
++    assert "ENT-B" in message
++    assert "0.50 € dépensés" in message
++    assert "plafond de 0.50 €" in message
++    assert "config/llm.yaml" in message
++    assert "plafond_cout_passage_eur" in message
++    assert NUMERO_COMPTE not in message
++    assert cache.valeurs == avant  # un refus n'écrit rien
++    assert NUMERO_COMPTE not in json.dumps(cache.valeurs)
++    assert _demander(passerelle).trace.depuis_cache  # le cache reste servi
++
++
++def test_plafond_message_sans_notation_scientifique() -> None:
++    message = str(PlafondCoutAtteint("ENT-A", Decimal("9.2E-8"), Decimal("1E-8")))
++    assert "0.000000092 € dépensés, plafond de 0.00000001 €" in message
++
++
++def test_plafond_cache_illisible_refuse() -> None:
++    cache = CacheMemoire()
++    passerelle, factice = _plafonnee("0", cache=cache)
++    cle = cle_cache(PARAMETRES, CONTEXTE, factice.version_modele, pseudonymiseur().apercu(PROMPT))
++    cache.valeurs[cle] = "{pas du json"
++    with pytest.raises(PlafondCoutAtteint):
++        _demander(passerelle)
++    assert factice.appels == []
++    assert cache.valeurs == {cle: "{pas du json"}
++
++
++def test_plafond_par_passage() -> None:
++    passerelle, factice = _plafonnee("0.50")
++    _demander(passerelle, "ENT-A")
++    with pytest.raises(PlafondCoutAtteint):
++        _demander(passerelle, "ENT-B")
++    _demander(passerelle, "ENT-C", "20261012T073000Z-def456")
++    assert len(factice.appels) == 2

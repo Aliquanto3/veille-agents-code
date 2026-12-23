@@ -1,0 +1,895 @@
+diff --git a/config/llm.yaml b/config/llm.yaml
+index 5abaafe..12d5ab7 100644
+--- a/config/llm.yaml
++++ b/config/llm.yaml
+@@ -6,6 +6,10 @@
+ fournisseur: anthropic
+ # Modèle du fournisseur, par exemple claude-sonnet-5-5 ou mistral-large-latest.
+ modele: claude-sonnet-5-5
++# Modèle propre à une tâche (classification, explication, narration, agent), même fournisseur ;
++# les tâches absentes gardent `modele`. Exemple, non actif :
++# modeles_par_tache:
++#   classification: claude-haiku-4-5
+ # Plafond de coût estimé par Passage, en euros (NFR-9) : une fois atteint, plus aucun appel
+ # frais au fournisseur ; le cache reste servi et les tâches se dégradent (explication
+ # indisponible) sans faire échouer le Passage. 2 € couvrent largement un Passage de démo.
+diff --git a/src/usine/composition.py b/src/usine/composition.py
+index 1bb5f5c..d5239fc 100644
+--- a/src/usine/composition.py
++++ b/src/usine/composition.py
+@@ -5,15 +5,17 @@ Elle lit `config/*.yaml` et les secrets (Mode repli), calcule `version_grille` e
+ `donnees/injection/manifeste_injection.json` s'il existe, pour lire le Journal aux clés Jira ;
+ sinon aux clés générées), charge le gabarit PowerPoint et construit le
+ registre des étapes de la Chaîne selon le Palier. En Palier 2, elle câble la passerelle LLM
+-(fournisseur injecté, cache `donnees/cache_llm.sqlite`) dans l'étape `explications` ; les
+-autres étapes LLM restent sautées. Sans pseudonymiseur injecté, elle construit le moteur de
++(fournisseur injecté, cache `donnees/cache_llm.sqlite`) dans les étapes `classification` et
++`explications`, et `domaine.causes.repartition` dans l'étape `repartition_causes` ; `narration`
++reste sautée. Sans pseudonymiseur injecté, elle construit le moteur de
+ la clé `moteur` de `config/pseudonymisation.yaml` (AD-15) sur la clé `USINE_CLE_PSEUDO` et la
+ table `donnees/pseudonymes.sqlite` : `PseudonymiseurPresidio` (`presidio`, défaut) ou
+ `PseudonymiseurHmac` sur les motifs des reconnaisseurs (`regex`) ; sans ce fichier,
+ `PseudonymiseurHmac` sur `MOTIFS_PAR_DEFAUT`. La passerelle reçoit le plafond de coût de
+ `config/llm.yaml` (s'il existe) et le tarif du registre des prix (0 € pour un modèle absent du
+-registre, comme une doublure). Un fournisseur construit ici depuis `config/llm.yaml` est fermé
+-par `Rapport.fermer`, ou dès l'échec de `construire_rapport`. Les secrets passent par
++registre, comme une doublure). Sans fournisseur injecté, la clé `modeles_par_tache` donne à une
++tâche son propre modèle. Tout fournisseur construit ici depuis `config/llm.yaml` est fermé par
++`Rapport.fermer`, ou dès l'échec de `construire_rapport`. Les secrets passent par
+ `charger_secrets` (erreur nommant la variable) ; l'URL Jira se résout dans `url_jira` seulement.
+ 
+ L'étape `extraction` verse Jira dans `donnees/entrepot.duckdb` (`EtapeExtraction`) quand
+@@ -97,6 +99,7 @@ from usine.contrats.config import (
+     GrilleMeteo,
+ )
+ from usine.contrats.erreurs import UsineErreur
++from usine.contrats.llm import Tache
+ from usine.contrats.passage import (
+     CHEMIN_CACHE_LLM,
+     CHEMIN_JOURNAL,
+@@ -109,6 +112,7 @@ from usine.contrats.passage import (
+     ManifestePassage,
+ )
+ from usine.contrats.versions import version_donnees, version_grille
++from usine.domaine.causes.repartition import repartition
+ from usine.domaine.meteo import verifier_grille
+ from usine.domaine.prevision.baseline import ParametresBaseline
+ from usine.domaine.prevision.risque import ParametresRisque
+@@ -123,6 +127,7 @@ from usine.generateur.textes import corpus_provisoire
+ from usine.ia.classification import PART_PLAFOND_CLASSIFICATION, EtapeClassification
+ from usine.ia.etape import EtapeExplications
+ from usine.ia.passerelle import Passerelle
++from usine.ia.repartition import EtapeRepartitionCauses
+ from usine.ports.consultation import Consultation
+ from usine.ports.etape import Etape as PortEtape
+ from usine.ports.fournisseur_llm import FournisseurLLM
+@@ -152,10 +157,10 @@ class Rapport:
+     horodatage_extraction: datetime | None = None
+     """Instant d'extraction figé à la composition (source `composite`) ; sinon `None`."""
+     fermeture: Callable[[], None] | None = None
+-    """Fermeture du fournisseur LLM construit par la composition ; `None` s'il est injecté."""
++    """Fermeture des fournisseurs LLM construits par la composition ; `None` s'il est injecté."""
+ 
+     def fermer(self) -> None:
+-        """Ferme le fournisseur LLM construit par la composition (aucun effet sinon)."""
++        """Ferme les fournisseurs LLM construits par la composition (aucun effet sinon)."""
+         if self.fermeture is not None:
+             self.fermeture()
+ 
+@@ -290,9 +295,62 @@ def construire_fournisseur(racine: Path, secrets_usine: Secrets | None = None) -
+         chemin = racine / "config" / "llm.yaml"
+         raise UsineErreur(f"{chemin} : fichier absent ; aucun fournisseur LLM configuré")
+     secrets_usine = secrets_usine if secrets_usine is not None else charger_secrets(racine)
++    return construire_fournisseur_llm(config, _cle_api(config, secrets_usine))
++
++
++def construire_fournisseurs_par_tache(
++    racine: Path, secrets_usine: Secrets | None = None
++) -> Mapping[Tache, FournisseurLLM]:
++    """Fournisseurs des tâches dont `modeles_par_tache` change le modèle de `config/llm.yaml`.
++
++    Même fournisseur et mêmes réglages que le défaut, une instance par modèle distinct ; une tâche
++    au modèle par défaut est omise, et un mapping vide n'exige aucune clé d'API. Un fichier
++    absent, un modèle hors du registre ou une clé absente lèvent une `UsineErreur` ; les
++    adaptateurs déjà construits sont alors fermés. L'appelant ferme les instances reçues.
++    """
++    config = _config_llm(racine)
++    if config is None:
++        chemin = racine / "config" / "llm.yaml"
++        raise UsineErreur(f"{chemin} : fichier absent ; aucun fournisseur LLM configuré")
++    propres = {t: m for t, m in config.modeles_par_tache.items() if m != config.modele}
++    if not propres:
++        return MappingProxyType({})
++    from usine.adaptateurs.llm import construire_fournisseur_llm
++
++    secrets_usine = secrets_usine if secrets_usine is not None else charger_secrets(racine)
++    cle = _cle_api(config, secrets_usine)
++    par_modele: dict[str, FournisseurLLM] = {}
++    try:
++        for modele in propres.values():
++            if modele not in par_modele:
++                par_modele[modele] = construire_fournisseur_llm(
++                    config.model_copy(update={"modele": modele}), cle
++                )
++    except BaseException:
++        _fermer_fournisseurs(list(par_modele.values()))
++        raise
++    return MappingProxyType({tache: par_modele[modele] for tache, modele in propres.items()})
++
++
++def _cle_api(config: ConfigLLM, secrets_usine: Secrets) -> str:
++    """Clé d'API du fournisseur de `config`, chaîne vide si absente."""
+     cles = {"anthropic": secrets_usine.anthropic_api_key, "mistral": secrets_usine.mistral_api_key}
+     cle = cles.get(config.fournisseur)
+-    return construire_fournisseur_llm(config, cle.get_secret_value() if cle is not None else "")
++    return cle.get_secret_value() if cle is not None else ""
++
++
++def _fermer_fournisseurs(fournisseurs: Sequence[FournisseurLLM]) -> None:
++    """Ferme chaque instance distincte une fois, même si une fermeture précédente échoue."""
++    distincts = list({id(f): f for f in fournisseurs}.values())
++    if not distincts:
++        return
++    premier, *suivants = distincts
++    try:
++        fermer = getattr(premier, "fermer", None)
++        if fermer is not None:
++            fermer()
++    finally:
++        _fermer_fournisseurs(suivants)
+ 
+ 
+ def _config_llm(racine: Path) -> ConfigLLM | None:
+@@ -398,17 +456,22 @@ def construire_rapport(
+     seule fois, ici : repère, détection des alignements, `version_donnees` et l'onglet
+     Traçabilité du Rapport le partagent.
+ 
+-    Un fournisseur construit ici depuis `config/llm.yaml` est fermé si la construction échoue
+-    ensuite ; sinon `Rapport.fermer` le ferme.
++    Les fournisseurs construits ici depuis `config/llm.yaml` (défaut et `modeles_par_tache`) sont
++    fermés si la construction échoue ensuite ; sinon `Rapport.fermer` les ferme.
+     """
+     chaine = charger_yaml(racine / "config" / "chaine.yaml", ConfigChaine)
+     secrets_usine = charger_secrets(racine)
+     config_llm = _config_llm(racine)
+     fermeture: Callable[[], None] | None = None
+-    if chaine.palier == 2 and fournisseur is None and config_llm is not None:
+-        fournisseur = construire_fournisseur(racine, secrets_usine)
+-        fermeture = getattr(fournisseur, "fermer", None)
++    construits: list[FournisseurLLM] = []
++    par_tache: Mapping[Tache, FournisseurLLM] = {}
+     try:
++        if chaine.palier == 2 and fournisseur is None and config_llm is not None:
++            fournisseur = construire_fournisseur(racine, secrets_usine)
++            construits.append(fournisseur)
++            fermeture = partial(_fermer_fournisseurs, construits)
++            par_tache = construire_fournisseurs_par_tache(racine, secrets_usine)
++            construits.extend(par_tache.values())
+         return _assembler_rapport(
+             racine,
+             chaine,
+@@ -418,6 +481,7 @@ def construire_rapport(
+             pseudonymiseur,
+             horloge,
+             fermeture,
++            par_tache,
+         )
+     except BaseException:
+         if fermeture is not None:
+@@ -434,6 +498,7 @@ def _assembler_rapport(
+     pseudonymiseur: Pseudonymiseur | None,
+     horloge: Callable[[], datetime],
+     fermeture: Callable[[], None] | None,
++    fournisseurs_par_tache: Mapping[Tache, FournisseurLLM],
+ ) -> Rapport:
+     """Suite de `construire_rapport`, une fois le fournisseur LLM connu."""
+     repertoire_config = racine / "config"
+@@ -513,6 +578,7 @@ def _assembler_rapport(
+             plafond_cout_passage_eur=(
+                 None if config_llm is None else config_llm.plafond_cout_passage_eur
+             ),
++            fournisseurs_par_tache=fournisseurs_par_tache,
+         )
+         plafond = None if config_llm is None else config_llm.plafond_cout_passage_eur
+         registre[Etape.classification] = EtapeClassification(
+@@ -521,6 +587,7 @@ def _assembler_rapport(
+             empreinte_grille,
+             plafond_eur=None if plafond is None else plafond * PART_PLAFOND_CLASSIFICATION,
+         )
++        registre[Etape.repartition_causes] = EtapeRepartitionCauses(repartition)
+         registre[Etape.explications] = EtapeExplications(passerelle, empreinte_donnees)
+     # En dernier : le client Jira n'est ouvert qu'une fois tout le reste validé.
+     if jira_actif is not None:
+@@ -586,8 +653,8 @@ def lancer_rapport(
+     """Prend le verrou, construit le rapport et exécute un Passage ; verrou toujours rendu.
+ 
+     Le manifeste du Passage reçoit l'instant d'extraction du rapport et le nombre
+-    d'alignements persistés par l'étape `extraction`. Le client Jira et le fournisseur LLM
+-    construit par la composition sont fermés, que le Passage réussisse ou échoue.
++    d'alignements persistés par l'étape `extraction`. Le client Jira et les fournisseurs LLM
++    construits par la composition sont fermés, que le Passage réussisse ou échoue.
+     """
+     verifier_date_arrete(date_arrete)
+     with verrou_exclusif(racine / CHEMIN_VERROU):
+diff --git a/src/usine/domaine/causes/__init__.py b/src/usine/domaine/causes/__init__.py
+new file mode 100644
+index 0000000..088d6a1
+--- /dev/null
++++ b/src/usine/domaine/causes/__init__.py
+@@ -0,0 +1 @@
++"""Calculs sur les Causes racines proposées (FR-35, AD-9)."""
+diff --git a/src/usine/domaine/causes/repartition.py b/src/usine/domaine/causes/repartition.py
+new file mode 100644
+index 0000000..95f8ed1
+--- /dev/null
++++ b/src/usine/domaine/causes/repartition.py
+@@ -0,0 +1,61 @@
++"""Répartition des Causes racines proposées par Entité (FR-35) : fonction pure (AD-9)."""
++
++from collections.abc import Sequence
++from datetime import date
++
++import polars as pl
++
++from usine.contrats.erreurs import UsineErreur
++from usine.contrats.llm import SCHEMA_REPARTITION_CAUSES, SortieClassification
++from usine.contrats.schemas import valider
++from usine.contrats.tickets import SCHEMA_TICKET_ETAT, STATUTS_FERMES, TypeTicket
++
++_FERMES = [statut.value for statut in STATUTS_FERMES]
++
++
++def repartition(
++    classification: Sequence[SortieClassification],
++    tickets_etats: pl.DataFrame,
++    date_arrete: date,
++) -> pl.DataFrame:
++    """Anomalies ouvertes classées à `date_arrete`, comptées par Entité et Cause racine.
++
++    Comptent les Anomalies avec Entité, au statut renseigné hors `STATUTS_FERMES`, présentes
++    dans `classification` ; `part` est leur fraction (0 à 1) parmi celles de l'Entité. Une ligne
++    par couple présent, triée par Entité puis par ordre de `CauseRacine`. Une clé classée deux
++    fois lève une `UsineErreur`.
++    """
++    etats = valider(tickets_etats, SCHEMA_TICKET_ETAT)
++    causes: dict[str, str] = {}
++    for sortie in classification:
++        if sortie.cle_ticket in causes:
++            raise UsineErreur(
++                f"répartition des Causes racines : {sortie.cle_ticket} classée deux fois"
++            )
++        causes[sortie.cle_ticket] = sortie.cause_racine.value
++    classees = pl.DataFrame(
++        {"cle_ticket": list(causes), "cause_racine": list(causes.values())},
++        schema={
++            "cle_ticket": pl.Utf8(),
++            "cause_racine": SCHEMA_REPARTITION_CAUSES.colonnes["cause_racine"],
++        },
++    )
++    table = (
++        etats.filter(
++            (pl.col("date") == date_arrete)
++            & (pl.col("type_ticket") == TypeTicket.anomalie.value)
++            & pl.col("entite").is_not_null()
++            & pl.col("statut").is_not_null()
++            & ~pl.col("statut").is_in(_FERMES)
++        )
++        .join(classees, on="cle_ticket", how="inner")
++        .group_by(["entite", "cause_racine"])
++        .agg(pl.len().cast(pl.Int64).alias("nombre"))
++        .with_columns(
++            pl.lit(date_arrete, dtype=pl.Date).alias("date"),
++            (pl.col("nombre") / pl.col("nombre").sum().over("entite")).alias("part"),
++        )
++        .sort(["entite", "cause_racine"])
++        .select(list(SCHEMA_REPARTITION_CAUSES.colonnes))
++    )
++    return valider(table, SCHEMA_REPARTITION_CAUSES)
+diff --git a/src/usine/ia/passerelle.py b/src/usine/ia/passerelle.py
+index 59a028d..28be252 100644
+--- a/src/usine/ia/passerelle.py
++++ b/src/usine/ia/passerelle.py
+@@ -22,7 +22,7 @@ import hashlib
+ import json
+ import logging
+ import re
+-from collections.abc import Callable
++from collections.abc import Callable, Mapping
+ from dataclasses import dataclass
+ from datetime import date, datetime
+ from decimal import Decimal
+@@ -175,9 +175,15 @@ class Passerelle:
+         horloge: Callable[[], datetime],
+         tarif: Tarif = tarif_nul,
+         plafond_cout_passage_eur: Decimal | None = None,
++        fournisseurs_par_tache: Mapping[Tache, FournisseurLLM] | None = None,
+     ) -> None:
+-        """`plafond_cout_passage_eur` : `None` pour aucun plafond."""
++        """`plafond_cout_passage_eur` : `None` pour aucun plafond.
++
++        `fournisseurs_par_tache` : fournisseur propre à une tâche ; `fournisseur` sert les autres.
++        Le cumul de coût reste commun à tous.
++        """
+         self._fournisseur = fournisseur
++        self._par_tache = dict(fournisseurs_par_tache or {})
+         self._pseudonymiseur = pseudonymiseur
+         self._cache = cache
+         self._horloge = horloge
+@@ -191,7 +197,7 @@ class Passerelle:
+ 
+     @property
+     def version_modele(self) -> str:
+-        """Version de modèle du fournisseur (`fournisseur:modele`)."""
++        """Version de modèle du fournisseur par défaut (`fournisseur:modele`)."""
+         return self._fournisseur.version_modele
+ 
+     def executer_structure[T: BaseModel, S: BaseModel](
+@@ -214,7 +220,8 @@ class Passerelle:
+         plafonds. Le cache reste servi.
+         """
+         entree = self._pseudonymiseur.pseudonymiser(prompt)
+-        version_modele = self._fournisseur.version_modele
++        fournisseur = self._par_tache.get(parametres.tache, self._fournisseur)
++        version_modele = fournisseur.version_modele
+         cle = cle_cache(parametres, contexte, version_modele, entree)
+ 
+         reponse: T | None = None
+@@ -260,7 +267,7 @@ class Passerelle:
+                     f"part du plafond de coût du Passage atteinte ({cumul} € pour une part de"
+                     f" {plafond_eur} € réservée à la tâche « {parametres.tache.value} »)"
+                 )
+-            appel = self._fournisseur.generer_structure(entree, schema, parametres)
++            appel = fournisseur.generer_structure(entree, schema, parametres)
+             enveloppe = EnveloppeCache(brut=appel.brut, version_modele=appel.version_modele)
+             self._cache.ecrire(cle, enveloppe.model_dump_json())
+             reponse = appel.sortie
+diff --git a/src/usine/ia/repartition.py b/src/usine/ia/repartition.py
+new file mode 100644
+index 0000000..1448cbe
+--- /dev/null
++++ b/src/usine/ia/repartition.py
+@@ -0,0 +1,29 @@
++"""Étape `repartition_causes` de la Chaîne (Palier 2) : aucun appel LLM, aucune trace."""
++
++from collections.abc import Callable, Sequence
++from datetime import date
++
++import polars as pl
++
++from usine.contrats.llm import SortieClassification
++from usine.contrats.passage import ContextePassage, ResultatEtape, StatutEtape
++from usine.ports.consultation import Consultation
++
++Repartir = Callable[[Sequence[SortieClassification], pl.DataFrame, date], pl.DataFrame]
++"""Signature de `domaine.causes.repartition.repartition`, injectée par la composition."""
++
++
++class EtapeRepartitionCauses:
++    """Répartit les Causes racines proposées à la Date d'arrêté ; n'écrit rien elle-même."""
++
++    def __init__(self, repartir: Repartir) -> None:
++        self._repartir = repartir
++
++    def executer(self, ctx: ContextePassage[Consultation]) -> ResultatEtape:
++        """Sortie `repartition_causes`, lue via `ctx.consultation`."""
++        table = self._repartir(
++            ctx.consultation.classification(),
++            ctx.consultation.tickets_etats(ctx.date_arrete),
++            ctx.date_arrete,
++        )
++        return ResultatEtape(StatutEtape.reussie, {"repartition_causes": table})
+diff --git a/tests/unit/chaine/test_execution.py b/tests/unit/chaine/test_execution.py
+index 8c9f7b4..db93027 100644
+--- a/tests/unit/chaine/test_execution.py
++++ b/tests/unit/chaine/test_execution.py
+@@ -11,6 +11,7 @@ from pathlib import Path
+ import polars as pl
+ import pytest
+ from openpyxl import load_workbook  # type: ignore[import-untyped]
++from polars.testing import assert_frame_equal
+ from pptx import Presentation
+ from pydantic import BaseModel
+ 
+@@ -40,6 +41,7 @@ from usine.consultation.passage import ConsultationPassage
+ from usine.contrats.calendrier import jours_ouvres
+ from usine.contrats.config import GrilleMeteo
+ from usine.contrats.erreurs import UsineErreur
++from usine.contrats.format import formater_entier
+ from usine.contrats.llm import (
+     ParametresAppel,
+     ReponseClassification,
+@@ -65,6 +67,7 @@ from usine.contrats.prevision import ContenuPrevisions
+ from usine.contrats.tickets import CauseRacine, TypeTicket, rang_cle
+ from usine.contrats.trace import EntreeTrace, TypeTrace
+ from usine.contrats.versions import CONTRATS_VERSION, version_prompt
++from usine.domaine.causes.repartition import repartition
+ from usine.domaine.kpi import kpi as calculer_kpi
+ from usine.domaine.kpi import tendances as calculer_tendances
+ from usine.domaine.meteo import indicateurs as calculer_indicateurs
+@@ -76,6 +79,7 @@ from usine.ia.etape import EtapeExplications
+ from usine.ia.explication import TEXTE_PLAFOND, lire_prompt
+ from usine.ports.consultation import Consultation
+ from usine.ports.etape import Etape as PortEtape
++from usine.rendu.commun import libelle
+ 
+ ETAPES_LLM = {Etape.classification, Etape.repartition_causes, Etape.explications, Etape.narration}
+ 
+@@ -628,8 +632,8 @@ def test_palier_2_explications(tmp_path: Path) -> None:
+     statuts = {e.etape: e.statut for e in manifeste.etapes}
+     assert statuts[Etape.explications] is StatutEtape.reussie
+     assert statuts[Etape.classification] is StatutEtape.reussie
+-    for etape in (Etape.repartition_causes, Etape.narration):
+-        assert statuts[etape] is StatutEtape.sautee
++    assert statuts[Etape.repartition_causes] is StatutEtape.reussie
++    assert statuts[Etape.narration] is StatutEtape.sautee
+     repertoire = ecrivain.repertoire_publie
+     assert repertoire is not None
+     assert (repertoire / "llm" / "explications.json").is_file()
+@@ -668,12 +672,29 @@ def test_palier_2_brouillon_dans_excel_et_powerpoint(tmp_path: Path) -> None:
+     repertoire = ecrivain.repertoire_publie
+     assert repertoire is not None
+ 
+-    # Prompt : KPI de l'Entité lus, répartition des Causes racines non disponible (6.5).
+-    for appel in _appels(fournisseur, Tache.explication):
++    # La table publiée est la répartition de la classification et des états publiés (6.5).
++    consultation = ConsultationPassage(repertoire)
++    table = consultation.repartition_causes()
++    attendue = repartition(
++        consultation.classification(), consultation.tickets_etats(DATE_ARRETE), DATE_ARRETE
++    )
++    assert_frame_equal(table, attendue)
++    assert table.height > 0
++    assert set(table["cause_racine"]) == {CAUSE_SCRIPTEE.value}
++    assert set(table["part"]) == {1.0}
++    nombres = dict(zip(table["entite"], table["nombre"], strict=True))
++
++    # Prompt : KPI de l'Entité lus, et ses Causes racines (nombres de la table).
++    assert any(m.entite in nombres for m in a_expliquer)
++    for meteo_entite, appel in zip(
++        a_expliquer, _appels(fournisseur, Tache.explication), strict=True
++    ):
+         prompt = str(appel.entree)
+         assert "### KPI de l'Entité\n\n- " in prompt
+         assert "### KPI de l'Entité\n\n- aucun" not in prompt
+-        assert "### Causes racines proposées\n\n- non disponible" in prompt
++        nombre = nombres.get(meteo_entite.entite)
++        ligne = "non disponible" if nombre is None else f"{CAUSE_SCRIPTEE.value} : {nombre}"
++        assert f"### Causes racines proposées\n\n- {ligne}" in prompt
+ 
+     attendus = {entite: f"brouillon IA, à valider : {b}" for entite, b in brouillons.items()}
+     classeur = load_workbook(repertoire / "rapport-2026-10-09.xlsx")
+@@ -683,6 +704,8 @@ def test_palier_2_brouillon_dans_excel_et_powerpoint(tmp_path: Path) -> None:
+     ]
+     for entite, attendu in attendus.items():
+         assert any(ligne[:1] == [entite] and attendu in ligne for ligne in lignes), entite
++    for entite, nombre in nombres.items():
++        assert [entite, libelle(CAUSE_SCRIPTEE.value), formater_entier(nombre)] in lignes
+ 
+     zones: dict[str, list[str]] = {}
+     for slide in Presentation(str(repertoire / "rapport-2026-10-09.pptx")).slides:
+@@ -905,6 +928,12 @@ def test_rejeu_palier_2_exclusions_par_fichier(
+     )
+     assert second_fournisseur.appels == []
+ 
++    tables = [
++        ConsultationPassage(lance.repertoire).repartition_causes() for lance in (premier, second)
++    ]
++    assert tables[0].height > 0
++    assert_frame_equal(tables[0], tables[1])
++
+     def lire(lance: PassageLance, nom: str) -> object:
+         texte = (lance.repertoire / FICHIERS_PASSAGE[nom]).read_text(encoding="utf-8")
+         if nom.startswith("trace_"):
+@@ -1146,6 +1175,50 @@ def test_fournisseur_injecte_jamais_ferme(tmp_path: Path, monkeypatch: pytest.Mo
+     assert injecte.fermetures == 0
+ 
+ 
++@pytest.mark.parametrize("reussite", [True, False])
++def test_fournisseurs_par_tache_fermes_une_fois(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reussite: bool
++) -> None:
++    a_expliquer = _meteos_a_expliquer(preparer_racine(tmp_path / "p1"))
++    monkeypatch.setenv("USINE_CLE_PSEUDO", "cle-de-test-fictive")
++    racine = preparer_racine(tmp_path / "p2")
++    _passer_en_palier_2(racine)
++    defaut = _FournisseurFermable(_reponses(a_expliquer) if reussite else None)
++    dedie = _FournisseurFermable()
++    monkeypatch.setattr(composition, "construire_fournisseur", lambda *_: defaut)
++    monkeypatch.setattr(
++        composition,
++        "construire_fournisseurs_par_tache",
++        lambda *_: {Tache.classification: dedie, Tache.narration: dedie},
++    )
++    if reussite:
++        lancer_rapport(racine, DATE_ARRETE, horloge_figee())
++    else:
++        with pytest.raises(UsineErreur, match="explications"):
++            lancer_rapport(racine, DATE_ARRETE, horloge_figee())
++    assert (defaut.fermetures, dedie.fermetures) == (1, 1)
++    assert _appels(dedie, Tache.classification) and not _appels(dedie, Tache.explication)
++    assert not _appels(defaut, Tache.classification)
++
++
++def test_fournisseur_par_defaut_ferme_si_un_modele_par_tache_est_refuse(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("USINE_CLE_PSEUDO", "cle-de-test-fictive")
++    racine = preparer_racine(tmp_path)
++    _passer_en_palier_2(racine)
++    defaut = _FournisseurFermable()
++
++    def refuser(*_: object) -> None:
++        raise UsineErreur("modèle refusé")
++
++    monkeypatch.setattr(composition, "construire_fournisseur", lambda *_: defaut)
++    monkeypatch.setattr(composition, "construire_fournisseurs_par_tache", refuser)
++    with pytest.raises(UsineErreur, match="modèle refusé"):
++        construire_rapport(racine)
++    assert defaut.fermetures == 1
++
++
+ def _pseudonymiseur_du_rapport(rapport: Rapport) -> object:
+     etape = rapport.registre[Etape.explications]
+     assert isinstance(etape, EtapeExplications)
+diff --git a/tests/unit/domaine/causes/__init__.py b/tests/unit/domaine/causes/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/unit/domaine/causes/test_repartition.py b/tests/unit/domaine/causes/test_repartition.py
+new file mode 100644
+index 0000000..d274e71
+--- /dev/null
++++ b/tests/unit/domaine/causes/test_repartition.py
+@@ -0,0 +1,109 @@
++"""`domaine.causes.repartition` : Anomalies ouvertes classées par Entité et Cause racine."""
++
++from datetime import date
++from typing import Any
++
++import polars as pl
++import pytest
++
++from usine.contrats.erreurs import UsineErreur
++from usine.contrats.llm import SCHEMA_REPARTITION_CAUSES, SortieClassification
++from usine.contrats.tickets import SCHEMA_TICKET_ETAT, CauseRacine
++from usine.domaine.causes.repartition import repartition
++
++JOUR = date(2026, 10, 9)
++VEILLE = date(2026, 10, 8)
++
++
++def _etat(cle: str, entite: str | None = "ENT-A", **champs: Any) -> dict[str, Any]:
++    ligne: dict[str, Any] = dict.fromkeys(SCHEMA_TICKET_ETAT.colonnes)
++    ligne.update(date=JOUR, cle_ticket=cle, type_ticket="anomalie", entite=entite)
++    ligne.update(statut="nouvelle")
++    ligne.update(champs)
++    return ligne
++
++
++def _etats(*lignes: dict[str, Any]) -> pl.DataFrame:
++    return pl.DataFrame(list(lignes), schema=dict(SCHEMA_TICKET_ETAT.colonnes))
++
++
++def _classee(cle: str, cause: CauseRacine = CauseRacine.parametrage) -> SortieClassification:
++    return SortieClassification(cle_ticket=cle, cause_racine=cause)
++
++
++def _lignes(table: pl.DataFrame) -> list[tuple[Any, ...]]:
++    return table.select("entite", "cause_racine", "nombre", "part").rows()
++
++
++CLASSIFICATION = [
++    _classee("D-4", CauseRacine.donnee_test),
++    _classee("D-3", CauseRacine.environnement),
++    _classee("D-2"),
++    _classee("D-1"),
++]
++ETATS = [_etat("D-4", "ENT-B"), _etat("D-3"), _etat("D-2"), _etat("D-1")]
++
++
++@pytest.mark.parametrize("sens", [1, -1])
++def test_nominal_quel_que_soit_l_ordre_des_entrees(sens: int) -> None:
++    table = repartition(CLASSIFICATION[::sens], _etats(*ETATS[::sens]), JOUR)
++    assert table.schema == pl.Schema(SCHEMA_REPARTITION_CAUSES.colonnes)
++    assert set(table["date"]) == {JOUR}
++    # `parametrage` précède `environnement` dans `CauseRacine`, pas dans l'alphabet.
++    assert _lignes(table) == [
++        ("ENT-A", "parametrage", 2, pytest.approx(2 / 3)),
++        ("ENT-A", "environnement", 1, pytest.approx(1 / 3)),
++        ("ENT-B", "donnee_test", 1, 1.0),
++    ]
++    sommes = table.group_by("entite").agg(pl.col("part").sum())["part"].to_list()
++    assert sommes == pytest.approx([1.0, 1.0])
++
++
++@pytest.mark.parametrize(
++    "ecartee",
++    [
++        _etat("X-1", statut="fermee"),
++        _etat("X-1", statut="rejetee"),
++        _etat("X-1", statut=None),
++        _etat("X-1", date=VEILLE),
++        _etat("X-1", type_ticket="cas_de_test"),
++        _etat("X-1", None),
++    ],
++    ids=["fermee", "rejetee", "sans_statut", "autre_date", "autre_type", "sans_entite"],
++)
++def test_ligne_ecartee_du_compte_et_du_total(ecartee: dict[str, Any]) -> None:
++    table = repartition([_classee("D-1"), _classee("X-1")], _etats(_etat("D-1"), ecartee), JOUR)
++    assert _lignes(table) == [("ENT-A", "parametrage", 1, 1.0)]
++
++
++def test_anomalie_non_classee_et_cle_inconnue_ignorees() -> None:
++    table = repartition(
++        [_classee("D-1"), _classee("INCONNUE-9")], _etats(_etat("D-1"), _etat("D-2")), JOUR
++    )
++    assert _lignes(table) == [("ENT-A", "parametrage", 1, 1.0)]
++
++
++@pytest.mark.parametrize(
++    ("classification", "lignes"),
++    [([], [_etat("D-1")]), ([_classee("D-1")], []), ([_classee("D-1")], [_etat("D-2")])],
++)
++def test_rien_a_repartir(
++    classification: list[SortieClassification], lignes: list[dict[str, Any]]
++) -> None:
++    table = repartition(classification, _etats(*lignes), JOUR)
++    assert table.height == 0
++    assert table.schema == pl.Schema(SCHEMA_REPARTITION_CAUSES.colonnes)
++
++
++def test_cle_classee_deux_fois() -> None:
++    with pytest.raises(UsineErreur, match="D-1 classée deux fois"):
++        repartition(
++            [_classee("D-1"), _classee("D-1", CauseRacine.donnee_test)],
++            _etats(_etat("D-1")),
++            JOUR,
++        )
++
++
++def test_table_d_etats_au_mauvais_schema() -> None:
++    with pytest.raises(UsineErreur, match="SCHEMA_TICKET_ETAT"):
++        repartition([], _etats().drop("statut"), JOUR)
+diff --git a/tests/unit/ia/test_etape.py b/tests/unit/ia/test_etape.py
+index f40540e..87e60ff 100644
+--- a/tests/unit/ia/test_etape.py
++++ b/tests/unit/ia/test_etape.py
+@@ -215,6 +215,7 @@ def test_prompt_contient_kpi_et_causes_lus_via_la_consultation() -> None:
+             "entite": ["ENT-A", "ENT-A", "ENT-A", "ENT-B"],
+             "cause_racine": ["reprise_donnees", "parametrage", "environnement", "donnee_test"],
+             "nombre": [2, 5, 2, 7],
++            "part": [2 / 9, 5 / 9, 2 / 9, 1.0],
+         },
+         schema=dict(SCHEMA_REPARTITION_CAUSES.colonnes),
+     )
+diff --git a/tests/unit/ia/test_explication.py b/tests/unit/ia/test_explication.py
+index 4882080..b995079 100644
+--- a/tests/unit/ia/test_explication.py
++++ b/tests/unit/ia/test_explication.py
+@@ -339,6 +339,7 @@ def test_kpi_et_causes_dans_le_bloc_de_donnees() -> None:
+             "entite": ["ENT-A"] * 2,
+             "cause_racine": ["environnement", "parametrage"],
+             "nombre": [1, 4],
++            "part": [0.2, 0.8],
+         },
+         schema=dict(SCHEMA_REPARTITION_CAUSES.colonnes),
+     )
+diff --git a/tests/unit/ia/test_passerelle.py b/tests/unit/ia/test_passerelle.py
+index 2d0b521..738d5c5 100644
+--- a/tests/unit/ia/test_passerelle.py
++++ b/tests/unit/ia/test_passerelle.py
+@@ -359,3 +359,57 @@ def test_plafond_atteint_le_cache_reste_servi() -> None:
+     assert resultat.trace.depuis_cache
+     assert resultat.trace.cout_estime_eur == 0
+     assert factice.appels == []
++
++
++def test_fournisseur_choisi_par_la_tache() -> None:
++    defaut = FournisseurFactice([_reponse()], version_modele="factice:defaut")
++    dedie = FournisseurFactice([_reponse()], version_modele="factice:dedie")
++    cache = CacheMemoire([])
++    passerelle = Passerelle(
++        defaut,
++        pseudonymiseur(),
++        cache,
++        horloge_espion([]),
++        fournisseurs_par_tache={Tache.explication: dedie},
++    )
++    explication, _ = _appeler(passerelle, [])
++    assert (len(dedie.appels), len(defaut.appels)) == (1, 0)
++    assert explication.trace.version_modele == "factice:dedie"
++    # La clé de cache porte le modèle de la tâche : le défaut seul ne la retrouve pas.
++    sans_aiguillage = Passerelle(defaut, pseudonymiseur(), cache, horloge_espion([]))
++    autre, _ = _appeler(sans_aiguillage, [])
++    assert not autre.trace.depuis_cache
++    assert autre.trace.version_modele == "factice:defaut"
++    repris, _ = _appeler(passerelle, [])
++    assert repris.trace.depuis_cache
++    assert len(dedie.appels) == 1
++
++
++def test_plafond_commun_a_tous_les_fournisseurs() -> None:
++    defaut = FournisseurFactice([_reponse()], version_modele="factice:defaut")
++    dedie = FournisseurFactice([_reponse()], version_modele="factice:dedie")
++    passerelle = Passerelle(
++        defaut,
++        pseudonymiseur(),
++        CacheMemoire([]),
++        horloge_espion([]),
++        tarif=lambda *_: Decimal("0.6"),
++        plafond_cout_passage_eur=Decimal("1"),
++        fournisseurs_par_tache={Tache.classification: dedie},
++    )
++
++    def appeler(tache: Tache, cible: str) -> None:
++        passerelle.executer_structure(
++            PROMPT,
++            ReponseExplication,
++            ParametresAppel(tache=tache, max_jetons_sortie=256),
++            replace(CONTEXTE, cible=cible),
++            Controleur([]),
++        )
++
++    appeler(Tache.classification, "DEMO-3")
++    appeler(Tache.explication, "ENT-A")
++    assert passerelle.cout_cumule_eur(PASSAGE_ID) == Decimal("1.2")
++    with pytest.raises(PlafondCoutAtteint):
++        appeler(Tache.classification, "DEMO-4")
++    assert (len(dedie.appels), len(defaut.appels)) == (1, 1)
+diff --git a/tests/unit/ia/test_repartition.py b/tests/unit/ia/test_repartition.py
+new file mode 100644
+index 0000000..f98f82d
+--- /dev/null
++++ b/tests/unit/ia/test_repartition.py
+@@ -0,0 +1,56 @@
++"""`EtapeRepartitionCauses` : lit la Consultation, délègue à la fonction injectée."""
++
++from datetime import date
++from typing import cast
++
++import polars as pl
++
++from tests.unit.ia.espions import DATE_ARRETE
++from usine.contrats.llm import SortieClassification
++from usine.contrats.passage import ContextePassage, StatutEtape
++from usine.contrats.tickets import CauseRacine
++from usine.ia.repartition import EtapeRepartitionCauses
++from usine.ports.consultation import Consultation
++from usine.ports.etape import Etape as PortEtape
++
++
++class _Consultation:
++    def __init__(self) -> None:
++        sortie = SortieClassification(cle_ticket="D-1", cause_racine=CauseRacine.parametrage)
++        self.sorties = (sortie,)
++        self.etats = pl.DataFrame({"cle_ticket": ["D-1"]})
++        self.dates: list[date | None] = []
++
++    def classification(self, palier: int = 2) -> tuple[SortieClassification, ...]:
++        return self.sorties
++
++    def tickets_etats(self, date_arrete: date | None = None) -> pl.DataFrame:
++        self.dates.append(date_arrete)
++        return self.etats
++
++
++class _Contexte:
++    def __init__(self, consultation: _Consultation) -> None:
++        self.consultation = consultation
++        self.date_arrete = DATE_ARRETE
++
++
++def test_arguments_transmis_sortie_inchangee_sans_trace() -> None:
++    consultation = _Consultation()
++    attendue = pl.DataFrame({"x": [1]})
++    recus: list[tuple[object, ...]] = []
++
++    def repartir(*arguments: object) -> pl.DataFrame:
++        recus.append(arguments)
++        return attendue
++
++    etape: PortEtape = EtapeRepartitionCauses(repartir)
++    ctx = cast("ContextePassage[Consultation]", _Contexte(consultation))
++    resultat = etape.executer(ctx)
++
++    assert recus == [(consultation.sorties, consultation.etats, DATE_ARRETE)]
++    assert consultation.dates == [DATE_ARRETE]
++    assert resultat.statut is StatutEtape.reussie
++    assert list(resultat.sorties) == ["repartition_causes"]
++    assert resultat.sorties["repartition_causes"] is attendue
++    assert not resultat.traces
+diff --git a/tests/unit/test_composition_llm.py b/tests/unit/test_composition_llm.py
+index 59906a1..a36a8f1 100644
+--- a/tests/unit/test_composition_llm.py
++++ b/tests/unit/test_composition_llm.py
+@@ -1,11 +1,15 @@
+ """Composition : `FournisseurLLM` choisi par `config/llm.yaml`, sans modification de code (H-23)."""
+ 
+ from pathlib import Path
++from typing import Any
+ 
+ import pytest
+ 
+-from usine.composition import construire_fournisseur
++from usine import composition
++from usine.adaptateurs import llm
++from usine.composition import construire_fournisseur, construire_fournisseurs_par_tache
+ from usine.contrats.erreurs import UsineErreur
++from usine.contrats.llm import ParametresAppel, ReponseClassification, Tache
+ from usine.ports import FournisseurLLM
+ 
+ 
+@@ -49,3 +53,74 @@ def test_configuration_du_depot_valide(monkeypatch: pytest.MonkeyPatch) -> None:
+     monkeypatch.setenv("ANTHROPIC_API_KEY", "cle-de-test")
+     racine = Path(__file__).resolve().parents[2]
+     assert construire_fournisseur(racine).version_modele == "anthropic:claude-sonnet-5-5"
++
++
++def _ajouter_modeles(racine: Path, modeles: str) -> Path:
++    chemin = racine / "config" / "llm.yaml"
++    texte = chemin.read_text(encoding="utf-8")
++    chemin.write_text(f"{texte}modeles_par_tache: {modeles}\n", encoding="utf-8")
++    return racine
++
++
++@pytest.mark.parametrize("modeles", [None, "{}", "{classification: claude-sonnet-5-5}"])
++def test_par_tache_vide_sans_cle_exigee(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, modeles: str | None
++) -> None:
++    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
++    racine = _racine(tmp_path, "anthropic", "claude-sonnet-5-5")
++    if modeles is not None:
++        _ajouter_modeles(racine, modeles)
++    assert dict(construire_fournisseurs_par_tache(racine)) == {}
++
++
++def test_par_tache_une_instance_par_modele(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv("ANTHROPIC_API_KEY", "cle-de-test")
++    racine = _ajouter_modeles(
++        _racine(tmp_path, "anthropic", "claude-sonnet-5-5"),
++        "{classification: claude-haiku-4-5, narration: claude-haiku-4-5,"
++        " explication: claude-sonnet-5-5, agent: claude-opus-5-5}",
++    )
++    fournisseurs = construire_fournisseurs_par_tache(racine)
++    assert {t: f.version_modele for t, f in fournisseurs.items()} == {
++        Tache.classification: "anthropic:claude-haiku-4-5",
++        Tache.narration: "anthropic:claude-haiku-4-5",
++        Tache.agent: "anthropic:claude-opus-5-5",
++    }
++    assert fournisseurs[Tache.classification] is fournisseurs[Tache.narration]
++    composition._fermer_fournisseurs(list(fournisseurs.values()))
++
++
++def test_par_tache_sans_cle_ni_llm_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
++    with pytest.raises(UsineErreur, match=r"llm\.yaml"):
++        construire_fournisseurs_par_tache(tmp_path)
++    racine = _ajouter_modeles(
++        _racine(tmp_path, "anthropic", "claude-sonnet-5-5"), "{classification: claude-haiku-4-5}"
++    )
++    with pytest.raises(UsineErreur, match="ANTHROPIC_API_KEY"):
++        construire_fournisseurs_par_tache(racine)
++
++
++def test_par_tache_modele_hors_registre_ferme_les_precedents(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """Le constructeur réel est espionné pour observer la fermeture."""
++    monkeypatch.setenv("ANTHROPIC_API_KEY", "cle-de-test")
++    racine = _ajouter_modeles(
++        _racine(tmp_path, "anthropic", "claude-sonnet-5-5"),
++        "{classification: claude-haiku-4-5, narration: modele-inconnu}",
++    )
++    construits: list[llm.FournisseurPydanticAI] = []
++    reel = llm.construire_fournisseur_llm
++
++    def espion(*args: Any, **kwargs: Any) -> llm.FournisseurPydanticAI:
++        construits.append(reel(*args, **kwargs))
++        return construits[-1]
++
++    monkeypatch.setattr(llm, "construire_fournisseur_llm", espion)
++    with pytest.raises(UsineErreur, match="modele-inconnu"):
++        construire_fournisseurs_par_tache(racine)
++    assert [f.version_modele for f in construits] == ["anthropic:claude-haiku-4-5"]
++    parametres = ParametresAppel(tache=Tache.classification, max_jetons_sortie=16)
++    with pytest.raises(UsineErreur, match="adaptateur fermé"):
++        construits[0].generer_structure("texte", ReponseClassification, parametres)

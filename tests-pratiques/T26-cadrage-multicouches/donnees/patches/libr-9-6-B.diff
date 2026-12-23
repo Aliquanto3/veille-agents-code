@@ -1,0 +1,1238 @@
+diff --git a/docs/guide-testeur.md b/docs/guide-testeur.md
+index 8b2d252..8bc07b4 100644
+--- a/docs/guide-testeur.md
++++ b/docs/guide-testeur.md
+@@ -28,6 +28,7 @@ Sur ce parcours, le profil `test` remplace le LLM par un Faux LLM et l'embedder
+ | 3 | `uv run wl run experiments/mini-test.yaml` | Validation, préflight, puis exécution sur le Mini-corpus fictif (20 documents). Compter 5 à 10 min (8 min 44 mesurées le 23/10 sur un poste chargé). |
+ | 4 | Ouvrir `.wl/runs/<run_id>/report/report.md` (+ CSV `costs`, `pairs`, `pareto`, `retrieval`) | Scores, coûts, énergie, latence et comparaisons appariées. Les coûts fictifs doivent être distingués du coût réel. |
+ | 5 | Interrompre un run (Ctrl+C), puis `uv run wl run experiments/mini-test.yaml --reprendre <run_id>` | La reprise repart de l'état enregistré au lieu de tout recommencer |
++| 5 bis | Copier `mini-test.yaml`, n'y changer que `judges`, puis `uv run wl rejuger <run_id> <copie.yaml>` | Nouvelle Exécution : mêmes Réponses, nouveaux verdicts, coûts de génération marqués « copiés de <run_id> » |
+ | 6 | `uv run wl rapport .wl/runs/<run_id>` | Régénère le Rapport à partir des seuls fichiers de l'Exécution |
+ | 7 | Casser volontairement une Expérience (copie de `mini-test.yaml` avec une architecture inconnue, un champ manquant ou un chemin faux) | Erreur claire avant l'exécution, sans trace Python illisible |
+ | 8 | `uv run pytest -q` (facultatif, long) | Suite de tests verte |
+diff --git a/src/wavelibrarian/cli.py b/src/wavelibrarian/cli.py
+index a909c3b..5b8e8db 100644
+--- a/src/wavelibrarian/cli.py
++++ b/src/wavelibrarian/cli.py
+@@ -12,7 +12,8 @@ import typer
+ from wavelibrarian import registry
+ from wavelibrarian.config.catalog import load_catalog
+ from wavelibrarian.config.defaults import load_profile
+-from wavelibrarian.config.validate import validate_file
++from wavelibrarian.config.experiment import ResolvedExperiment
++from wavelibrarian.config.validate import ValidationResult, validate_file
+ from wavelibrarian.core.bilan import decrire_cause
+ from wavelibrarian.core.errors import (
+     BudgetExceeded,
+@@ -36,8 +37,17 @@ from wavelibrarian.report.paquet import exporter_paquet
+ from wavelibrarian.runner import installer as installation
+ from wavelibrarian.runner.calibrer import calibrer as calibration
+ from wavelibrarian.runner.context import Context
+-from wavelibrarian.runner.execute import load_questions, run_experiment, verifier_paliers
+-from wavelibrarian.runner.resume import deja_terminee, verifier_reprise
++from wavelibrarian.runner.execute import (
++    FrozenQuestions,
++    RunOutcome,
++    load_questions,
++    panels_de,
++    run_experiment,
++    verifier_paliers,
++)
++from wavelibrarian.runner.rejuger import controler as controler_rejugement
++from wavelibrarian.runner.rejuger import rejuger as rejugement
++from wavelibrarian.runner.resume import deja_terminee, lire_manifeste, verifier_reprise
+ from wavelibrarian.runner.rundir import RUN_ID
+ 
+ app = typer.Typer(
+@@ -110,32 +120,129 @@ def run(
+     `--tolerer-erreurs`), 2 configuration invalide (Jeu non Gelé ou modifié compris, reprise
+     d'une Expérience différente), 3 plafond atteint, 4 préflight échoué.
+     """
+-    try:
+-        resultat = validate_file(experience)
+-    except ValidationFailed as echec:
+-        typer.echo(f"Expérience invalide : {len(echec.errors)} erreur(s).", err=True)
+-        for e in echec.errors:
+-            typer.echo(f"  - {e.path} : {e.message}", err=True)
+-        raise typer.Exit(2) from echec
+-    typer.echo("Validation réussie.")
++    resultat = _valider(experience)
+     wl_home = Path(os.environ.get("WL_HOME") or ".wl")
+     termine = False
++    juges: set[str] | None = None  # reprise d'un rejugement : seuls les Juges au préflight
+     try:  # Gel vérifié à la validation, avant le préflight et tout appel (AD-11, AD-15)
+         questions = load_questions(resultat.resolved)
+         verifier_paliers(resultat.resolved, questions)  # Palier non déclaré : code 2
+         if reprendre is not None:  # Expérience ou Gel différents de l'Exécution : code 2
+             verifier_reprise(resultat.resolved, wl_home, reprendre, questions.freeze_sha256)
+             termine = deja_terminee(wl_home, reprendre)
++            if "rejudged_from" in lire_manifeste(wl_home, reprendre):
++                juges = _juges_du_panel(resultat.resolved)
+     except ConfigError as erreur:
+         typer.echo(f"Configuration invalide : {erreur}", err=True)
+         raise typer.Exit(2) from erreur
+     if reprendre is not None and termine:  # reprise idempotente d'un run de nuit
+         typer.echo(f"Exécution {reprendre} déjà terminée : rien à reprendre.")
+         raise typer.Exit(0)
+-    modeles = {m for c in resultat.resolved.configurations for m in c.models}
+-    modeles |= set(resultat.resolved.judges.pool or ())
+-    if resultat.resolved.judges.calibration_judge is not None:
+-        modeles.add(resultat.resolved.judges.calibration_judge)
++    if juges is None:
++        modeles = {m for c in resultat.resolved.configurations for m in c.models}
++        modeles |= set(resultat.resolved.judges.pool or ())
++        if resultat.resolved.judges.calibration_judge is not None:
++            modeles.add(resultat.resolved.judges.calibration_judge)
++    else:
++        modeles = juges  # aucun modèle de génération, ni appelé ni contrôlé
++    _preflight(modeles, resultat)
++    try:
++        issue = run_experiment(resultat.resolved, questions, wl_home=wl_home, reprendre=reprendre)
++    except ConfigError as erreur:
++        typer.echo(f"Configuration invalide : {erreur}", err=True)
++        raise typer.Exit(2) from erreur
++    except WlError as erreur:  # dont « Exécution <run_id> en cours » (run.lock)
++        typer.echo(f"Erreur : {erreur}", err=True)
++        raise typer.Exit(1) from erreur
++    _conclure(issue, experience, resultat, wl_home, tolerer_erreurs)
++
++
++@app.command("rejuger")
++def rejuger(
++    run_id: Annotated[str, typer.Argument(help="Exécution terminée dont copier les Réponses.")],
++    experience: Annotated[
++        Path,
++        typer.Argument(
++            help="Expérience du rejugement : seuls judges, budget et max_error_rate peuvent "
++            "différer de la source."
++        ),
++    ],
++    tolerer_erreurs: Annotated[
++        bool,
++        typer.Option(
++            "--tolerer-erreurs",
++            help="Sort en code 0 pour une Exécution `completed_with_errors`, sauf si aucune "
++            "Réponse n'est valide : code 1.",
++        ),
++    ] = False,
++) -> None:
++    """Rejuge les Réponses d'une Exécution terminée, sans les régénérer.
++
++    Une nouvelle Exécution copie les Réponses et les traces de génération, puis rejoue le
++    jugement et le Rapport. Reprise : `wl run <experience> --reprendre <nouveau run_id>`.
++
++    Codes de sortie : 0 succès, 1 erreur (dont `completed_with_errors` sauf
++    `--tolerer-erreurs`), 2 configuration invalide (source inconnue ou non terminée, Expérience
++    différente, aucune Question commune), 3 plafond atteint, 4 préflight échoué.
++    """
++    resultat = _valider(experience)
++    wl_home = Path(os.environ.get("WL_HOME") or ".wl")
++    try:
++        questions = load_questions(resultat.resolved)
++        verifier_paliers(resultat.resolved, questions)
++        controle = controler_rejugement(
++            resultat.resolved, questions, wl_home=wl_home, source=run_id
++        )
++        juges = _juges_du_panel(resultat.resolved)  # Panel inadmissible : code 2
++    except ConfigError as erreur:
++        typer.echo(f"Configuration invalide : {erreur}", err=True)
++        raise typer.Exit(2) from erreur
++    if controle.ecartees:
++        liste = ", ".join(controle.ecartees)
++        typer.echo(f"Questions de la source écartées (non posées) : {liste}")
++    if controle.sans_reponse:
++        liste = ", ".join(controle.sans_reponse)
++        typer.echo(f"Attention : Questions sans Réponse dans la source : {liste}", err=True)
++    _preflight(juges, resultat)
++    _executer_rejugement(resultat, experience, questions, wl_home, run_id, tolerer_erreurs)
++
++
++def _executer_rejugement(
++    resultat: ValidationResult,
++    experience: Path,
++    questions: FrozenQuestions,
++    wl_home: Path,
++    source: str,
++    tolerer_erreurs: bool,
++) -> None:
++    try:
++        issue = rejugement(resultat.resolved, questions, wl_home=wl_home, source=source)
++    except ConfigError as erreur:
++        typer.echo(f"Configuration invalide : {erreur}", err=True)
++        raise typer.Exit(2) from erreur
++    except WlError as erreur:
++        typer.echo(f"Erreur : {erreur}", err=True)
++        raise typer.Exit(1) from erreur
++    _conclure(issue, experience, resultat, wl_home, tolerer_erreurs)
++
++
++def _valider(experience: Path) -> ValidationResult:
++    try:
++        resultat = validate_file(experience)
++    except ValidationFailed as echec:
++        typer.echo(f"Expérience invalide : {len(echec.errors)} erreur(s).", err=True)
++        for e in echec.errors:
++            typer.echo(f"  - {e.path} : {e.message}", err=True)
++        raise typer.Exit(2) from echec
++    typer.echo("Validation réussie.")
++    return resultat
++
++
++def _juges_du_panel(experience: ResolvedExperiment) -> set[str]:
++    return {m for membres in panels_de(experience).values() for m in membres}
++
++
++def _preflight(modeles: set[str], resultat: ValidationResult) -> None:
+     verdict = preflight(modeles, resultat.catalog, resultat.resolved.profile_settings)
+     if not verdict.ok:
+         typer.echo(
+@@ -145,14 +252,16 @@ def run(
+             typer.echo(f"  - {e}", err=True)
+         raise typer.Exit(4)
+     typer.echo("Préflight réussi.")
+-    try:
+-        issue = run_experiment(resultat.resolved, questions, wl_home=wl_home, reprendre=reprendre)
+-    except ConfigError as erreur:
+-        typer.echo(f"Configuration invalide : {erreur}", err=True)
+-        raise typer.Exit(2) from erreur
+-    except WlError as erreur:  # dont « Exécution <run_id> en cours » (run.lock)
+-        typer.echo(f"Erreur : {erreur}", err=True)
+-        raise typer.Exit(1) from erreur
++
++
++def _conclure(
++    issue: RunOutcome,
++    experience: Path,
++    resultat: ValidationResult,
++    wl_home: Path,
++    tolerer_erreurs: bool,
++) -> None:
++    """Fin commune de `run` et `rejuger` : Rapport, causes et code de sortie."""
+     typer.echo(
+         f"Exécution {issue.run_id} : {issue.status}, {issue.n_answers} Réponse(s) "
+         f"dans {issue.run_dir}"
+diff --git a/src/wavelibrarian/report/generer.py b/src/wavelibrarian/report/generer.py
+index 8a6be51..40f3d2c 100644
+--- a/src/wavelibrarian/report/generer.py
++++ b/src/wavelibrarian/report/generer.py
+@@ -144,6 +144,13 @@ def _bandeau(ex: Execution) -> list[str]:
+     statut = ex.manifeste.get("status", "inconnu")
+     if statut == "completed":
+         return []
++    rejugement = "rejudged_from" in ex.manifeste  # story 9.6 : aucune Question n'est reposée
++    if statut == "budget_exceeded" and rejugement:
++        return [
++            "> **Exécution arrêtée au plafond de dépense : résultats partiels.** Des verdicts "
++            "manquent ; `wl run --reprendre` les demande.",
++            "",
++        ]
+     if statut == "budget_exceeded":
+         return [
+             "> **Exécution arrêtée au plafond de dépense : résultats partiels.** Les Questions "
+@@ -156,10 +163,16 @@ def _bandeau(ex: Execution) -> list[str]:
+         reprises = ex.manifeste.get("resumptions") or [{}]
+         seuil = reprises[-1].get("max_error_rate", ex.experience.max_error_rate)
+         causes = ex.manifeste.get("causes") or []
++        reprise = (
++            "`wl run --reprendre` rejuge les Critères sans verdict ; les Réponses copiées sont "
++            "conservées."
++            if rejugement
++            else "`wl run --reprendre` repose les Questions en `error` et rejuge les Critères sans "
++            "verdict."
++        )
+         return [
+             "> **Exécution terminée avec erreurs (`completed_with_errors`) : résultats à ne pas "
+-            "prendre pour un résultat complet.** `wl run --reprendre` repose les Questions en "
+-            "`error` et rejuge les Critères sans verdict.",
++            f"prendre pour un résultat complet.** {reprise}",
+             ">",
+             *(f"> - {decrire_cause(c, seuil)}" for c in causes),
+             "",
+@@ -191,6 +204,15 @@ def _entete(ex: Execution) -> list[str]:
+         f"- Conditions : {', '.join(f'`{c}`' for c in e.conditions)}.",
+         "",
+     ]
++    source = m.get("rejudged_from")
++    if source:
++        ecartees = ", ".join(f"`{q}`" for q in m.get("dropped_questions", ())) or "aucune"
++        lignes += [
++            f"- Rejugement de l'Exécution `{source}` : Réponses, Passages, traces de génération "
++            "et mesures copiés ; seuls les Juges et les Critères automatiques sont recalculés.",
++            f"- Questions de la source écartées (non posées) : {ecartees}.",
++            "",
++        ]
+     return lignes
+ 
+ 
+@@ -531,7 +553,12 @@ def _non_notees(ex: Execution, res: Resultats) -> list[str]:
+         "## Réponses non notées",
+         "",
+         "Seules les Réponses `ok` sont notées. `non jugées` : Réponses `ok` auxquelles manque un "
+-        "verdict de Panel (Juge en échec), reprises par `wl run --reprendre`."
++        "verdict de Panel (Juge en échec), "
++        + (
++            "dont le verdict est redemandé par `wl run --reprendre`."
++            if "rejudged_from" in ex.manifeste
++            else "reprises par `wl run --reprendre`."
++        )
+         + (f" Le manifeste en compte {manifeste}." if manifeste else ""),
+         "",
+         *_table(
+diff --git a/src/wavelibrarian/report/section_couts.py b/src/wavelibrarian/report/section_couts.py
+index bafc89b..b683943 100644
+--- a/src/wavelibrarian/report/section_couts.py
++++ b/src/wavelibrarian/report/section_couts.py
+@@ -78,6 +78,16 @@ def _parametres(ex: Execution, couts: Couts) -> list[str]:
+         "d'estimation) restent dans deux colonnes, jamais additionnées : leurs périmètres "
+         "ne se comparent pas. Le CO2e suit la même séparation.",
+     ]
++    source = ex.manifeste.get("rejudged_from")
++    if source:  # rejugement (story 9.6) : les sommes ci-dessus ne sont pas sa dépense
++        generation = [x for x in couts.lignes if x.cle[4] in POSTES_CONFIGURATION]
++        reel = sum((x.api_real for x in generation), Decimal(0))
++        fictif = sum((x.fake for x in generation), Decimal(0))
++        lignes.append(
++            f"- **Rejugement** : ces sommes comprennent les coûts de génération copiés de {source} "
++            f"({_eur(reel)} € réels, {_eur(fictif)} € fictifs), déjà comptés dans son Rapport ; "
++            "seul le poste `judging` est dépensé par cette Exécution."
++        )
+     if any(x.architecture == "cag" for x in ex.experience.configurations):
+         lignes.append(
+             "- Le préchargement du contexte de `cag` est facturé à chaque Exécution au Poste "
+@@ -155,6 +165,11 @@ def section_couts(ex: Execution, couts: Couts) -> list[str]:
+         ]
+         for x in couts.latences
+     ]  # fmt: skip
++    source = ex.manifeste.get("rejudged_from")  # rejugement (story 9.6)
++
++    def mention(texte: str) -> list[str]:
++        return [texte, ""] if source else []
++
+     return [
+         "## Coûts, énergie et latence",
+         "",
+@@ -165,6 +180,7 @@ def section_couts(ex: Execution, couts: Couts) -> list[str]:
+         "Indexation + mise à jour + requête, possession comprise ; `judging` et `evalset` sont "
+         "hors coût d'une Configuration.",
+         "",
++        *mention(f"Coûts par Configuration copiés de {source}."),
+         *_table(
+             [
+                 "Configuration",
+@@ -181,9 +197,11 @@ def section_couts(ex: Execution, couts: Couts) -> list[str]:
+         ),
+         "### Coûts et énergie par Poste",
+         "",
++        *mention(f"Coûts et énergie de génération copiés de {source}."),
+         *_table(ENTETE_POSTES, [_ligne_poste(x) for x in cfg]),
+         "### Postes hors Configuration (`judging`, `evalset`)",
+         "",
++        *mention("Le poste `judging` est celui du rejugement."),
+         *(_table(ENTETE_POSTES, [_ligne_poste(x) for x in a_part]) if a_part else ["Aucun.", ""]),
+         "### Latence, débit et coût par requête",
+         "",
+@@ -191,6 +209,7 @@ def section_couts(ex: Execution, couts: Couts) -> list[str]:
+         "durée murale de la phase query ; coût par requête = Poste `query` (appels des Réponses "
+         "en échec compris) ÷ Réponses `ok`.",
+         "",
++        *mention(f"Latence, débit et coût par requête copiés de {source}."),
+         *_table(ENTETE_LATENCE, lat),
+         *_points_morts(couts),
+     ]
+diff --git a/src/wavelibrarian/runner/copie.py b/src/wavelibrarian/runner/copie.py
+new file mode 100644
+index 0000000..9332e4e
+--- /dev/null
++++ b/src/wavelibrarian/runner/copie.py
+@@ -0,0 +1,67 @@
++"""Copie d'une Exécution source vers son rejugement (`wl rejuger`, story 9.6).
++
++Les lignes sont copiées en octets bruts (fins de ligne comprises). Chaque fichier passe par un
++temporaire puis `replace`, `answers.jsonl` en dernier : sa présence prouve que la copie est
++complète. Ni `verdicts.jsonl`, ni `panel.jsonl`, ni `calibration*`, ni `report/` ne sont copiés.
++"""
++
++import json
++from collections.abc import Collection, Iterator
++from pathlib import Path
++from typing import Any
++
++from wavelibrarian.runner.rundir import read_answers
++
++_JSON = ("corpus_profile.json", "applicability.json", "wiki_fidelity.json")
++
++
++def questions_source(source: Path) -> set[str]:
++    """Questions auxquelles l'Exécution source a une Réponse."""
++    return {a.question_id for a in read_answers(source).values()}
++
++
++def _lignes(chemin: Path) -> Iterator[tuple[bytes, dict[str, Any]]]:
++    """Lignes brutes (sans le `\\n`) et leur objet ; la ligne tronquée d'un arrêt brutal est
++    ignorée, comme à la lecture (`core/jsonl.py`)."""
++    if not chemin.is_file():
++        return
++    for ligne in chemin.read_bytes().split(b"\n"):
++        if not ligne.strip():
++            continue
++        try:
++            objet = json.loads(ligne)
++        except ValueError:
++            continue
++        if isinstance(objet, dict):
++            yield ligne, objet
++
++
++def _ecrire(chemin: Path, contenu: bytes) -> None:
++    tmp = chemin.with_name(chemin.name + ".tmp")
++    tmp.write_bytes(contenu)
++    tmp.replace(chemin)
++
++
++def copie_faite(dossier: Path) -> bool:
++    return (dossier / "answers.jsonl").is_file()
++
++
++def copier(source: Path, dossier: Path, retenues: Collection[str]) -> None:
++    """Copie depuis `source` les Réponses et les traces de génération des Questions `retenues`."""
++    for nom in _JSON:
++        if (source / nom).is_file():
++            _ecrire(dossier / nom, (source / nom).read_bytes())
++    traces = [
++        ligne
++        for ligne, span in _lignes(source / "traces.jsonl")
++        if span.get("wl.post") in ("indexing", "update")
++        or (span.get("wl.post") == "query" and span.get("wl.question_id") in retenues)
++    ]
++    _ecrire(dossier / "traces.jsonl", b"".join(ligne + b"\n" for ligne in traces))
++    reponses: dict[str, tuple[bytes, str]] = {}  # la dernière ligne d'une clé fait foi
++    for ligne, objet in _lignes(source / "answers.jsonl"):
++        reponses[objet["answer_id"]] = (ligne, objet["question_id"])
++    _ecrire(
++        dossier / "answers.jsonl",
++        b"".join(ligne + b"\n" for ligne, question in reponses.values() if question in retenues),
++    )
+diff --git a/src/wavelibrarian/runner/execute.py b/src/wavelibrarian/runner/execute.py
+index 043109c..465cf8b 100644
+--- a/src/wavelibrarian/runner/execute.py
++++ b/src/wavelibrarian/runner/execute.py
+@@ -50,11 +50,14 @@ from wavelibrarian.measure.tracing import temps_propre
+ from wavelibrarian.ports.architecture import Applicability, ArchitectureBase, CorpusChange
+ from wavelibrarian.ports.components import ComponentSpec
+ from wavelibrarian.runner.context import Context
++from wavelibrarian.runner.copie import copie_faite, copier, questions_source
+ from wavelibrarian.runner.index_cache import IndexCache, index_key
+ from wavelibrarian.runner.resume import (
+     cles_tracees,
+     deja_terminee,
++    dossier_de,
+     empreintes_entrees,
++    lire_manifeste,
+     verifier_reprise,
+ )
+ from wavelibrarian.runner.rundir import (
+@@ -879,6 +882,7 @@ def run_experiment(
+     run_id: str | None = None,
+     providers: Providers | None = None,
+     reprendre: str | None = None,
++    rejuger_de: str | None = None,
+ ) -> RunOutcome:
+     """Exécute une Expérience validée dont le Jeu est vérifié (`load_questions`).
+ 
+@@ -887,6 +891,8 @@ def run_experiment(
+     scénarisé des tests ; sinon les adaptateurs du Catalogue (`build_providers`, `fake` compris).
+     `reprendre` : `run_id` d'une Exécution à reprendre (story 4.8) ; `ConfigError` (code 2) si
+     elle est introuvable, terminée, ou si l'Expérience ou le Gel diffèrent (plafonds exceptés).
++    `rejuger_de` : `run_id` dont copier les Réponses et les traces (`runner/rejuger.py`, qui fait
++    les contrôles) ; seul le jugement est alors exécuté, comme à la reprise d'un rejugement.
+     """
+     verifier_paliers(experience, questions)
+     corpus = declare(Path(experience.corpus))
+@@ -912,12 +918,27 @@ def run_experiment(
+     with Context.from_experiment(
+         experience, wl_home=wl_home, run_id=run_id, providers=providers, execution=True
+     ) as ctx:
++        posees = {q.id for q in questions.questions}
++        ecartees: list[str] | None = None
++        sans_reponse: list[str] = []
++        if rejuger_de is not None:
++            anciennes = questions_source(dossier_de(wl_home, rejuger_de, champ="rejuger"))
++            ecartees = sorted(anciennes - posees)
++            sans_reponse = sorted(posees - anciennes)
+         if reprendre is None:
+             dossier = create_run_dir(
+-                wl_home, run_id, experience, freeze_sha256=questions.freeze_sha256, inputs=entrees
++                wl_home,
++                run_id,
++                experience,
++                freeze_sha256=questions.freeze_sha256,
++                inputs=entrees,
++                rejudged_from=rejuger_de,
++                dropped_questions=ecartees,
+             )
+         else:
+             dossier = wl_home / "runs" / run_id
++            origine = lire_manifeste(wl_home, run_id).get("rejudged_from")
++            rejuger_de = None if origine is None else str(origine)
+             reopen_run_dir(dossier, experience.budget, experience.max_error_rate)
+         handler: logging.Handler | None = None
+         paquet = logging.getLogger("wavelibrarian")
+@@ -928,23 +949,41 @@ def run_experiment(
+                 paquet.setLevel(logging.INFO)
+             log.info("Exécution %s : %d Questions posées", run_id, len(questions.questions))
+             runner = _Runner(ctx, dossier, corpus, questions.questions, experience.tier, scenario)
+-            if reprendre is not None:
+-                runner.reprendre()
+-                log.info("Exécution %s reprise : %d clés déjà traitées", run_id, len(runner.faits))
+-            _, profil = runner.preparer(experience.configurations[0].parser.name)
+-            runner.ecrire_profil(profil)
+             statut: RunStatus = "completed"
+-            try:
+-                with JsonlWriter(dossier, "answers.jsonl") as writer:
+-                    try:
+-                        for conf in experience.configurations:
+-                            runner.configuration(writer, conf, experience)
+-                    except BudgetExceeded as erreur:  # arrêt propre ; reprise : --reprendre
+-                        log.warning("Plafond atteint : %s", erreur)
+-                        statut = "budget_exceeded"
+-                        runner.marquer_budget_exceeded(writer, experience)
+-            finally:
+-                runner.ecrire_applicabilite()
++            if rejuger_de is not None:  # rejugement (story 9.6) : rien n'est généré
++                log.info("Rejugement de l'Exécution %s", rejuger_de)
++                if ecartees:
++                    liste = ", ".join(ecartees)
++                    log.warning("Questions de la source écartées (non posées) : %s", liste)
++                if sans_reponse:
++                    liste = ", ".join(sans_reponse)
++                    log.warning("Questions sans Réponse dans la source : %s", liste)
++                # Jamais `_cellule` ici : `answer_id` porte le run_id de la source, tout serait
++                # régénéré.
++                if not copie_faite(dossier):
++                    source = dossier_de(wl_home, rejuger_de, champ="rejuger")
++                    if not copie_faite(source):
++                        raise ConfigError("rejuger", f"Réponses de {rejuger_de} introuvables")
++                    copier(source, dossier, posees)
++            else:
++                if reprendre is not None:
++                    runner.reprendre()
++                    log.info(
++                        "Exécution %s reprise : %d clés déjà traitées", run_id, len(runner.faits)
++                    )
++                _, profil = runner.preparer(experience.configurations[0].parser.name)
++                runner.ecrire_profil(profil)
++                try:
++                    with JsonlWriter(dossier, "answers.jsonl") as writer:
++                        try:
++                            for conf in experience.configurations:
++                                runner.configuration(writer, conf, experience)
++                        except BudgetExceeded as erreur:  # arrêt propre ; reprise : --reprendre
++                            log.warning("Plafond atteint : %s", erreur)
++                            statut = "budget_exceeded"
++                            runner.marquer_budget_exceeded(writer, experience)
++                finally:
++                    runner.ecrire_applicabilite()
+             if statut == "completed":  # jugement après toutes les Réponses (AD-11)
+                 try:
+                     runner.juger(experience, panels)
+diff --git a/src/wavelibrarian/runner/rejuger.py b/src/wavelibrarian/runner/rejuger.py
+new file mode 100644
+index 0000000..77c1999
+--- /dev/null
++++ b/src/wavelibrarian/runner/rejuger.py
+@@ -0,0 +1,137 @@
++"""Rejugement d'une Exécution terminée (`wl rejuger`, story 9.6).
++
++Les contrôles précèdent tout appel et toute écriture (code 2). L'Exécution elle-même est celle de
++`run_experiment` (`rejuger_de`) : Réponses et traces copiées, puis jugement seul.
++"""
++
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
++
++from wavelibrarian.config.experiment import ResolvedExperiment
++from wavelibrarian.core.errors import ConfigError
++from wavelibrarian.corpus.declare import declare
++from wavelibrarian.llm.gateway import Providers
++from wavelibrarian.runner.copie import questions_source
++from wavelibrarian.runner.execute import FrozenQuestions, RunOutcome, run_experiment
++from wavelibrarian.runner.resume import (
++    charger_resolue,
++    dossier_de,
++    empreintes_entrees,
++    lire_manifeste,
++)
++from wavelibrarian.runner.rundir import resolve_parsers
++
++# Champs libres (`judges`, `budget`, `max_error_rate`) ou sans effet sur ce qui est copié : le
++# chemin du Jeu et le Catalogue (le Catalogue livré évolue d'une version à l'autre).
++_IGNORES = {
++    "judges", "budget", "max_error_rate", "questions", "catalog", "catalog_date",
++    "models_frozen_at", "configurations",
++}  # fmt: skip
++_TERMINEES = ("completed", "completed_with_errors")
++# Contenu comparé par empreinte : (champ de l'Expérience, clé de `inputs`).
++_CONTENUS = (("corpus", "corpus_fingerprint"), ("scenario", "scenario_fingerprint"))
++
++
++@dataclass(frozen=True)
++class Controle:
++    ecartees: tuple[str, ...]  # Questions de la source hors des Questions posées
++    sans_reponse: tuple[str, ...]  # Questions posées sans Réponse dans la source
++
++
++def _ecarts(chemin: str, a: Any, b: Any) -> list[str]:
++    if isinstance(a, dict) and isinstance(b, dict):
++        return [
++            e
++            for cle in sorted(set(a) | set(b))
++            for e in _ecarts(f"{chemin}.{cle}", a.get(cle), b.get(cle))
++        ]
++    return [] if a == b else [f"{chemin} : {a!r} dans la source, {b!r} demandé"]
++
++
++def differences(
++    source: ResolvedExperiment,
++    demandee: ResolvedExperiment,
++    entrees_source: dict[str, str] | None = None,
++    entrees_demandees: dict[str, str] | None = None,
++) -> list[str]:
++    """Un libellé par écart qui interdit de rejuger, avec le chemin du champ. Les deux Expériences
++    ont leurs parsers résolus. Corpus et Scénario se comparent par leurs empreintes (`inputs`),
++    par chemin seulement si elles manquent."""
++    a, b = source.model_dump(mode="json"), demandee.model_dump(mode="json")
++    ignores = set(_IGNORES)
++    sortie: list[str] = []
++    if entrees_source is not None and entrees_demandees is not None:
++        for champ, cle in _CONTENUS:
++            ignores.add(champ)
++            if entrees_source.get(cle) != entrees_demandees.get(cle):
++                sortie.append(f"{champ} : le contenu diffère de celui de la source ({cle})")
++    for forme in (a, b):
++        forme["profile_settings"].pop("defaults", None)
++    for champ in sorted(set(a) - ignores):
++        sortie += _ecarts(champ, a[champ], b[champ])
++    avant = {c["id"]: c for c in a["configurations"]}
++    apres = {c["id"]: c for c in b["configurations"]}
++    for ident in sorted(set(avant) | set(apres)):
++        chemin = f"configurations[{ident}]"
++        if ident not in apres:
++            sortie.append(f"{chemin} : présente dans la source, absente de l'Expérience demandée")
++        elif ident not in avant:
++            sortie.append(f"{chemin} : absente de la source")
++        else:
++            sortie += _ecarts(chemin, avant[ident], apres[ident])
++    if set(avant) == set(apres) and list(avant) != list(apres):
++        sortie.append("configurations : l'ordre diffère de celui de la source")
++    return sortie
++
++
++def controler(
++    experience: ResolvedExperiment, questions: FrozenQuestions, *, wl_home: Path, source: str
++) -> Controle:
++    """Contrôles d'un rejugement, sans verrou ni appel ; `ConfigError` (code 2) sinon."""
++    dossier = dossier_de(wl_home, source, champ="rejuger")
++    manifeste = lire_manifeste(wl_home, source, champ="rejuger")
++    statut = manifeste.get("status")
++    if statut not in _TERMINEES:
++        raise ConfigError(
++            "rejuger", f"Exécution {source} non terminée (statut {statut}) : rien à rejuger"
++        )
++    stockee = charger_resolue(dossier)
++    demandee = resolve_parsers(experience, declare(Path(experience.corpus)))
++    entrees = manifeste.get("inputs")
++    if isinstance(entrees, dict):
++        ecarts = differences(stockee, demandee, entrees, empreintes_entrees(demandee, wl_home))
++    else:
++        ecarts = differences(stockee, demandee)
++    if ecarts:
++        raise ConfigError(
++            "rejuger",
++            f"l'Expérience diffère de celle de l'Exécution {source} (seuls judges, budget et "
++            "max_error_rate peuvent changer) :\n" + "\n".join(f"  - {e}" for e in ecarts),
++        )
++    anciennes = questions_source(dossier)
++    posees = {q.id for q in questions.questions}
++    if not anciennes & posees:
++        raise ConfigError("rejuger", f"aucune Question commune avec l'Exécution {source}")
++    return Controle(tuple(sorted(anciennes - posees)), tuple(sorted(posees - anciennes)))
++
++
++def rejuger(
++    experience: ResolvedExperiment,
++    questions: FrozenQuestions,
++    *,
++    wl_home: Path,
++    source: str,
++    run_id: str | None = None,
++    providers: Providers | None = None,
++) -> RunOutcome:
++    """Nouvelle Exécution qui copie les Réponses de `source` et ne rejoue que le jugement."""
++    controler(experience, questions, wl_home=wl_home, source=source)
++    return run_experiment(
++        experience,
++        questions,
++        wl_home=wl_home,
++        run_id=run_id,
++        providers=providers,
++        rejuger_de=source,
++    )
+diff --git a/src/wavelibrarian/runner/resume.py b/src/wavelibrarian/runner/resume.py
+index 45c953a..cdcb9bd 100644
+--- a/src/wavelibrarian/runner/resume.py
++++ b/src/wavelibrarian/runner/resume.py
+@@ -33,9 +33,9 @@ _ENTREES = {
+ }
+ 
+ 
+-def dossier_de(wl_home: Path, run_id: str) -> Path:
++def dossier_de(wl_home: Path, run_id: str, *, champ: str = "reprendre") -> Path:
+     if not RUN_ID.fullmatch(run_id):  # `--reprendre ../x` : jamais hors de runs/
+-        raise ConfigError("reprendre", f"run_id invalide : {run_id!r} (lettres, chiffres, - et _)")
++        raise ConfigError(champ, f"run_id invalide : {run_id!r} (lettres, chiffres, - et _)")
+     return wl_home / "runs" / run_id
+ 
+ 
+@@ -57,12 +57,12 @@ def empreintes_entrees(experience: ResolvedExperiment, wl_home: Path) -> dict[st
+     return entrees
+ 
+ 
+-def lire_manifeste(wl_home: Path, run_id: str) -> dict[str, object]:
+-    dossier = dossier_de(wl_home, run_id)
++def lire_manifeste(wl_home: Path, run_id: str, *, champ: str = "reprendre") -> dict[str, object]:
++    dossier = dossier_de(wl_home, run_id, champ=champ)
+     try:
+         return json.loads((dossier / "manifest.json").read_text(encoding="utf-8"))
+     except (OSError, ValueError) as exc:
+-        raise ConfigError("reprendre", f"Exécution {run_id} introuvable ou illisible") from exc
++        raise ConfigError(champ, f"Exécution {run_id} introuvable ou illisible") from exc
+ 
+ 
+ def charger_resolue(dossier: Path) -> ResolvedExperiment:
+diff --git a/src/wavelibrarian/runner/rundir.py b/src/wavelibrarian/runner/rundir.py
+index 4a7a991..8ff14e6 100644
+--- a/src/wavelibrarian/runner/rundir.py
++++ b/src/wavelibrarian/runner/rundir.py
+@@ -74,11 +74,14 @@ def create_run_dir(
+     *,
+     freeze_sha256: str,
+     inputs: dict[str, str] | None = None,
++    rejudged_from: str | None = None,
++    dropped_questions: list[str] | None = None,
+ ) -> Path:
+     """Crée `runs/<run_id>/` avec `experiment.resolved.yaml`, `experiment.sha256` et
+     `manifest.json` (`status: running`, empreinte du Gel `freeze_sha256` exigée par §5) ;
+     refuse un dossier `runs/<run_id>/` existant non vide, une empreinte du Gel qui n'est pas un
+-    sha256 hexadécimal, ou une Expérience dont un parser est encore `auto`."""
++    sha256 hexadécimal, ou une Expérience dont un parser est encore `auto`. `rejudged_from` et
++    `dropped_questions` : rejugement seulement (story 9.6)."""
+     if not _RUN_ID.fullmatch(run_id):
+         raise ValueError(f"run_id invalide : {run_id!r} (lettres, chiffres, - et _)")
+     dossier = wl_home / "runs" / run_id
+@@ -101,6 +104,8 @@ def create_run_dir(
+             "experiment_sha256": empreinte,
+             "freeze_sha256": freeze_sha256,
+             **({} if inputs is None else {"inputs": inputs}),
++            **({} if rejudged_from is None else {"rejudged_from": rejudged_from}),
++            **({} if dropped_questions is None else {"dropped_questions": dropped_questions}),
+             "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
+         },
+     )
+diff --git a/tests/unit/runner/test_story_9_6.py b/tests/unit/runner/test_story_9_6.py
+new file mode 100644
+index 0000000..7de10ae
+--- /dev/null
++++ b/tests/unit/runner/test_story_9_6.py
+@@ -0,0 +1,491 @@
++"""Story 9.6 : `wl rejuger` (profil `test`, Faux LLM)."""
++
++import csv
++import json
++import shutil
++from collections.abc import Callable, Sequence
++from decimal import Decimal
++from pathlib import Path
++from typing import Any
++
++import pytest
++import yaml
++from typer.testing import CliRunner
++
++from wavelibrarian.cli import app
++from wavelibrarian.components.judges.llm import LLMJudge
++from wavelibrarian.config.validate import validate_file
++from wavelibrarian.core.errors import BudgetExceeded
++from wavelibrarian.core.types import Criterion
++from wavelibrarian.evalset import io
++from wavelibrarian.evalset.freeze import empreinte, select_questions
++from wavelibrarian.ports.components import JudgeInput
++from wavelibrarian.runner.rejuger import differences
++from wavelibrarian.runner.rundir import read_answers, read_panel, read_verdicts
++
++DEPOT = Path(__file__).resolve().parents[3]
++RACINE = DEPOT / "corpora" / "minicorpus"
++MODELES = DEPOT / "src" / "wavelibrarian" / "defaults" / "models.yaml"
++BM25 = {"id": "bm25", "architecture": "bm25_only"}
++NAIF = {"id": "naif", "architecture": "naive_rag", "params": {"embedder": {"name": "fake"}}}
++ANCIEN = {"fake-llm-c", "fake-llm-b"}  # Panel de la source (réservoir du profil test)
++NOUVEAU = {"fake-llm-d", "fake-llm-b"}
++FAKE_D = (
++    "  - {id: fake-llm-d, provider: fake, family: fake-d, kind: api, modality: llm,\n"
++    "     context_window: 100000, max_output_tokens: 2048, tokenizer: approx,\n"
++    "     prompt_cache: true, pricing: {date: 2026-10-17, currency: USD, per_mtok:\n"
++    '     {input: "1.00", output: "2.00", cache_read: "0.10", cache_write: "1.25"}}}\n'
++)
++
++
++def _experience(tmp_path: Path, nom: str = "source", **champs: Any) -> Path:
++    donnees: dict[str, Any] = {
++        "experiment_id": "exp-9-6",
++        "seed": 42,
++        "profile": "test",
++        "corpus": str(RACINE / "corpus.yaml"),
++        "questions": str(RACINE / "questions.yaml"),
++        "split": "dev",
++        "max_error_rate": 0.2,
++        "retries": {"max_attempts": 1, "backoff_s": 0.0, "max_backoff_s": 0.0},
++        "configurations": [BM25],
++        **champs,
++    }
++    chemin = tmp_path / f"{nom}.yaml"
++    chemin.write_text(yaml.safe_dump(donnees, allow_unicode=True), encoding="utf-8")
++    return chemin
++
++
++def _rejugement(tmp_path: Path, nom: str = "rejuge", **champs: Any) -> Path:
++    """La même Expérience avec un autre Panel (`fake-llm-d`, ajouté au Catalogue)."""
++    catalogue = tmp_path / "models.yaml"
++    catalogue.write_text(
++        MODELES.read_text(encoding="utf-8").rstrip("\n") + "\n" + FAKE_D, encoding="utf-8"
++    )
++    champs = {"catalog": str(catalogue), "judges": {"pool": sorted(NOUVEAU)}, **champs}
++    return _experience(tmp_path, nom, **champs)
++
++
++def _wl(*args: str, code: int = 0) -> Any:
++    res = CliRunner().invoke(app, list(args))
++    assert res.exit_code == code, f"{res.output}\n{res.exception!r}"
++    return res
++
++
++def _runs(wl_home: Path) -> set[Path]:
++    racine = wl_home / "runs"
++    return {d for d in racine.iterdir() if d.is_dir()} if racine.is_dir() else set()
++
++
++def _source(tmp_path: Path, wl_home: Path, **champs: Any) -> Path:
++    _wl("run", str(_experience(tmp_path, **champs)))
++    (dossier,) = _runs(wl_home)
++    return dossier
++
++
++def _nouveau(wl_home: Path, *connus: Path) -> Path:
++    (dossier,) = _runs(wl_home) - set(connus)
++    return dossier
++
++
++def _manifeste(dossier: Path) -> dict[str, Any]:
++    return json.loads((dossier / "manifest.json").read_text(encoding="utf-8"))
++
++
++def _octets(dossier: Path) -> dict[str, bytes]:
++    return {
++        p.relative_to(dossier).as_posix(): p.read_bytes() for p in dossier.rglob("*") if p.is_file()
++    }
++
++
++def _spans(dossier: Path) -> list[dict[str, Any]]:
++    return [json.loads(x) for x in (dossier / "traces.jsonl").read_text("utf-8").splitlines()]
++
++
++def _rapport(dossier: Path) -> str:
++    return (dossier / "report" / "report.md").read_text(encoding="utf-8")
++
++
++def _espion(
++    monkeypatch: pytest.MonkeyPatch, avant: Callable[[int, str], None] | None = None
++) -> list[tuple[str, str]]:
++    """Enregistre chaque appel d'un Juge : (modèle, texte de la Question)."""
++    appels: list[tuple[str, str]] = []
++    reel = LLMJudge.judge
++
++    def juge(self: LLMJudge, item: JudgeInput, criteria: Sequence[Criterion], pass_id: int) -> Any:
++        if avant is not None:
++            avant(len(appels), self.model_id)
++        appels.append((self.model_id, item.question))
++        return reel(self, item, criteria, pass_id)
++
++    monkeypatch.setattr(LLMJudge, "judge", juge)
++    return appels
++
++
++def _jeu_sans(tmp_path: Path, question_id: str) -> Path:
++    """Jeu regelé sans `question_id`."""
++    doc = io.load(RACINE / "questions.yaml")
++    reduit = doc.model_copy(
++        update={"questions": tuple(q for q in doc.questions if q.id != question_id)}
++    )
++    assert doc.freeze is not None
++    gel = doc.freeze.model_copy(update={"sha256": empreinte(reduit)})
++    chemin = tmp_path / f"sans-{question_id}.yaml"
++    io.save(chemin, reduit.model_copy(update={"freeze": gel}))
++    return chemin
++
++
++def _ids_dev() -> list[str]:
++    return sorted(q.id for q in select_questions(io.load(RACINE / "questions.yaml"), "dev"))
++
++
++# --- AC 1 et 2 -----------------------------------------------------------------------------------
++
++
++def test_rejugement_copie_les_reponses_et_ne_change_que_les_verdicts(
++    tmp_path: Path, wl_home: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    source = _source(tmp_path, wl_home)
++    avant = _octets(source)
++    appels = _espion(monkeypatch)
++
++    res = _wl("rejuger", source.name, str(_rejugement(tmp_path)))
++    neuf = _nouveau(wl_home, source)
++
++    assert _octets(source) == avant
++    manifeste = _manifeste(neuf)
++    assert manifeste["rejudged_from"] == source.name
++    assert manifeste["dropped_questions"] == []
++    assert manifeste["status"] == "completed"
++    assert manifeste["freeze_sha256"] == _manifeste(source)["freeze_sha256"]
++    assert manifeste["inputs"]["corpus_fingerprint"]
++    assert "rejudged_from" not in _manifeste(source)
++    assert "Rapport écrit dans" in res.output
++
++    assert (neuf / "answers.jsonl").read_bytes() == (source / "answers.jsonl").read_bytes()
++    assert {m for _, m, _, _ in read_verdicts(neuf)} == NOUVEAU | {"auto"}
++    assert {m for _, m, _, _ in read_verdicts(source)} == ANCIEN | {"auto"}
++    assert len(appels) == 2 * len(_ids_dev())
++
++    spans = _spans(neuf)
++    copies = [s for s in spans if s["wl.post"] != "judging"]
++    assert copies == [s for s in _spans(source) if s["wl.post"] != "judging"]
++    nouveaux = [s for s in spans if s["wl.post"] == "judging"]
++    assert len(nouveaux) == len(appels)
++    assert {s["wl.run_id"] for s in nouveaux} == {neuf.name}
++
++    rapport = _rapport(neuf)
++    assert f"Rejugement de l'Exécution `{source.name}`" in rapport
++    assert f"Coûts par Configuration copiés de {source.name}." in rapport
++    assert f"Latence, débit et coût par requête copiés de {source.name}." in rapport
++    assert "copiés de" not in _rapport(source)
++
++
++# --- AC 3 ----------------------------------------------------------------------------------------
++
++
++def test_questions_hors_du_jeu_courant_ecartees_et_listees(tmp_path: Path, wl_home: Path) -> None:
++    ecartee = _ids_dev()[1]
++    source = _source(tmp_path, wl_home)
++    exp = _rejugement(tmp_path, questions=str(_jeu_sans(tmp_path, ecartee)))
++
++    res = _wl("rejuger", source.name, str(exp))
++    neuf = _nouveau(wl_home, source)
++
++    assert f"Questions de la source écartées (non posées) : {ecartee}" in res.output
++    assert _manifeste(neuf)["dropped_questions"] == [ecartee]
++    assert _manifeste(neuf)["freeze_sha256"] != _manifeste(source)["freeze_sha256"]
++    reponses = read_answers(neuf)
++    assert sorted(a.question_id for a in reponses.values()) == [
++        q for q in _ids_dev() if q != ecartee
++    ]
++    assert not [s for s in _spans(neuf) if s.get("wl.question_id") == ecartee]
++    assert not [k for k in read_verdicts(neuf) if k[0].endswith(f"/{ecartee}")]
++    assert ecartee in (neuf / "run.log").read_text(encoding="utf-8")
++    assert f"Questions de la source écartées (non posées) : `{ecartee}`." in _rapport(neuf)
++
++
++def test_question_sans_reponse_dans_la_source_signalee_sans_bloquer(
++    tmp_path: Path, wl_home: Path
++) -> None:
++    absente = _ids_dev()[0]
++    source = _source(tmp_path, wl_home, questions=str(_jeu_sans(tmp_path, absente)))
++
++    res = _wl("rejuger", source.name, str(_rejugement(tmp_path)))
++    neuf = _nouveau(wl_home, source)
++
++    assert f"Questions sans Réponse dans la source : {absente}" in res.output
++    assert absente not in {a.question_id for a in read_answers(neuf).values()}
++    assert _manifeste(neuf)["status"] == "completed"
++
++
++# --- AC 4 et 5 -----------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    ("champs", "attendu"),
++    [
++        ({"seed": 43}, "seed : 42 dans la source, 43 demandé"),
++        ({"split": "test"}, "split : 'dev' dans la source, 'test' demandé"),
++        ({"experiment_id": "autre"}, "experiment_id : "),
++        ({"configurations": [BM25, NAIF]}, "configurations[naif] : absente de la source"),
++        (
++            {"configurations": [{**BM25, "params": {"k": 2}}]},
++            "configurations[bm25].params.k : 5 dans la source, 2 demandé",
++        ),
++    ],
++)
++def test_ecart_refuse_et_nomme(
++    tmp_path: Path,
++    wl_home: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    champs: dict[str, Any],
++    attendu: str,
++) -> None:
++    source = _source(tmp_path, wl_home)
++    appels = _espion(monkeypatch)
++    res = _wl("rejuger", source.name, str(_rejugement(tmp_path, **champs)), code=2)
++    assert attendu in res.output
++    assert _runs(wl_home) == {source} and not appels
++
++
++def test_contenu_du_corpus_modifie_refuse(tmp_path: Path, wl_home: Path) -> None:
++    copie = tmp_path / "corpus"
++    shutil.copytree(RACINE, copie)
++    champs = {"corpus": str(copie / "corpus.yaml")}
++    source = _source(tmp_path, wl_home, **champs)
++    document = sorted(p for p in (copie / "docs").rglob("*.md"))[0]
++    document.write_text(
++        document.read_text(encoding="utf-8") + "\n\nAjout après l'Exécution.\n", encoding="utf-8"
++    )
++    res = _wl("rejuger", source.name, str(_rejugement(tmp_path, **champs)), code=2)
++    assert "corpus : le contenu diffère de celui de la source (corpus_fingerprint)" in res.output
++    assert _runs(wl_home) == {source}
++
++
++def test_differences_pure_champs_libres_et_generator(tmp_path: Path) -> None:
++    def resolue(nom: str, **champs: Any) -> Any:
++        return validate_file(_experience(tmp_path, nom, **champs)).resolved
++
++    base = resolue("a")
++    libre = resolue(
++        "b",
++        judges={"pool": ["fake-llm-b", "fake-llm-c"]},
++        budget={"per_run": {"fake": {"amount": "1", "currency": "USD"}}},
++        max_error_rate=0.9,
++    )
++    assert differences(base, libre) == []
++    conf = base.configurations[0]
++    generator = {**conf.params["generator"]}
++    generator["params"] = {**generator.get("params", {}), "model": "autre-modele"}
++    autre = base.model_copy(
++        update={
++            "configurations": (
++                conf.model_copy(update={"params": {**conf.params, "generator": generator}}),
++            )
++        }
++    )
++    (ecart,) = differences(base, autre)
++    assert ecart.startswith("configurations[bm25].params.generator.params.model : ")
++    assert "'autre-modele' demandé" in ecart
++    # Avec les empreintes, le chemin ne compte pas ; sans elles, il compte.
++    deplace = base.model_copy(update={"corpus": "ailleurs/corpus.yaml"})
++    entrees = {"corpus_fingerprint": "x"}
++    assert differences(base, deplace, entrees, entrees) == []
++    (ecart,) = differences(base, deplace)
++    assert ecart.startswith("corpus : ")
++    # Scénario : contenu modifié, ou ajouté à une source qui n'en avait pas.
++    for avant in ({**entrees, "scenario_fingerprint": "y"}, entrees):
++        (ecart,) = differences(base, base, avant, {**entrees, "scenario_fingerprint": "z"})
++        assert ecart.startswith("scenario : le contenu diffère")
++
++
++@pytest.mark.parametrize(
++    ("statut", "attendu"),
++    [(s, f"non terminée (statut {s})") for s in ("running", "failed", "budget_exceeded")],
++)
++def test_source_non_terminee_refusee(
++    tmp_path: Path, wl_home: Path, statut: str, attendu: str
++) -> None:
++    source = _source(tmp_path, wl_home)
++    manifeste = {**_manifeste(source), "status": statut}
++    (source / "manifest.json").write_text(json.dumps(manifeste), encoding="utf-8")
++    res = _wl("rejuger", source.name, str(_rejugement(tmp_path)), code=2)
++    assert attendu in res.output
++    assert _runs(wl_home) == {source}
++
++
++def test_source_inconnue_hors_de_runs_sans_question_commune_ou_panel_inadmissible(
++    tmp_path: Path, wl_home: Path
++) -> None:
++    exp = str(_rejugement(tmp_path))
++    assert "introuvable" in _wl("rejuger", "inconnu", exp, code=2).output
++    assert "run_id invalide" in _wl("rejuger", "../x", exp, code=2).output
++    source = _source(tmp_path, wl_home)
++    seul = str(_rejugement(tmp_path, "seul", judges={"pool": ["fake-llm-a", "fake-llm-b"]}))
++    _wl("rejuger", source.name, seul, code=2)
++    lignes = (source / "answers.jsonl").read_text(encoding="utf-8").splitlines()
++    etrangeres = [json.dumps({**json.loads(x), "question_id": "q-999"}) for x in lignes]
++    (source / "answers.jsonl").write_text("\n".join(etrangeres) + "\n", encoding="utf-8")
++    assert "aucune Question commune" in _wl("rejuger", source.name, exp, code=2).output
++    (source / "answers.jsonl").unlink()  # source sans Réponses : refusée avant tout dossier
++    assert "aucune Question commune" in _wl("rejuger", source.name, exp, code=2).output
++    assert _runs(wl_home) == {source}
++
++
++# --- AC 6 ----------------------------------------------------------------------------------------
++
++
++def test_couts_et_latences_de_generation_egaux_a_la_source(tmp_path: Path, wl_home: Path) -> None:
++    champs = {
++        "configurations": [BM25, NAIF],
++        "scenario": str(RACINE / "scenario" / "scenario.yaml"),
++    }
++    source = _source(tmp_path, wl_home, **champs)
++    _wl("rejuger", source.name, str(_rejugement(tmp_path, **champs)))
++    neuf = _nouveau(wl_home, source)
++
++    def couts(dossier: Path, postes: set[str]) -> list[dict[str, str]]:
++        with (dossier / "report" / "costs.csv").open(encoding="utf-8", newline="") as f:
++            return [x for x in csv.DictReader(f) if x["post"] in postes]
++
++    generation = {"indexing", "update", "query"}
++    assert {x["post"] for x in couts(source, generation)} == generation
++    assert couts(neuf, generation) == couts(source, generation)
++    assert couts(neuf, {"judging"}) != couts(source, {"judging"})
++    # La somme en tête de section mêle copie et rejugement : la part copiée y est chiffrée.
++    copie = sum(Decimal(x["cost_eur_fake"]) for x in couts(source, generation))
++    assert copie > 0
++    (ligne,) = [x for x in _rapport(neuf).splitlines() if x.startswith("- **Rejugement**")]
++    assert f"copiés de {source.name} (0,0000 € réels, " in ligne
++    affiche = ligne.split("€ réels, ")[1].split(" € fictifs")[0].replace(",", ".")
++    assert abs(Decimal(affiche) - copie) < Decimal("0.0001")
++    assert "- **Rejugement**" not in _rapport(source)
++
++    def latences(dossier: Path) -> list[str]:
++        section = _rapport(dossier).split("### Latence, débit et coût par requête")[1]
++        return [x for x in section.split("### Point mort")[0].splitlines() if x.startswith("|")]
++
++    assert latences(neuf) == latences(source)
++    assert "Le poste `judging` est celui du rejugement." in _rapport(neuf)
++    assert (neuf / "applicability.json").read_bytes() == (
++        source / "applicability.json"
++    ).read_bytes()
++
++
++# --- AC 7, 8 et 9 --------------------------------------------------------------------------------
++
++
++def test_plafond_pendant_le_jugement_puis_reprise_sans_regeneration(
++    tmp_path: Path, wl_home: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    source = _source(tmp_path, wl_home)
++    etat = {"coupe": True}
++
++    def coupe(deja: int, _: str) -> None:
++        if etat["coupe"] and deja == 3:
++            raise BudgetExceeded("plafond simulé")
++
++    appels = _espion(monkeypatch, coupe)
++    _wl("rejuger", source.name, str(_rejugement(tmp_path)), code=3)
++    neuf = _nouveau(wl_home, source)
++    assert _manifeste(neuf)["status"] == "budget_exceeded"
++    assert "Des verdicts manquent" in _rapport(neuf)
++    assert "les pose" not in _rapport(neuf)
++    reponses = (neuf / "answers.jsonl").read_bytes()
++    faits = set(appels)
++    assert len(faits) == 3 and read_panel(neuf)
++
++    etat["coupe"] = False
++    appels.clear()
++    releve = _rejugement(
++        tmp_path, "releve", budget={"per_run": {"fake": {"amount": "100", "currency": "USD"}}}
++    )
++    _wl("run", str(releve), "--reprendre", neuf.name)
++    assert len(appels) == 2 * len(_ids_dev()) - 3 and not set(appels) & faits
++    assert (neuf / "answers.jsonl").read_bytes() == reponses
++    assert not [
++        s for s in _spans(neuf) if s["wl.post"] != "judging" and s["wl.run_id"] == neuf.name
++    ]
++    assert _manifeste(neuf)["status"] == "completed"
++    assert _manifeste(neuf)["rejudged_from"] == source.name
++
++
++@pytest.mark.parametrize(("options", "code"), [((), 1), (("--tolerer-erreurs",), 0)])
++def test_juge_en_echec_puis_reprise(
++    tmp_path: Path,
++    wl_home: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    options: tuple[str, ...],
++    code: int,
++) -> None:
++    source = _source(tmp_path, wl_home)
++    etat = {"panne": True}
++
++    def panne(_: int, modele: str) -> None:
++        if etat["panne"] and modele == "fake-llm-d":
++            raise RuntimeError("Juge en panne")
++
++    _espion(monkeypatch, panne)
++    exp = str(_rejugement(tmp_path))
++    _wl("rejuger", source.name, exp, *options, code=code)
++    neuf = _nouveau(wl_home, source)
++    assert _manifeste(neuf)["status"] == "completed_with_errors"
++    assert "les Réponses copiées sont conservées" in _rapport(neuf)
++    assert "repose les Questions" not in _rapport(neuf)
++
++    etat["panne"] = False
++    _wl("run", exp, "--reprendre", neuf.name)
++    assert _manifeste(neuf)["status"] == "completed"
++
++
++def test_arret_pendant_la_copie_la_reprise_la_termine(
++    tmp_path: Path, wl_home: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    source = _source(tmp_path, wl_home)
++    exp = str(_rejugement(tmp_path))
++    reel = Path.replace
++
++    def coupe(self: Path, cible: Path) -> Path:
++        if Path(cible).name == "answers.jsonl":
++            raise OSError("disque plein")
++        return reel(self, cible)
++
++    with monkeypatch.context() as m:
++        m.setattr(Path, "replace", coupe)
++        _wl("rejuger", source.name, exp, code=1)
++    neuf = _nouveau(wl_home, source)
++    assert _manifeste(neuf)["status"] == "failed"
++    assert (neuf / "traces.jsonl").is_file() and not (neuf / "answers.jsonl").exists()
++
++    _wl("run", exp, "--reprendre", neuf.name)
++    assert (neuf / "answers.jsonl").read_bytes() == (source / "answers.jsonl").read_bytes()
++    ids = [s["span_id"] for s in _spans(neuf)]
++    assert len(ids) == len(set(ids))
++    assert _manifeste(neuf)["status"] == "completed"
++
++
++# --- AC 10 ---------------------------------------------------------------------------------------
++
++
++def test_preflight_sur_les_seuls_juges_a_la_creation_comme_a_la_reprise(
++    tmp_path: Path, wl_home: Path
++) -> None:
++    source = _source(tmp_path, wl_home)
++    exp = _rejugement(tmp_path)
++    catalogue = tmp_path / "models.yaml"
++    donnees = yaml.safe_load(catalogue.read_text(encoding="utf-8"))
++    (generateur,) = [m for m in donnees["models"] if m["id"] == "fake-llm-a"]
++    generateur["provider"] = "ollama"  # aucun Ollama : un préflight qui le contrôle échoue
++    generateur["kind"] = "local"
++    generateur.pop("pricing", None)
++    catalogue.write_text(yaml.safe_dump(donnees, allow_unicode=True), encoding="utf-8")
++
++    # Témoin : `wl run` contrôle bien le Generator (son préflight tente de joindre Ollama).
++    assert "socket" in repr(_wl("run", str(exp), code=1).exception)
++    _wl("rejuger", source.name, str(exp))
++    neuf = _nouveau(wl_home, source)
++    manifeste = {**_manifeste(neuf), "status": "failed"}
++    (neuf / "manifest.json").write_text(json.dumps(manifeste), encoding="utf-8")
++    assert "Préflight réussi." in _wl("run", str(exp), "--reprendre", neuf.name).output

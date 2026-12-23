@@ -1,0 +1,1217 @@
+diff --git a/src/wavelibrarian/architectures/llm_wiki.py b/src/wavelibrarian/architectures/llm_wiki.py
+new file mode 100644
+index 0000000..639d147
+--- /dev/null
++++ b/src/wavelibrarian/architectures/llm_wiki.py
+@@ -0,0 +1,469 @@
++"""Architecture `llm_wiki` : Corpus compilé en pages par un LLM, interrogées en BM25 (FR-25).
++
++Indexation : un Document à la fois, rôle `wiki_compile` (step `llm_wiki.compile`, Poste courant).
++Un Document qui dépasse la fenêtre est découpé en lots de Blocks consécutifs, un appel par lot.
++Chaque page devient un Passage de `level` 1 ; ses Ancrages sont filtrés sur ceux du Corpus, et une
++page sans Ancrage valide ou au corps vide est écartée (avertissement). `min(fidelity_sample, n)`
++pages, tirées par `ctx.rng`, sont vérifiées par `wiki_fidelity` contre le texte de leurs Ancrages :
++le résultat est écrit dans `wiki_fidelity.json`, `pages.json` rattache chaque Document à ses pages.
++
++Mise à jour : seuls les Documents ajoutés ou modifiés (et ceux absents de `pages.json`) sont
++recompilés ; les autres pages sont reprises sans appel, leurs Ancrages refiltrés, et la fidélité est
++remesurée. `answer` : les `k` pages les mieux classées par l'index lexical, `provided`.
++"""
++
++import json
++import logging
++import math
++from collections.abc import Callable, Iterable, Sequence
++from decimal import Decimal
++from pathlib import Path
++from typing import Annotated, Any, ClassVar
++
++from pydantic import BaseModel, ConfigDict, Field
++
++from wavelibrarian.architectures._passages import ecrire_passages, lire_passages
++from wavelibrarian.components.context import build_arch_answer
++from wavelibrarian.core.errors import ConfigError, WlError
++from wavelibrarian.core.ids import sha16
++from wavelibrarian.core.types import (
++    ArchAnswer,
++    ModelRefMeta,
++    ParsedCorpus,
++    ParsedDocument,
++    Passage,
++    QuestionInput,
++)
++from wavelibrarian.llm.roles import WikiCompileOutput, WikiFidelityOutput
++from wavelibrarian.ports.arch_answer import passages_fournis
++from wavelibrarian.ports.architecture import ArchCapabilities, ArchitectureBase, CorpusChange
++from wavelibrarian.ports.components import (
++    ComponentSpec,
++    GenerationResult,
++    LexicalIndex,
++    SearchIndex,
++)
++from wavelibrarian.ports.gateway import LLMRequest, Message
++from wavelibrarian.registry import register
++
++_log = logging.getLogger(__name__)
++
++_SOUS_DOSSIER = "lexical"
++_PAGES = "pages.json"
++_FIDELITE = "wiki_fidelity.json"
++# Réserve pour le marqueur de rôle et l'habillage ajoutés autour du prompt.
++_MARGE = 32
++# Réserve pour le system du générateur et l'habillage du message (« Contexte : », « Question : »).
++_MARGE_GENERATE = 256
++_SYSTEM_COMPILE = (
++    "Compile les documents suivants en pages de wiki, dans leur langue. Chaque page traite un "
++    "sujet, avec un titre, un corps fidèle aux sources et les `anchor_id` des blocs qui le "
++    'justifient. Réponds en JSON : {"pages": [{"title": "...", "body": "...", '
++    '"anchor_ids": ["..."]}]}.'
++)
++_SYSTEM_FIDELITE = (
++    "Compte les affirmations de la page de wiki, puis celles que les sources soutiennent. Réponds "
++    'en JSON : {"claims": 0, "supported": 0}.'
++)
++
++
++def _spec(nom: str) -> Any:
++    return Field(default_factory=lambda: ComponentSpec(name=nom))
++
++
++def _couper(texte: str, compter: Callable[[str], int], limite: int) -> str:
++    """Raccourcit `texte` (par pas de 20 %) jusqu'à tenir dans `limite` tokens."""
++    coupe = texte
++    while coupe and compter(coupe) > limite:
++        coupe = coupe[: int(len(coupe) * 0.8)]
++    return coupe
++
++
++def _contenu_compile(source_path: str, blocs: list[dict[str, str]]) -> str:
++    documents = [{"source_path": source_path, "blocks": blocs}]
++    return f"Documents : {json.dumps(documents, ensure_ascii=False)}"
++
++
++def _contenu_fidelite(page: str, sources: list[str]) -> str:
++    return f"Page :\n{page}\n\nSources : {json.dumps(sources, ensure_ascii=False)}"
++
++
++def _ancrages(corpus: ParsedCorpus) -> set[str]:
++    return {a for d in corpus.documents for a in d.anchors}
++
++
++def _doc_unique(anchor_ids: Sequence[str]) -> str | None:
++    docs = {a.split("#", 1)[0] for a in anchor_ids}
++    return docs.pop() if len(docs) == 1 else None
++
++
++def _distincts(documents: Iterable[ParsedDocument]) -> list[ParsedDocument]:
++    """Deux fichiers aux octets identiques partagent leur `doc_id` : compilés une seule fois."""
++    return list({d.doc_id: d for d in documents}.values())
++
++
++@register("architecture", "llm_wiki")
++class LlmWiki(ArchitectureBase):
++    """Wiki compilé par `wiki_compile`, interrogé en BM25, fidélité mesurée sur un échantillon."""
++
++    name = "llm_wiki"
++    capabilities = ArchCapabilities(incremental_update=True, retrieval_method="provided")
++    query_params: ClassVar[frozenset[str]] = frozenset({"k"})
++
++    class Params(BaseModel):
++        model_config = ConfigDict(extra="forbid", frozen=True)
++
++        lexical_index: ComponentSpec = _spec("bm25")
++        context_builder: ComponentSpec = _spec("labeled")
++        generator: ComponentSpec = _spec("llm")
++        k: int = Field(default=5, gt=0)
++        compile_model: Annotated[str | None, ModelRefMeta("generator_models[0]")] = None
++        compile_max_tokens: int = Field(default=4096, gt=0)
++        fidelity_sample: int = Field(default=5, ge=0)
++        fidelity_model: Annotated[str | None, ModelRefMeta("judge_pool[0]")] = None
++        fidelity_max_tokens: int = Field(default=256, gt=0)
++
++    def __init__(self, params: Any, ctx: Any) -> None:
++        super().__init__(params, ctx)
++        self.retriever = ctx.build("retriever", ComponentSpec(name="lexical"))
++        self.context_builder = ctx.build("context_builder", params.context_builder)
++        self.generator = ctx.build("generator", params.generator)
++        self._compile_model: str = params.compile_model or ctx.profile.defaults.generator_models[0]
++        self._fidelity_model: str = params.fidelity_model or ctx.profile.defaults.judge_pool[0]
++        self._index: SearchIndex | None = None
++
++    def index_key(self) -> dict[str, Any]:
++        """La graine change l'échantillon de fidélité, écrit dans l'index."""
++        return {**super().index_key(), "seed": self.ctx.seed}  # type: ignore[attr-defined]
++
++    def _fenetre(self, modele: str) -> int | None:
++        fenetre: int | None = self.ctx.catalog.get(modele).context_window  # type: ignore[attr-defined]
++        return fenetre
++
++    def _compteur(self, modele: str) -> Callable[[str], int]:
++        """Compte les tokens pour `modele`, `token_factor` compris comme l'estimation de la
++        passerelle : `tokenizer_for` ne l'applique pas à un modèle `tokenizer: reference`."""
++        tokenizer = self.ctx.tokenizer_for(modele)
++        entree = self.ctx.catalog.get(modele)  # type: ignore[attr-defined]
++        facteur = Decimal(entree.token_factor if entree.tokenizer == "reference" else 1)
++        return lambda texte: math.ceil(Decimal(tokenizer.count(texte)) * facteur)
++
++    def _appeler(
++        self,
++        modele: str,
++        role: Any,
++        step: str,
++        system: str,
++        contenu: str,
++        max_tokens: int,
++        inputs: dict[str, Any],
++        schema: Any,
++    ) -> Any:
++        requete = LLMRequest(
++            model_id=modele,
++            role=role,
++            step=step,
++            system=system,
++            messages=(Message(role="user", content=contenu),),
++            max_tokens=max_tokens,
++            seed=self.ctx.seed,  # type: ignore[attr-defined]
++            inputs=inputs,
++        )
++        sortie, _ = self.ctx.gateway.complete_structured(requete, schema)  # type: ignore[attr-defined]
++        return sortie
++
++    # -- compilation ----------------------------------------------------------------------------
++
++    def _lots(self, doc: ParsedDocument) -> list[list[dict[str, str]]]:
++        """Lots de Blocks consécutifs qui tiennent dans la fenêtre ; aucun si le Document est
++        sans texte."""
++        blocs = [{"anchor_id": b.anchor_id, "text": b.text} for b in doc.blocks if b.text.strip()]
++        fenetre = self._fenetre(self._compile_model)
++        if not blocs or fenetre is None:
++            return [blocs] if blocs else []
++        compter = self._compteur(self._compile_model)
++        sortie: int = self.params.compile_max_tokens  # type: ignore[attr-defined]
++        entete = _SYSTEM_COMPILE + "\n" + _contenu_compile(doc.source_path, [])
++        place = fenetre - sortie - _MARGE - compter(entete)
++
++        def cout(bloc: dict[str, str]) -> int:
++            return compter(json.dumps(bloc, ensure_ascii=False)) + 2
++
++        def sans_place() -> ConfigError:
++            return ConfigError(
++                "compile_max_tokens",
++                f"`llm_wiki` : la sortie réservée et le prompt ne laissent aucune place dans la "
++                f"fenêtre de {fenetre} tokens de `{self._compile_model}`",
++            )
++
++        lots: list[list[dict[str, str]]] = []
++        lot: list[dict[str, str]] = []
++        taille = 0
++        for bloc in blocs:
++            if cout(bloc) > place:  # Block seul trop long
++                texte = bloc["text"]
++                while texte and cout({**bloc, "text": texte}) > place:
++                    texte = texte[: int(len(texte) * 0.8)]
++                if not texte:
++                    raise sans_place()
++                _log.warning(
++                    "llm_wiki : Block tronqué avant compilation (fenêtre de %d tokens)", fenetre
++                )
++                bloc = {**bloc, "text": texte}
++            if lot and taille + cout(bloc) > place:
++                lots.append(lot)
++                lot, taille = [], 0
++            lot.append(bloc)
++            taille += cout(bloc)
++        lots.append(lot)
++        return lots
++
++    def _compiler(
++        self, documents: Sequence[ParsedDocument], existants: set[str]
++    ) -> dict[str, list[Passage]]:
++        """Pages par `doc_id` source. Tous les lots sont découpés avant le premier appel."""
++        a_faire = [(doc, self._lots(doc)) for doc in documents]
++        resultat: dict[str, list[Passage]] = {}
++        ecartees = 0
++        for doc, lots in a_faire:
++            pages: list[Passage] = []
++            for lot in lots:
++                sortie: WikiCompileOutput = self._appeler(
++                    self._compile_model,
++                    "wiki_compile",
++                    "llm_wiki.compile",
++                    _SYSTEM_COMPILE,
++                    _contenu_compile(doc.source_path, lot),
++                    self.params.compile_max_tokens,  # type: ignore[attr-defined]
++                    {"documents": [{"source_path": doc.source_path, "blocks": lot}]},
++                    WikiCompileOutput,
++                )
++                for page in sortie.pages:
++                    ancres = tuple(a for a in dict.fromkeys(page.anchor_ids) if a in existants)
++                    if not ancres or not page.body.strip():
++                        ecartees += 1
++                        continue
++                    titre = " ".join(page.title.split())  # une ligne : relu par la fidélité
++                    pages.append(
++                        Passage(
++                            passage_id=sha16("node", "llm_wiki", doc.doc_id, str(len(pages))),
++                            doc_id=_doc_unique(ancres),
++                            text=f"{titre}\n\n{page.body}",
++                            anchor_ids=ancres,
++                            level=1,
++                        )
++                    )
++            resultat[doc.doc_id] = pages
++        if ecartees:
++            _log.warning(
++                "llm_wiki : %d page(s) écartée(s) (aucun Ancrage valide ou corps vide)", ecartees
++            )
++        return resultat
++
++    # -- fidélité -------------------------------------------------------------------------------
++
++    def _sources(self, page: Passage, corpus: ParsedCorpus) -> list[str]:
++        sources = [corpus.anchor_text(a) for a in page.anchor_ids]
++        fenetre = self._fenetre(self._fidelity_model)
++        if fenetre is None:
++            return sources
++        compter = self._compteur(self._fidelity_model)
++        sortie: int = self.params.fidelity_max_tokens  # type: ignore[attr-defined]
++        place = fenetre - sortie - _MARGE
++
++        def taille() -> int:
++            return compter(_SYSTEM_FIDELITE + "\n" + _contenu_fidelite(page.text, sources))
++
++        tronque = False
++        while taille() > place and any(sources):  # la source la plus longue d'abord
++            i = max(range(len(sources)), key=lambda j: len(sources[j]))
++            sources[i] = sources[i][: int(len(sources[i]) * 0.8)]
++            tronque = True
++        # Sources vides sans troncature (page PDF sans texte citée) : vérifiées telles quelles.
++        if taille() > place or (tronque and not any(sources)):
++            raise ConfigError(
++                "fidelity_max_tokens",
++                f"`llm_wiki` : la page et la sortie réservée ne laissent aucune place aux sources "
++                f"dans la fenêtre de {fenetre} tokens de `{self._fidelity_model}`",
++            )
++        if tronque:
++            _log.warning(
++                "llm_wiki : sources tronquées avant fidélité (fenêtre de %d tokens)", fenetre
++            )
++        return sources
++
++    def _fidelite(self, pages: list[Passage], corpus: ParsedCorpus) -> dict[str, Any]:
++        triees = sorted(pages, key=lambda p: p.passage_id)
++        n = min(self.params.fidelity_sample, len(triees))  # type: ignore[attr-defined]
++        tirage = self.ctx.rng("llm_wiki", "fidelity").sample(triees, n)
++        mesures: list[dict[str, Any]] = []
++        for page in sorted(tirage, key=lambda p: p.passage_id):
++            sources = self._sources(page, corpus)
++            sortie: WikiFidelityOutput = self._appeler(
++                self._fidelity_model,
++                "wiki_fidelity",
++                "llm_wiki.fidelity",
++                _SYSTEM_FIDELITE,
++                _contenu_fidelite(page.text, sources),
++                self.params.fidelity_max_tokens,  # type: ignore[attr-defined]
++                {"page": page.text, "sources": sources},
++                WikiFidelityOutput,
++            )
++            mesures.append(
++                {
++                    "page_id": page.passage_id,
++                    "title": page.text.split("\n", 1)[0],
++                    "claims": sortie.claims,
++                    "supported": sortie.supported,
++                }
++            )
++        return {
++            "pages": mesures,
++            "claims": sum(m["claims"] for m in mesures),
++            "supported": sum(m["supported"] for m in mesures),
++        }
++
++    # -- index ----------------------------------------------------------------------------------
++
++    def _nouvel_index_lexical(self) -> LexicalIndex:
++        index: LexicalIndex = self.ctx.build("lexical_index", self.params.lexical_index)  # type: ignore[attr-defined]
++        return index
++
++    @staticmethod
++    def _ecrire_json(chemin: Path, donnees: Any) -> None:
++        contenu = json.dumps(donnees, ensure_ascii=False, indent=1) + "\n"
++        chemin.write_bytes(contenu.encode("utf-8"))
++
++    def _ecrire(
++        self, directory: Path, par_doc: dict[str, list[Passage]], corpus: ParsedCorpus
++    ) -> None:
++        passages = [p for pages in par_doc.values() for p in pages]
++        fidelite = self._fidelite(passages, corpus)
++        ecrire_passages(directory, passages)
++        lexical = self._nouvel_index_lexical()
++        lexical.add(passages)
++        lexical.save(directory / _SOUS_DOSSIER)
++        documents = {d: [p.passage_id for p in pages] for d, pages in par_doc.items()}
++        self._ecrire_json(directory / _PAGES, {"documents": documents})
++        self._ecrire_json(directory / _FIDELITE, fidelite)
++
++    def index(self, corpus: ParsedCorpus, directory: Path) -> None:
++        par_doc = self._compiler(_distincts(corpus.documents), _ancrages(corpus))
++        self._ecrire(directory, par_doc, corpus)
++
++    @staticmethod
++    def _lire_documents(directory: Path) -> dict[str, list[str]]:
++        chemin = directory / _PAGES
++        try:
++            brut = json.loads(chemin.read_text(encoding="utf-8"))
++        except (OSError, ValueError) as exc:
++            raise WlError(f"index illisible : {chemin} absent ou illisible") from exc
++        return brut["documents"]
++
++    def update(
++        self,
++        change: CorpusChange,
++        corpus_after: ParsedCorpus,
++        old_directory: Path,
++        new_directory: Path,
++    ) -> None:
++        anciennes = {p.passage_id: p for p in lire_passages(old_directory)}
++        rattachees = self._lire_documents(old_directory)
++        nouveaux = {d.doc_id for d in change.added} | {d.doc_id for _, d in change.modified}
++        documents = _distincts(corpus_after.documents)
++        absents = {
++            d.doc_id for d in documents if d.doc_id not in nouveaux and d.doc_id not in rattachees
++        }
++        if absents:
++            _log.warning(
++                "llm_wiki : %d Document(s) inchangé(s) hors de l'ancien index, recompilé(s)",
++                len(absents),
++            )
++        existants = _ancrages(corpus_after)
++        a_faire = nouveaux | absents
++        compilees = self._compiler([d for d in documents if d.doc_id in a_faire], existants)
++        par_doc: dict[str, list[Passage]] = {}
++        ecartees = 0
++        for doc in documents:
++            if doc.doc_id in compilees:
++                par_doc[doc.doc_id] = compilees[doc.doc_id]
++                continue
++            gardees: list[Passage] = []
++            for passage_id in rattachees[doc.doc_id]:
++                page = anciennes[passage_id]
++                ancres = tuple(a for a in page.anchor_ids if a in existants)
++                if not ancres:
++                    ecartees += 1
++                    continue
++                gardees.append(
++                    page.model_copy(update={"anchor_ids": ancres, "doc_id": _doc_unique(ancres)})
++                )
++            par_doc[doc.doc_id] = gardees
++        if ecartees:
++            _log.warning("llm_wiki : %d page(s) écartée(s), plus aucun Ancrage valide", ecartees)
++        self._ecrire(new_directory, par_doc, corpus_after)
++
++    def load(self, directory: Path) -> None:
++        lexical = self._nouvel_index_lexical()
++        lexical.load(directory / _SOUS_DOSSIER)
++        passages = {p.passage_id: p for p in lire_passages(directory)}
++        self._index = SearchIndex(passages=passages, lexical=lexical)
++
++    # -- réponse --------------------------------------------------------------------------------
++
++    def _borner_contexte(self, question: QuestionInput, pages: list[Passage]) -> list[Passage]:
++        """Garde les pages qui tiennent dans la fenêtre du générateur (avertissement)."""
++        modele: str | None = getattr(self.generator, "model_id", None)
++        fenetre = self._fenetre(modele) if modele else None
++        if modele is None or fenetre is None or not pages:
++            return pages
++        compter = self._compteur(modele)
++        fixe = (
++            compter(question.text)
++            + sum(compter(t.text) for t in question.history)
++            + int(getattr(self.generator, "max_tokens", 0))
++            + _MARGE_GENERATE
++        )
++        sans_place = ConfigError(
++            "generator",
++            f"`llm_wiki` : aucune page ne tient dans la fenêtre de {fenetre} tokens de `{modele}`",
++        )
++
++        def taille(passages: list[Passage]) -> int:
++            return compter(self.context_builder.build(passages).text) + fixe
++
++        gardes = list(pages)
++        while len(gardes) > 1 and taille(gardes) > fenetre:
++            gardes.pop()
++        if len(gardes) < len(pages):
++            _log.warning(
++                "llm_wiki : %d page(s) écartée(s), hors de la fenêtre de %d tokens",
++                len(pages) - len(gardes),
++                fenetre,
++            )
++        if taille(gardes) > fenetre:  # une seule page, trop longue : tronquée
++            seule = gardes[0]
++            habillage = taille([seule.model_copy(update={"text": ""})])
++            texte = _couper(seule.text, compter, fenetre - habillage)
++            if not texte:
++                raise sans_place
++            _log.warning(
++                "llm_wiki : page tronquée avant génération (fenêtre de %d tokens)", fenetre
++            )
++            gardes = [seule.model_copy(update={"text": texte})]
++        return gardes
++
++    def answer(self, question: QuestionInput) -> ArchAnswer:
++        if self._index is None:
++            raise RuntimeError("`load` doit précéder `answer`")
++        classes = self.retriever.retrieve(question.text, self.params.k, self._index)  # type: ignore[attr-defined]
++        pages = self._borner_contexte(question, [s.passage for s in classes])
++        contexte = self.context_builder.build(pages)
++        tokenizer = self.ctx.tokenizer_for(self.generator.model_id)  # type: ignore[attr-defined]
++        if not pages:
++            vide = GenerationResult(text="", abstained=True, citations=(), invalid_citations=0)
++            return build_arch_answer(contexte, vide, [], "provided", tokenizer=tokenizer)
++        resultat = self.generator.generate(question, contexte)
++        return build_arch_answer(
++            contexte, resultat, passages_fournis(pages), "provided", tokenizer=tokenizer
++        )
+diff --git a/src/wavelibrarian/report/wiki.py b/src/wavelibrarian/report/wiki.py
+new file mode 100644
+index 0000000..0dfd10c
+--- /dev/null
++++ b/src/wavelibrarian/report/wiki.py
+@@ -0,0 +1,45 @@
++"""Section de Rapport « Fidélité du wiki » (FR-25, contracts.md §5 et §7). Lecture seule."""
++
++import json
++from collections.abc import Mapping
++from pathlib import Path
++from typing import Any
++
++_FICHIER = "wiki_fidelity.json"
++
++
++def taux_fidelite(entree: Mapping[str, Any]) -> float | None:
++    """`supported ÷ claims` ; `None` sans affirmation."""
++    claims = entree["claims"]
++    return entree["supported"] / claims if claims else None
++
++
++def _ordre(entree: Mapping[str, Any]) -> tuple[str, int, bool]:
++    return (entree["config_id"], entree["tier"] or 0, entree["phase"] == "after_update")
++
++
++def section_fidelite(run_dir: Path) -> str:
++    """Section Markdown, une ligne par (Configuration, Palier, phase) ; vide sans fichier."""
++    chemin = run_dir / _FICHIER
++    if not chemin.is_file():
++        return ""
++    entrees: dict[str, Any] = json.loads(chemin.read_text(encoding="utf-8"))
++    lignes = [
++        "## Fidélité du wiki",
++        "",
++        "| Configuration | Palier | Phase | Pages vérifiées | claims | supported | Taux |",
++        "| --- | --- | --- | --- | --- | --- | --- |",
++    ]
++    for e in sorted(entrees.values(), key=_ordre):
++        taux = taux_fidelite(e)
++        cellules = (
++            e["config_id"],
++            "all" if e["tier"] is None else e["tier"],
++            e["phase"],
++            len(e["pages"]),
++            e["claims"],
++            e["supported"],
++            "n/d" if taux is None else f"{taux:.2f}",
++        )
++        lignes.append("| " + " | ".join(str(c) for c in cellules) + " |")
++    return "\n".join(lignes) + "\n"
+diff --git a/src/wavelibrarian/runner/execute.py b/src/wavelibrarian/runner/execute.py
+index d90544c..28fcdc7 100644
+--- a/src/wavelibrarian/runner/execute.py
++++ b/src/wavelibrarian/runner/execute.py
+@@ -669,6 +669,7 @@ class _Runner:
+                 message = f"{type(erreur).__name__} : {erreur}"
+                 self._vides(writer, conf, methode, "error", message, questions)
+                 return
++            self._copier_fidelite(conf, taille, cle_applicabilite, cle)
+         log.info(
+             "étape answer : %s (%s, palier %s, index %s, %d Questions)",
+             conf.id,
+@@ -697,6 +698,29 @@ class _Runner:
+                     continue
+                 reponses.append(self.poser(conf, q, arch, methode, passages))
+ 
++    def _copier_fidelite(
++        self, conf: ResolvedConfiguration, taille: int | None, entree: str, cle: str
++    ) -> None:
++        """Fusionne le `wiki_fidelity.json` de l'index `cle`, s'il existe, dans celui de
++        l'Exécution (contracts.md §5) : une entrée par Configuration, Palier et phase. Les entrées
++        d'avant une reprise sont conservées."""
++        source = self.index_cache.path(cle) / "wiki_fidelity.json"
++        if not source.exists():
++            return
++        cible = self.dossier / "wiki_fidelity.json"
++        tout: dict[str, Any] = {}
++        try:
++            contenu = json.loads(source.read_text(encoding="utf-8"))
++            if cible.is_file():
++                tout = json.loads(cible.read_text(encoding="utf-8"))
++            if not isinstance(contenu, dict) or not isinstance(tout, dict):
++                raise ValueError("objet JSON attendu")
++        except (OSError, ValueError) as erreur:
++            log.warning("Fidélité du wiki illisible pour %s : %s", entree, erreur)
++            return
++        tout[entree] = {"config_id": conf.id, "tier": taille, "phase": self.ctx.phase, **contenu}
++        _ecrire_json(cible, tout)
++
+     def _index_de_base(
+         self,
+         conf: ResolvedConfiguration,
+diff --git a/tests/unit/architectures/test_story_7_3.py b/tests/unit/architectures/test_story_7_3.py
+new file mode 100644
+index 0000000..913c98f
+--- /dev/null
++++ b/tests/unit/architectures/test_story_7_3.py
+@@ -0,0 +1,456 @@
++"""Story 7.3 : Architecture `llm_wiki` (Faux LLM, Mini-corpus et son Scénario)."""
++
++import hashlib
++import json
++import logging
++from pathlib import Path
++from typing import Any
++
++import pytest
++
++from wavelibrarian import registry
++from wavelibrarian.architectures._passages import lire_passages
++from wavelibrarian.architectures.llm_wiki import LlmWiki
++from wavelibrarian.core.errors import BudgetExceeded, ConfigError, NonConformantOutput
++from wavelibrarian.core.ids import sha16
++from wavelibrarian.core.types import (
++    Anchor,
++    Block,
++    ParsedCorpus,
++    ParsedDocument,
++    Passage,
++    QuestionInput,
++)
++from wavelibrarian.corpus.declare import declare
++from wavelibrarian.corpus.ingest import ingest
++from wavelibrarian.corpus.scenario import appliquer_fichier
++from wavelibrarian.llm.providers.fake import FakeProvider
++from wavelibrarian.ports.architecture import CorpusChange
++from wavelibrarian.ports.components import ComponentSpec
++from wavelibrarian.runner.context import Context as RunCtx
++from wavelibrarian.runner.index_cache import IndexCache, index_key
++
++RACINE = Path(__file__).resolve().parents[3] / "corpora" / "minicorpus"
++JOURNAL = "wavelibrarian.architectures.llm_wiki"
++
++
++def _contexte(wl_home: Path, seed: int = 1) -> RunCtx:
++    provider = FakeProvider()
++    c = RunCtx.from_profile(
++        "test", wl_home=wl_home, run_id="r-1", seed=seed, providers={"fake": provider}
++    )
++    c.parser = "markdown"
++    c.provider = provider  # type: ignore[attr-defined]
++    return c
++
++
++@pytest.fixture
++def ctx(tmp_path: Path):  # type: ignore[no-untyped-def]
++    with _contexte(tmp_path / "wl") as c:
++        yield c
++
++
++def _arch(ctx: RunCtx, **params: Any) -> Any:
++    return ctx.build("architecture", ComponentSpec(name="llm_wiki", params=params))
++
++
++def _indexer(ctx: RunCtx, corpus: ParsedCorpus, dossier: Path, **params: Any) -> Any:
++    arch = _arch(ctx, **params)
++    with ctx.scope(post="indexing"):
++        arch.index(corpus, dossier)
++    return arch
++
++
++def _spans(ctx: RunCtx, step: str | None = None) -> list[dict[str, Any]]:
++    chemin = ctx.run_dir / "traces.jsonl"
++    lignes = chemin.read_text(encoding="utf-8").splitlines() if chemin.exists() else []
++    spans = list(map(json.loads, lignes))
++    return [s for s in spans if step is None or s["wl.step"] == step]
++
++
++def _json(chemin: Path) -> Any:
++    return json.loads(chemin.read_text(encoding="utf-8"))
++
++
++def _doc(doc_id: str, *textes: str) -> ParsedDocument:
++    ancres = [f"{doc_id}#h/s{i}" for i in range(len(textes))]
++    return ParsedDocument(
++        doc_id=doc_id,
++        source_path=f"{doc_id}.md",
++        format="markdown",
++        lang="fr",
++        blocks=tuple(
++            Block(text=t, anchor_id=a, kind="text") for t, a in zip(textes, ancres, strict=True)
++        ),
++        anchors={a: Anchor(anchor_id=a, doc_id=doc_id, source_path=f"{doc_id}.md") for a in ancres},
++    )
++
++
++def _corpus(*docs: ParsedDocument) -> ParsedCorpus:
++    return ParsedCorpus(corpus_id="c", fingerprint=sha16(*(d.doc_id for d in docs)), documents=docs)
++
++
++def _pages(*pages: tuple[str, str, list[str]]) -> str:
++    return json.dumps({"pages": [{"title": t, "body": b, "anchor_ids": a} for t, b, a in pages]})
++
++
++def _question(texte: str | None = None) -> QuestionInput:
++    return QuestionInput(
++        question_id="q-001", text=texte or "Depuis quand Bram Oskelle est-il en poste ?", lang="fr"
++    )
++
++
++def _repondre(ctx: RunCtx, arch: Any, question: QuestionInput | None = None) -> Any:
++    with ctx.scope(post="query", question_id="q-001"):
++        return arch.answer(question or _question())
++
++
++def test_enregistrement_parametres_et_cle(tmp_path: Path, ctx: RunCtx) -> None:
++    assert registry.get("architecture", "llm_wiki") is LlmWiki
++    assert LlmWiki.capabilities.incremental_update
++    assert LlmWiki.query_params == {"k"}
++    p = LlmWiki.Params()
++    assert (p.k, p.compile_max_tokens, p.fidelity_sample, p.fidelity_max_tokens) == (
++        5,
++        4096,
++        5,
++        256,
++    )
++    with pytest.raises(ValueError, match="fidelity_sample"):
++        LlmWiki.Params(fidelity_sample=-1)
++    cle = _arch(ctx).index_key()
++    assert cle["seed"] == 1
++    assert _arch(ctx, k=9).index_key() == cle
++    assert _arch(ctx, fidelity_sample=2).index_key() != cle
++    with _contexte(tmp_path / "autre", seed=2) as autre:
++        assert _arch(autre).index_key() == {**cle, "seed": 2}
++
++
++def test_indexation_pages_passages_et_poste(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    _indexer(ctx, minicorpus, tmp_path / "i")
++    compile_ = _spans(ctx, "llm_wiki.compile")
++    assert len(compile_) == len(minicorpus.documents)
++    assert {s["wl.post"] for s in compile_} == {"indexing"}
++    passages = lire_passages(tmp_path / "i")
++    existants = {a for d in minicorpus.documents for a in d.anchors}
++    rattachees = _json(tmp_path / "i" / "pages.json")["documents"]
++    assert set(rattachees) == {d.doc_id for d in minicorpus.documents}
++    for doc_id, ids in rattachees.items():
++        assert ids == [sha16("node", "llm_wiki", doc_id, str(i)) for i in range(len(ids))]
++    for p in passages:
++        assert p.level == 1 and p.anchor_ids and set(p.anchor_ids) <= existants
++        assert len(set(p.anchor_ids)) == len(p.anchor_ids)
++
++
++def test_filtrage_des_ancrages_et_pages_ecartees(
++    ctx: RunCtx, tmp_path: Path, caplog: pytest.LogCaptureFixture
++) -> None:
++    corpus = _corpus(_doc("d1", "alpha"), _doc("d2", "beta"))
++    ctx.provider.script(  # type: ignore[attr-defined]
++        "wiki_compile",
++        "*",
++        lambda r: (
++            _pages(
++                ("Deux\ndocs", "corps", ["d1#h/s0", "inconnu", "d1#h/s0", "d2#h/s0"]),
++                ("Sans ancre", "corps", ["inconnu"]),
++                ("Vide", "  ", ["d1#h/s0"]),
++                ("Autre", "corps", ["d2#h/s0"]),
++            )
++            if r.inputs["documents"][0]["source_path"] == "d1.md"
++            else _pages()
++        ),
++    )
++    with caplog.at_level(logging.WARNING, logger=JOURNAL):
++        _indexer(ctx, corpus, tmp_path / "i", fidelity_sample=0)
++    deux, autre = lire_passages(tmp_path / "i")
++    assert deux.anchor_ids == ("d1#h/s0", "d2#h/s0") and deux.doc_id is None
++    assert deux.text == "Deux docs\n\ncorps"
++    assert autre.doc_id == "d2" and autre.passage_id == sha16("node", "llm_wiki", "d1", "1")
++    assert "2 page(s) écartée(s)" in caplog.text
++    assert _json(tmp_path / "i" / "pages.json")["documents"]["d2"] == []
++
++
++def test_lots_troncature_et_fenetre_sans_place(
++    ctx: RunCtx, tmp_path: Path, caplog: pytest.LogCaptureFixture
++) -> None:
++    corpus = _corpus(_doc("d1", "un " * 60, "deux " * 60, "trois " * 600), _doc("d2", "  "))
++    vus: list[list[dict[str, str]]] = []
++
++    def noter(requete: Any) -> str:
++        vus.append(requete.inputs["documents"][0]["blocks"])
++        assert "d1#h/s" in requete.messages[0].content
++        tok = ctx.tokenizer_for(requete.model_id)
++        total = tok.count(requete.system + requete.messages[0].content) + requete.max_tokens
++        assert total <= 400
++        return _pages()
++
++    ctx.provider.script("wiki_compile", "*", noter)  # type: ignore[attr-defined]
++    arch = _arch(ctx, compile_max_tokens=50, fidelity_sample=0)
++    arch._fenetre = lambda modele: 400
++    with caplog.at_level(logging.WARNING, logger=JOURNAL), ctx.scope(post="indexing"):
++        arch.index(corpus, tmp_path / "i")
++    ancres = [b["anchor_id"] for lot in vus for b in lot]
++    assert len(vus) > 1 and ancres == ["d1#h/s0", "d1#h/s1", "d1#h/s2"]
++    assert len(vus[-1][-1]["text"]) < len("trois " * 600)
++    assert "Block tronqué" in caplog.text
++
++    avant = len(_spans(ctx))
++    arch._fenetre = lambda modele: 60
++    with ctx.scope(post="indexing"), pytest.raises(ConfigError, match="fenêtre"):
++        arch.index(corpus, tmp_path / "j")
++    assert len(_spans(ctx)) == avant
++
++
++def test_load_sans_appel_et_reponse_sur_q001(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    _indexer(ctx, minicorpus, tmp_path / "i")
++    neuve = _arch(ctx, k=3)
++    with pytest.raises(RuntimeError, match="load"):
++        neuve.answer(_question())
++    avant = len(_spans(ctx))
++    neuve.load(tmp_path / "i")
++    assert len(_spans(ctx)) == avant
++    rep = _repondre(ctx, neuve)
++    assert rep.retrieval_method == "provided" and not rep.abstained
++    assert 1 <= len(rep.retrieved) <= 3
++    fournis = {a for s in rep.retrieved for a in s.passage.anchor_ids}
++    assert rep.citations and {c.anchor_id for c in rep.citations} <= fournis
++    ordre = neuve._index.lexical.search(_question().text, 3)
++    assert [s.passage.passage_id for s in rep.retrieved] == [i for i, _ in ordre]
++    assert {s["wl.kind"] for s in _spans(ctx)[avant:]} == {"llm"}
++
++
++def test_abstention_et_fenetre_du_generateur(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path, caplog: pytest.LogCaptureFixture
++) -> None:
++    _indexer(ctx, minicorpus, tmp_path / "i")
++    arch = _arch(ctx)
++    arch.load(tmp_path / "i")
++    avant = len(_spans(ctx))
++    rep = _repondre(ctx, arch, _question("zzzzqqq"))
++    assert rep.abstained and rep.retrieved == () and len(_spans(ctx)) == avant
++
++    complet = _repondre(ctx, arch)
++    assert len(complet.retrieved) > 1
++    tok = ctx.tokenizer_for(arch.generator.model_id)
++    premiere = arch.context_builder.build([complet.retrieved[0].passage]).text
++    fenetre = (
++        tok.count(premiere) + tok.count(_question().text) + arch.generator.max_tokens + 256 + 2
++    )
++    arch._fenetre = lambda modele: fenetre
++    with caplog.at_level(logging.WARNING, logger=JOURNAL):
++        borne = _repondre(ctx, arch)
++    assert [s.passage for s in borne.retrieved] == [complet.retrieved[0].passage]
++    assert f"{len(complet.retrieved) - 1} page(s) écartée(s)" in caplog.text
++
++
++def test_echantillon_de_fidelite_deterministe(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    _indexer(ctx, minicorpus, tmp_path / "i", fidelity_sample=2)
++    premier = _json(tmp_path / "i" / "wiki_fidelity.json")
++    spans = _spans(ctx, "llm_wiki.fidelity")
++    assert len(spans) == 2 and {s["wl.post"] for s in spans} == {"indexing"}
++    pages = lire_passages(tmp_path / "i")
++    tirees = ctx.rng("llm_wiki", "fidelity").sample(sorted(pages, key=lambda p: p.passage_id), 2)
++    assert [m["page_id"] for m in premier["pages"]] == sorted(p.passage_id for p in tirees)
++    assert premier["claims"] == sum(m["claims"] for m in premier["pages"]) > 0
++    assert premier["supported"] == sum(m["supported"] for m in premier["pages"])
++    _indexer(ctx, minicorpus, tmp_path / "j", fidelity_sample=2)
++    assert _json(tmp_path / "j" / "wiki_fidelity.json") == premier
++    _indexer(ctx, minicorpus, tmp_path / "k", fidelity_sample=1000)
++    assert len(_json(tmp_path / "k" / "wiki_fidelity.json")["pages"]) == len(pages)
++
++
++def test_sources_de_fidelite_exactes_puis_tronquees(
++    ctx: RunCtx, tmp_path: Path, caplog: pytest.LogCaptureFixture
++) -> None:
++    corpus = _corpus(_doc("d1", "alpha " * 300, "beta"))
++    vues: list[list[str]] = []
++
++    def noter(requete: Any) -> str:
++        vues.append(requete.inputs["sources"])
++        return json.dumps({"claims": 3, "supported": 1})
++
++    ctx.provider.script("wiki_compile", "*", _pages(("T", "c", ["d1#h/s0", "d1#h/s1"])))  # type: ignore[attr-defined]
++    ctx.provider.script("wiki_fidelity", "*", noter)  # type: ignore[attr-defined]
++    _indexer(ctx, corpus, tmp_path / "i")
++    assert vues == [["alpha " * 300, "beta"]]
++    arch = _arch(ctx, fidelity_max_tokens=10)
++    arch._fenetre = lambda modele: 200 if modele == arch._fidelity_model else None
++    with caplog.at_level(logging.WARNING, logger=JOURNAL), ctx.scope(post="indexing"):
++        arch.index(corpus, tmp_path / "j")
++    assert vues[1][1] == "beta" and 0 < len(vues[1][0]) < len("alpha " * 300)
++    assert "sources tronquées" in caplog.text
++
++
++def test_page_qui_cite_un_ancrage_sans_texte(ctx: RunCtx, tmp_path: Path) -> None:
++    """Une page PDF sans texte garde son Ancrage : la citer ne fait pas échouer l'index."""
++    doc = _doc("d1", "un")
++    vide = Anchor(anchor_id="d1#p2", doc_id="d1", source_path="d1.md", page=2)
++    doc = doc.model_copy(update={"anchors": {**doc.anchors, "d1#p2": vide}})
++    ctx.provider.script("wiki_compile", "*", _pages(("T", "corps", ["d1#p2"])))  # type: ignore[attr-defined]
++    _indexer(ctx, _corpus(doc), tmp_path / "i")
++    (mesure,) = _json(tmp_path / "i" / "wiki_fidelity.json")["pages"]
++    assert mesure["claims"] > 0 and mesure["supported"] == 0
++
++
++def test_fenetres_avec_token_factor_du_catalogue(ctx: RunCtx) -> None:
++    """Modèle `tokenizer: reference` : ses tokens valent ceux de référence x `token_factor`."""
++    modele = "minicpm5:1b-q4_k_m"
++    entree = ctx.catalog.get(modele)
++    assert entree.tokenizer == "reference" and entree.token_factor > 1
++    fenetre = entree.context_window
++    assert fenetre is not None
++    spec = {"name": "llm", "params": {"model": modele}}
++    arch = _arch(ctx, compile_model=modele, fidelity_model=modele, generator=spec)
++
++    def tokens(texte: str) -> float:
++        return ctx.tokenizer.count(texte) * float(entree.token_factor)
++
++    texte = "Le chat dort sur le tapis rouge. " * 40
++    corpus = _corpus(_doc("d1", *[texte] * 150))
++    lots = arch._lots(corpus.documents[0])
++    assert len(lots) > 1
++    for lot in lots:
++        assert tokens(json.dumps(lot, ensure_ascii=False)) + 4096 <= fenetre
++
++    ancres = tuple(corpus.documents[0].anchors)
++    page = Passage(passage_id="p", doc_id="d1", text="T\n\nc", anchor_ids=ancres, level=1)
++    assert tokens(json.dumps(arch._sources(page, corpus), ensure_ascii=False)) + 256 <= fenetre
++
++    pages = [page.model_copy(update={"text": texte, "anchor_ids": ancres[:1]})] * 150
++    gardees = arch._borner_contexte(_question(), pages)
++    contexte = arch.context_builder.build(gardees).text
++    assert 1 < len(gardees) < 150
++    assert tokens(contexte) + arch.generator.max_tokens <= fenetre
++
++
++@pytest.mark.parametrize("vide", [True, False])
++def test_sans_echantillon_ou_wiki_vide(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path, vide: bool
++) -> None:
++    if vide:
++        ctx.provider.script("wiki_compile", "*", _pages())  # type: ignore[attr-defined]
++    arch = _indexer(ctx, minicorpus, tmp_path / "i", **({} if vide else {"fidelity_sample": 0}))
++    assert _spans(ctx, "llm_wiki.fidelity") == []
++    assert _json(tmp_path / "i" / "wiki_fidelity.json") == {
++        "pages": [],
++        "claims": 0,
++        "supported": 0,
++    }
++    arch.load(tmp_path / "i")
++    assert _repondre(ctx, arch).abstained is vide
++
++
++def _empreinte(dossier: Path) -> dict[str, str]:
++    return {
++        str(f.relative_to(dossier)): hashlib.sha256(f.read_bytes()).hexdigest()
++        for f in sorted(dossier.rglob("*"))
++        if f.is_file()
++    }
++
++
++def test_update_sur_le_vrai_scenario(ctx: RunCtx, tmp_path: Path) -> None:
++    corpus = declare(RACINE / "corpus.yaml")
++    base = ingest(corpus, "markdown+pdf_text", wl_home=tmp_path / "parse")
++    change, apres = appliquer_fichier(
++        base,
++        RACINE / "scenario" / "scenario.yaml",
++        lang=corpus.spec.lang,
++        parser="markdown+pdf_text",
++    )
++    assert change.added and change.removed and change.modified
++    _indexer(ctx, base, tmp_path / "i")
++    avant_fichiers = _empreinte(tmp_path / "i")
++    anciennes = {p.passage_id: p for p in lire_passages(tmp_path / "i")}
++    n = len(_spans(ctx))
++    arch = _arch(ctx)
++    with ctx.scope(post="update"):
++        arch.update(change, apres, tmp_path / "i", tmp_path / "j")
++    nouveaux = _spans(ctx)[n:]
++    assert {s["wl.post"] for s in nouveaux} == {"update"}
++    steps = [s["wl.step"] for s in nouveaux]
++    assert steps.count("llm_wiki.compile") == len(change.added) + len(change.modified)
++    assert steps.count("llm_wiki.fidelity") == 5
++    assert _empreinte(tmp_path / "i") == avant_fichiers
++
++    partis = set(change.removed) | {ancien for ancien, _ in change.modified}
++    for nom in ("passages.jsonl", "pages.json", "lexical/lexical.json", "wiki_fidelity.json"):
++        contenu = (tmp_path / "j" / nom).read_text(encoding="utf-8")
++        assert not [d for d in partis if d in contenu], nom
++    passages = lire_passages(tmp_path / "j")
++    recompiles = {d.doc_id for d in change.added} | {d.doc_id for _, d in change.modified}
++    for p in passages:
++        if p.doc_id not in recompiles:
++            assert p == anciennes[p.passage_id]
++    assert set(_json(tmp_path / "j" / "pages.json")["documents"]) == {
++        d.doc_id for d in apres.documents
++    }
++    arch.load(tmp_path / "j")
++    rep = _repondre(ctx, arch)
++    assert not [c for c in rep.citations if c.anchor_id.split("#")[0] in partis]
++
++
++def test_update_refiltre_les_ancrages_et_reconstruit_les_absents(
++    ctx: RunCtx, tmp_path: Path, caplog: pytest.LogCaptureFixture
++) -> None:
++    d1, d2, d3, d4 = _doc("d1", "un"), _doc("d2", "deux"), _doc("d3", "trois"), _doc("d4", " ")
++    reponses = {
++        "d1.md": _pages(("A", "a", ["d1#h/s0", "d2#h/s0"]), ("B", "b", ["d2#h/s0"])),
++        "d2.md": _pages(),
++        "d3.md": _pages(("C", "c", ["d3#h/s0"])),
++    }
++    ctx.provider.script(  # type: ignore[attr-defined]
++        "wiki_compile", "*", lambda r: reponses[r.inputs["documents"][0]["source_path"]]
++    )
++    _indexer(ctx, _corpus(d1, d2, d4), tmp_path / "i")
++    n = len(_spans(ctx, "llm_wiki.compile"))
++    with caplog.at_level(logging.WARNING, logger=JOURNAL), ctx.scope(post="update"):
++        # d3 est dit inchangé mais absent de l'ancien index ; d4 y figure avec une liste vide.
++        _arch(ctx).update(
++            CorpusChange(removed=("d2",)), _corpus(d1, d3, d4), tmp_path / "i", tmp_path / "j"
++        )
++    assert len(_spans(ctx, "llm_wiki.compile")) == n + 1
++    a, c = lire_passages(tmp_path / "j")
++    assert a.anchor_ids == ("d1#h/s0",) and a.doc_id == "d1" and c.anchor_ids == ("d3#h/s0",)
++    assert "1 Document(s) inchangé(s)" in caplog.text
++    assert "1 page(s) écartée(s), plus aucun Ancrage" in caplog.text
++
++
++def test_sortie_non_conforme_ne_publie_aucun_index(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    ctx.provider.script("wiki_fidelity", "*", "pas du JSON")  # type: ignore[attr-defined]
++    cache = IndexCache(tmp_path / "cache")
++    with pytest.raises(NonConformantOutput):
++        cache.build(ctx, lambda: _arch(ctx), minicorpus)
++    assert list(cache.root.iterdir()) == []
++    assert not cache.has(index_key(minicorpus.fingerprint, _arch(ctx)))
++
++
++@pytest.mark.parametrize("operation", ["index", "update"])
++def test_plafond_remonte(ctx: RunCtx, tmp_path: Path, operation: str) -> None:
++    corpus = _corpus(_doc("d1", "un"))
++    _indexer(ctx, corpus, tmp_path / "i")
++
++    def refuser(requete: Any) -> str:
++        raise BudgetExceeded("plafond")
++
++    ctx.provider.script("wiki_compile", "*", refuser)  # type: ignore[attr-defined]
++    nouveau = _doc("d9", "neuf")
++    arch = _arch(ctx)
++    with ctx.scope(post="indexing"), pytest.raises(BudgetExceeded):
++        if operation == "index":
++            arch.index(_corpus(nouveau), tmp_path / "j")
++        else:
++            arch.update(
++                CorpusChange(added=(nouveau,)),
++                _corpus(corpus.documents[0], nouveau),
++                tmp_path / "i",
++                tmp_path / "j",
++            )
++    assert not (tmp_path / "j").exists()
+diff --git a/tests/unit/report/test_wiki.py b/tests/unit/report/test_wiki.py
+new file mode 100644
+index 0000000..3c45f22
+--- /dev/null
++++ b/tests/unit/report/test_wiki.py
+@@ -0,0 +1,47 @@
++"""Story 7.3 : section de Rapport « Fidélité du wiki »."""
++
++import json
++from pathlib import Path
++from typing import Any
++
++from wavelibrarian.report.wiki import section_fidelite, taux_fidelite
++
++
++def _entree(config: str, tier: int | None, phase: str, claims: int, supported: int) -> Any:
++    pages = [{"page_id": "p", "title": "T", "claims": claims, "supported": supported}]
++    return {
++        "config_id": config,
++        "tier": tier,
++        "phase": phase,
++        "pages": pages if claims else [],
++        "claims": claims,
++        "supported": supported,
++    }
++
++
++def test_taux() -> None:
++    assert taux_fidelite({"claims": 4, "supported": 3}) == 0.75
++    assert taux_fidelite({"claims": 3, "supported": 0}) == 0.0
++    assert taux_fidelite({"claims": 0, "supported": 0}) is None
++
++
++def test_section_absente(tmp_path: Path) -> None:
++    assert section_fidelite(tmp_path) == ""
++
++
++def test_section_triee_par_configuration_palier_phase(tmp_path: Path) -> None:
++    contenu = {
++        "b": _entree("b", None, "base", 0, 0),
++        "a@20@after_update": _entree("a", 20, "after_update", 8, 2),
++        "a@20": _entree("a", 20, "base", 4, 3),
++        "a@5": _entree("a", 5, "base", 2, 2),
++    }
++    (tmp_path / "wiki_fidelity.json").write_text(json.dumps(contenu), encoding="utf-8")
++    lignes = section_fidelite(tmp_path).splitlines()
++    assert lignes[0] == "## Fidélité du wiki"
++    assert lignes[4:] == [
++        "| a | 5 | base | 1 | 2 | 2 | 1.00 |",
++        "| a | 20 | base | 1 | 4 | 3 | 0.75 |",
++        "| a | 20 | after_update | 1 | 8 | 2 | 0.25 |",
++        "| b | all | base | 0 | 0 | 0 | n/d |",
++    ]
+diff --git a/tests/unit/runner/__init__.py b/tests/unit/runner/__init__.py
+new file mode 100644
+index 0000000..74c2879
+--- /dev/null
++++ b/tests/unit/runner/__init__.py
+@@ -0,0 +1 @@
++"""Paquet : distingue ces tests de leurs homonymes d'`architectures/`."""
+diff --git a/tests/unit/runner/test_story_7_3.py b/tests/unit/runner/test_story_7_3.py
+new file mode 100644
+index 0000000..e883824
+--- /dev/null
++++ b/tests/unit/runner/test_story_7_3.py
+@@ -0,0 +1,121 @@
++"""Story 7.3 : copie de `wiki_fidelity.json` dans le dossier d'Exécution."""
++
++import json
++import logging
++from pathlib import Path
++from typing import Any
++
++import pytest
++import yaml
++from typer.testing import CliRunner
++
++from wavelibrarian.cli import app
++
++RACINE = Path(__file__).resolve().parents[3] / "corpora" / "minicorpus"
++DEUX = [
++    {"id": "wiki-a", "architecture": "llm_wiki"},
++    {"id": "wiki-b", "architecture": "llm_wiki", "params": {"fidelity_sample": 2}},
++]
++
++
++def _experience(tmp_path: Path, **champs: Any) -> Path:
++    donnees: dict[str, Any] = {
++        "experiment_id": "exp-7-3",
++        "seed": 42,
++        "profile": "test",
++        "corpus": str(RACINE / "corpus.yaml"),
++        "questions": str(RACINE / "questions.yaml"),
++        "split": "test",
++        "max_questions": 2,
++        "configurations": DEUX,
++        **champs,
++    }
++    chemin = tmp_path / "exp.yaml"
++    chemin.write_text(yaml.safe_dump(donnees, allow_unicode=True), encoding="utf-8")
++    return chemin
++
++
++def _wl_run(chemin: Path, wl_home: Path) -> Path:
++    avant = set((wl_home / "runs").glob("*"))
++    res = CliRunner().invoke(app, ["run", str(chemin)])
++    assert res.exit_code == 0, res.output
++    (dossier,) = set((wl_home / "runs").glob("*")) - avant
++    return dossier
++
++
++def _fidelite(dossier: Path) -> dict[str, Any]:
++    return json.loads((dossier / "wiki_fidelity.json").read_text(encoding="utf-8"))
++
++
++def _reponses(dossier: Path) -> list[dict[str, Any]]:
++    texte = (dossier / "answers.jsonl").read_text(encoding="utf-8")
++    return [json.loads(ligne) for ligne in texte.splitlines()]
++
++
++def test_quatre_entrees_avec_scenario_puis_index_du_cache(tmp_path: Path, wl_home: Path) -> None:
++    chemin = _experience(tmp_path, scenario=str(RACINE / "scenario" / "scenario.yaml"))
++    premier = _fidelite(_wl_run(chemin, wl_home))
++    assert set(premier) == {"wiki-a", "wiki-b", "wiki-a@after_update", "wiki-b@after_update"}
++    for cle, entree in premier.items():
++        config, _, suffixe = cle.partition("@")
++        assert entree["config_id"] == config and entree["tier"] is None
++        assert entree["phase"] == (suffixe or "base")
++        assert len(entree["pages"]) == (5 if config == "wiki-a" else 2)
++        assert entree["claims"] == sum(p["claims"] for p in entree["pages"])
++    assert _fidelite(_wl_run(chemin, wl_home)) == premier  # index servis par le cache
++
++
++def test_une_entree_par_palier(tmp_path: Path, wl_home: Path) -> None:
++    dossier = _wl_run(_experience(tmp_path, tier="all", configurations=DEUX[:1]), wl_home)
++    contenu = _fidelite(dossier)
++    assert len(contenu) > 1
++    assert all(cle == f"wiki-a@{e['tier']}" for cle, e in contenu.items())
++
++
++def test_aucun_fichier_sans_index_qui_en_contienne(tmp_path: Path, wl_home: Path) -> None:
++    bm25 = [{"id": "bm25", "architecture": "bm25_only"}]
++    assert not (
++        _wl_run(_experience(tmp_path, configurations=bm25), wl_home) / "wiki_fidelity.json"
++    ).exists()
++    parfait = _wl_run(_experience(tmp_path, conditions=["perfect_context"]), wl_home)
++    assert not (parfait / "wiki_fidelity.json").exists()
++
++
++def test_source_illisible_avertit_et_repond(
++    tmp_path: Path, wl_home: Path, caplog: pytest.LogCaptureFixture
++) -> None:
++    chemin = _experience(tmp_path, configurations=DEUX[:1])
++    _wl_run(chemin, wl_home)
++    (source,) = (wl_home / "index").glob("*/wiki_fidelity.json")
++    source.write_text("{pas du JSON", encoding="utf-8")
++    with caplog.at_level(logging.WARNING, logger="wavelibrarian.runner.execute"):
++        dossier = _wl_run(chemin, wl_home)
++    assert "Fidélité du wiki illisible pour wiki-a" in caplog.text
++    assert not (dossier / "wiki_fidelity.json").exists()
++    assert [a["status"] for a in _reponses(dossier)] == ["ok", "ok"]
++
++
++@pytest.mark.parametrize("corrompu", [False, True])
++def test_reprise_conserve_les_entrees_anterieures(
++    tmp_path: Path, wl_home: Path, corrompu: bool
++) -> None:
++    dossier = _wl_run(_experience(tmp_path), wl_home)
++    complet = _fidelite(dossier)
++    # Arrêt simulé pendant la seconde Configuration : ses Réponses et son entrée manquent.
++    reponses = [a for a in _reponses(dossier) if a["config_id"] == "wiki-a"]
++    (dossier / "answers.jsonl").write_text(
++        "".join(json.dumps(a) + "\n" for a in reponses), encoding="utf-8"
++    )
++    anterieur = "{pas du JSON" if corrompu else json.dumps({"wiki-a": complet["wiki-a"]})
++    (dossier / "wiki_fidelity.json").write_text(anterieur, encoding="utf-8")
++    manifeste = json.loads((dossier / "manifest.json").read_text(encoding="utf-8"))
++    manifeste["status"] = "failed"
++    (dossier / "manifest.json").write_text(json.dumps(manifeste), encoding="utf-8")
++    res = CliRunner().invoke(app, ["run", str(tmp_path / "exp.yaml"), "--reprendre", dossier.name])
++    assert res.exit_code == 0, res.output
++    if corrompu:  # avertissement, fichier laissé tel quel, Réponses produites
++        assert (dossier / "wiki_fidelity.json").read_text(encoding="utf-8") == anterieur
++        assert {a["status"] for a in _reponses(dossier)} == {"ok"}
++        assert len(_reponses(dossier)) == 4
++    else:
++        assert _fidelite(dossier) == complet

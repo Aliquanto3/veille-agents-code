@@ -1,0 +1,1303 @@
+diff --git a/src/wavedevsecops/engine/__init__.py b/src/wavedevsecops/engine/__init__.py
+index 514ee90..ba598ce 100644
+--- a/src/wavedevsecops/engine/__init__.py
++++ b/src/wavedevsecops/engine/__init__.py
+@@ -39,7 +39,14 @@ from wavedevsecops.engine.operations import (
+     StepOutcome,
+     WorkspaceEngine,
+ )
+-from wavedevsecops.engine.runfile import RUN_SCHEMA_VERSION, RunFileError, load_run, save_run
++from wavedevsecops.engine.resume import ResumeCheck, check_resume, resume_position
++from wavedevsecops.engine.runfile import (
++    RUN_SCHEMA_VERSION,
++    FutureRunFileError,
++    RunFileError,
++    load_run,
++    save_run,
++)
+ from wavedevsecops.engine.snapshots import (
+     RestoreFailed,
+     Snapshot,
+@@ -73,6 +80,10 @@ __all__ = [
+     "PreparedWorkspace",
+     "Projection",
+     "RunFileError",
++    "FutureRunFileError",
++    "ResumeCheck",
++    "check_resume",
++    "resume_position",
+     "StaleOperation",
+     "StepOutcome",
+     "StepRunner",
+diff --git a/src/wavedevsecops/engine/manager.py b/src/wavedevsecops/engine/manager.py
+index 967d816..6ee0e9c 100644
+--- a/src/wavedevsecops/engine/manager.py
++++ b/src/wavedevsecops/engine/manager.py
+@@ -38,6 +38,8 @@ from wavedevsecops.engine.operations import (
+     WorkspaceEngine,
+ )
+ from wavedevsecops.engine.pipeline import RUNNERS, PipelineRunner, scenario_enabled
++from wavedevsecops.engine.resume import ResumeCheck, check_resume
++from wavedevsecops.engine.runfile import FutureRunFileError, RunFileError, load_run
+ from wavedevsecops.engine.snapshots import (
+     RESTORED_KEY,
+     pending_restore,
+@@ -302,7 +304,45 @@ class WorkspaceManager:
+         op = setup_operation(loaded, track, self.settings, git_path=self._git_path, replace=replace)
+         return engine, engine.submit(op)
+ 
+-    def _open(self, workspace_id: str, layout: Layout) -> tuple[WorkspaceEngine, list[_Active]]:
++    def check_resume(self, loaded: LoadedScenario, track: str) -> ResumeCheck:
++        """Contrôle de reprise, sans ouvrir l'espace ni rien écrire."""
++        workspace_id = workspace_id_for(track, loaded.scenario.key)
++        layout = self.layout(workspace_id)
++        with self._lock:
++            stopping = self._stopping.get(workspace_id)
++            live = workspace_id in self._active or (stopping is not None and stopping.alive)
++        git = Git.for_workspace(self._resolved_git(), layout.root, self.settings)
++        return check_resume(layout, git, loaded, live=live)
++
++    def restart(
++        self, loaded: LoadedScenario, track: str
++    ) -> tuple[WorkspaceEngine, Future[OpResult]]:
++        """« Recommencer » depuis le catalogue : admis sur un espace disparu ou abîmé, jamais
++        sur un `run.json` d'une version future."""
++        from wavedevsecops.engine.restart import restart_operation  # noqa: PLC0415 - cycle
++
++        workspace_id = workspace_id_for(track, loaded.scenario.key)
++        layout = self.layout(workspace_id)
++        try:
++            load_run(layout)
++        except FutureRunFileError:
++            raise
++        except RunFileError:
++            pass  # absent ou illisible : reconstruit
++        git_path = self._resolved_git()
++        with self._lock:
++            active = self._active.get(workspace_id)
++            if active is not None:
++                self._active.move_to_end(workspace_id)
++                engine, evicted = active.engine, []
++            else:
++                engine, evicted = self._open(workspace_id, layout, rebuild=True)
++        self._sleep_all(evicted)
++        return engine, engine.submit(restart_operation(git_path))
++
++    def _open(
++        self, workspace_id: str, layout: Layout, *, rebuild: bool = False
++    ) -> tuple[WorkspaceEngine, list[_Active]]:
+         if self._closed:
+             raise OperationRefused("WaveDevSecOps s'arrête : l'espace ne peut plus être ouvert.")
+         stopping = self._stopping.get(workspace_id)
+@@ -330,6 +370,7 @@ class WorkspaceManager:
+             panel=self._steps.panel,
+             progress=self._progress,
+             replay=self._steps.replay,
++            rebuild=rebuild,
+         )
+         runner = PipelineRunner(
+             engine,
+diff --git a/src/wavedevsecops/engine/operations.py b/src/wavedevsecops/engine/operations.py
+index 972eec8..827a32b 100644
+--- a/src/wavedevsecops/engine/operations.py
++++ b/src/wavedevsecops/engine/operations.py
+@@ -28,7 +28,12 @@ from pydantic import BaseModel
+ 
+ from wavedevsecops.config import Settings
+ from wavedevsecops.contracts import AppError
+-from wavedevsecops.engine.runfile import load_run, save_run
++from wavedevsecops.engine.runfile import (
++    FutureRunFileError,
++    RunFileError,
++    load_run,
++    save_run,
++)
+ from wavedevsecops.events import (
+     SEQUENCE_KINDS,
+     AppErrorPayload,
+@@ -307,11 +312,14 @@ class WorkspaceEngine:
+         panel: Callable[[WorkspaceEngine], dict[str, Any] | None] | None = None,
+         progress: ProgressStore | None = None,
+         replay: Callable[[WorkspaceEngine], list[dict[str, Any]]] | None = None,
++        rebuild: bool = False,
+     ) -> None:
+         """`progress` reçoit les faits du premier passage ; `replay` rend, au démarrage, ceux que
+-        `run.json` établit déjà (les doublons sont ignorés : seuls les manquants s'ajoutent)."""
++        `run.json` établit déjà (les doublons sont ignorés : seuls les manquants s'ajoutent).
++        `rebuild` : la file va reconstruire l'espace, un `run.json` illisible est admis."""
+         self.workspace_id = workspace_id
+         self.git_path = git_path
++        self._rebuild = rebuild
+         self._current: OpContext | None = None
+         self.layout = layout
+         self.events = log_
+@@ -342,7 +350,14 @@ class WorkspaceEngine:
+     def _read_epoch(self) -> int:
+         if not self.layout.run_json.exists():
+             return 0
+-        epoch = load_run(self.layout).get("epoch", 0)
++        try:
++            epoch = load_run(self.layout).get("epoch", 0)
++        except FutureRunFileError:
++            raise
++        except RunFileError:
++            if not self._rebuild:
++                raise
++            return 0
+         return epoch if isinstance(epoch, int) and epoch >= 0 else 0
+ 
+     def _read_rest(self) -> EngineStateName:
+@@ -374,6 +389,18 @@ class WorkspaceEngine:
+         if data.get("epoch") != self.epoch:
+             save_run(self.layout, {**data, "epoch": self.epoch})
+ 
++    def _record_fingerprint(self, digest: str) -> None:
++        """`run.json.last_fingerprint` : dernier état vu par l'application, référence de la
++        reprise (story 6.4). Un échec ne bloque pas la file."""
++        try:
++            if not digest or not self.layout.run_json.exists():
++                return
++            data = load_run(self.layout)
++            if data.get("last_fingerprint") != digest:
++                save_run(self.layout, {**data, "last_fingerprint": digest})
++        except Exception:  # noqa: BLE001 - la référence de reprise n'est pas vitale
++            log.exception("Empreinte de %s non enregistrée", self.workspace_id)
++
+     @property
+     def state(self) -> EngineStateName:
+         return self._state
+@@ -612,6 +639,7 @@ class WorkspaceEngine:
+             self.last_projection = self._projector(ctx)
+         except Exception:  # noqa: BLE001 - un espace illisible reste ouvrable
+             log.exception("Projection d'ouverture de %s", self.workspace_id)
++        self._record_fingerprint(self.last_projection.fingerprint)
+         self.publish(
+             Kind.STATE_PROJECTED,
+             StateProjected(
+@@ -693,6 +721,7 @@ class WorkspaceEngine:
+             if not projected:
+                 return OpResult(op.op_id, code if ok else None, None)
+             self.last_projection = projection
++            self._record_fingerprint(projection.fingerprint)
+             self.publish(
+                 Kind.STATE_PROJECTED,
+                 StateProjected(
+diff --git a/src/wavedevsecops/engine/resume.py b/src/wavedevsecops/engine/resume.py
+new file mode 100644
+index 0000000..3c2ed19
+--- /dev/null
++++ b/src/wavedevsecops/engine/resume.py
+@@ -0,0 +1,103 @@
++"""Reprendre le dernier scénario (Story 6.4) : contrôle de l'espace et rang de l'étape.
++
++Ce module ne fait que lire : `check_resume` précède toute ouverture de l'espace, qui
++remplacerait l'empreinte de référence (`run.json.last_fingerprint`).
++"""
++
++from __future__ import annotations
++
++import logging
++from dataclasses import dataclass
++
++from wavedevsecops.contracts import AppError
++from wavedevsecops.engine.fingerprint import fingerprint
++from wavedevsecops.engine.runfile import FutureRunFileError, RunFileError, load_run
++from wavedevsecops.engine.steps import content_incompatible
++from wavedevsecops.github_sim import FutureGithubSimError
++from wavedevsecops.gitio import Git
++from wavedevsecops.progress.facts import ScenarioProgress
++from wavedevsecops.scenarios import LoadedScenario
++from wavedevsecops.scenarios.model import Scenario
++from wavedevsecops.wsfs import Layout
++
++log = logging.getLogger("wavedevsecops")
++
++RESUME_BLOCKED_TEXT = "Ce scénario ne peut pas reprendre là où vous l'aviez laissé."
++
++
++@dataclass(frozen=True)
++class ResumeCheck:
++    ok: bool
++    cause: str
++    """`""`, `missing`, `restore_failed`, `content_changed` ou `fingerprint`."""
++
++
++def _refused(cause: str) -> ResumeCheck:
++    return ResumeCheck(False, cause)
++
++
++def check_resume(
++    layout: Layout, git: Git, loaded: LoadedScenario, *, live: bool = False
++) -> ResumeCheck:
++    """L'espace conservé correspond-il encore à ce que `run.json` enregistre ?
++
++    `live` : une file tourne sur l'espace, le surveillant suit ses changements et l'empreinte
++    n'est pas comparée. Lève `FutureRunFileError` ou `FutureGithubSimError` (fichier d'une
++    version future, à ne pas toucher).
++    """
++    try:
++        run = load_run(layout)
++    except FutureRunFileError:
++        raise
++    except RunFileError:
++        return _refused("missing")
++    if run.get("restore_failed"):
++        return _refused("restore_failed")
++    step_id = run.get("step_id")
++    unknown = step_id is not None and step_id not in [s.step_id for s in loaded.scenario.steps]
++    if unknown or content_incompatible(run, loaded.scenario, loaded.content_hash):
++        return _refused("content_changed")
++    if isinstance(run.get("restoring"), dict):
++        return ResumeCheck(True, "")  # l'ouverture termine la copie avant toute autre opération
++    if not ((layout.repo / ".git").exists() and layout.origin.is_dir()):
++        return _refused("missing")
++    expected = run.get("last_fingerprint")
++    if live or not expected:
++        return ResumeCheck(True, "")
++    try:
++        current = fingerprint(layout, git)
++    except FutureGithubSimError:
++        raise
++    except (AppError, OSError):  # dépôt ou `github.json` abîmé : « Recommencer » reconstruit
++        log.warning("Empreinte de %s non calculable à la reprise", layout.root.name)
++        return _refused("fingerprint")
++    return ResumeCheck(True, "") if current == expected else _refused("fingerprint")
++
++
++def resume_position(
++    layout: Layout, scenario: Scenario, progress: ScenarioProgress | None
++) -> tuple[int, int] | None:
++    """`(rang, total)` de l'étape à reprendre ; `None` : scénario sans étape ou terminé.
++
++    Le rang vient de `run.json` ; illisible (ou étape inconnue), de la première étape que les
++    faits ne disent pas validée.
++    """
++    ids = [s.step_id for s in scenario.steps]
++    if not ids:
++        return None
++    try:
++        step_id = load_run(layout).get("step_id")
++    except RunFileError:
++        pass
++    else:
++        if step_id is None:
++            return None
++        if step_id in ids:
++            return ids.index(step_id) + 1, len(ids)
++    if progress is not None and progress.state == "done":
++        return None
++    validated = set(progress.steps_validated) if progress is not None else set()
++    for number, step_id in enumerate(ids, start=1):
++        if step_id not in validated:
++            return number, len(ids)
++    return None
+diff --git a/src/wavedevsecops/engine/runfile.py b/src/wavedevsecops/engine/runfile.py
+index a4a41f4..d464a56 100644
+--- a/src/wavedevsecops/engine/runfile.py
++++ b/src/wavedevsecops/engine/runfile.py
+@@ -24,6 +24,10 @@ class RunFileError(AppError):
+     """`run.json` absent, illisible ou d'une version future."""
+ 
+ 
++class FutureRunFileError(RunFileError):
++    """`run.json` d'une version future : à ne pas modifier, contrairement à un fichier abîmé."""
++
++
+ def load_run(layout: Layout) -> dict[str, Any]:
+     """Lit `run.json` et le met à la version courante (en mémoire)."""
+     path = layout.run_json
+@@ -41,7 +45,7 @@ def load_run(layout: Layout) -> dict[str, Any]:
+             "Recommencez le scénario pour reconstruire l'espace.",
+         )
+     if version > RUN_SCHEMA_VERSION:
+-        raise RunFileError(
++        raise FutureRunFileError(
+             "Cet espace a été créé par une version plus récente de WaveDevSecOps.",
+             "Mettez WaveDevSecOps à jour pour le rouvrir.",
+         )
+diff --git a/src/wavedevsecops/engine/steps.py b/src/wavedevsecops/engine/steps.py
+index 079ed18..bc47b60 100644
+--- a/src/wavedevsecops/engine/steps.py
++++ b/src/wavedevsecops/engine/steps.py
+@@ -73,6 +73,21 @@ def _state_from_views(views: dict[str, Any] | None) -> RepoState | None:
+         return None
+ 
+ 
++def content_incompatible(run: dict[str, Any], scenario: Scenario, current_hash: str) -> bool:
++    """Vrai si le contenu a changé depuis l'ouverture de l'espace au point que ses étapes ne sont
++    plus celles de `run.json` (AD-20). Une retouche qui garde les étapes reste compatible."""
++    recorded = run.get("content_hash")
++    if not isinstance(recorded, str) or current_hash == recorded:
++        return False
++    ids = [s.step_id for s in scenario.steps]
++    known = run.get("step_ids")
++    if isinstance(known, list):
++        return known != ids
++    # espace antérieur à `step_ids` : les étapes citées par `run.json` doivent exister
++    cited = [run.get("step_id"), *(run.get("validated") or [])]
++    return any(c and c not in ids for c in cited)
++
++
+ def _public_quiz(quiz: Any) -> dict[str, Any] | None:
+     """Ce que le panneau montre d'un quiz en attente de rétablissement (pas l'instantané)."""
+     if not isinstance(quiz, dict):
+@@ -122,8 +137,7 @@ class StepRunner:
+         """Encart « Recommencer » quand le contenu du scénario a changé de façon incompatible
+         depuis l'ouverture de l'espace (AD-20) : ses étapes ne sont plus celles de `run.json`.
+         Une retouche de texte qui garde les étapes ne déclenche rien."""
+-        recorded = run.get("content_hash")
+-        if not isinstance(recorded, str):
++        if not isinstance(run.get("content_hash"), str):
+             return None
+         path = self._settings.scenarios_path() / f"{scenario.scenario_id}.{scenario.mode}.yaml"
+         try:
+@@ -135,16 +149,9 @@ class StepRunner:
+                 self._hashes[path] = cached
+         except (OSError, UnicodeDecodeError):
+             return None
+-        if cached[1] == recorded:
++        if not content_incompatible(run, scenario, cached[1]):
+             return None
+-        ids = [s.step_id for s in scenario.steps]
+-        known = run.get("step_ids")
+-        if isinstance(known, list):
+-            incompatible = known != ids
+-        else:  # espace antérieur à `step_ids` : les étapes citées par `run.json` doivent exister
+-            cited = [run.get("step_id"), *(run.get("validated") or [])]
+-            incompatible = any(c and c not in ids for c in cited)
+-        return {"text": CONTENT_CHANGED_TEXT} if incompatible else None
++        return {"text": CONTENT_CHANGED_TEXT}
+ 
+     def _run(self, layout: Layout) -> dict[str, Any] | None:
+         return load_run(layout) if layout.run_json.exists() else None
+diff --git a/src/wavedevsecops/github_sim/__init__.py b/src/wavedevsecops/github_sim/__init__.py
+index 51d2fb3..d6033d2 100644
+--- a/src/wavedevsecops/github_sim/__init__.py
++++ b/src/wavedevsecops/github_sim/__init__.py
+@@ -70,6 +70,10 @@ class GithubSimError(AppError):
+     """Le GitHub simulé refuse ou ne peut pas lire son état."""
+ 
+ 
++class FutureGithubSimError(GithubSimError):
++    """`github.json` d'une version future : à ne pas modifier (AD-20)."""
++
++
+ class StaleCheck(GithubSimError):
+     """Résultat d'un check calculé pour des SHA qui ne sont plus ceux de la PR (AD-10)."""
+ 
+@@ -127,7 +131,7 @@ def _read_raw(layout: Layout) -> dict[str, Any] | None:
+             "Recommencez le scénario pour reconstruire l'espace.",
+         )
+     if version > GITHUB_SCHEMA_VERSION:
+-        raise GithubSimError(
++        raise FutureGithubSimError(
+             "L'état du GitHub simulé de cet espace vient d'une version plus récente de "
+             "WaveDevSecOps.",
+             "Mettez WaveDevSecOps à jour pour rouvrir cet espace.",
+diff --git a/src/wavedevsecops/progress/facts.py b/src/wavedevsecops/progress/facts.py
+index eec774a..2fa421f 100644
+--- a/src/wavedevsecops/progress/facts.py
++++ b/src/wavedevsecops/progress/facts.py
+@@ -195,6 +195,31 @@ class ProgressStore:
+                 write_json_atomic(self.data_dir / FILENAME, {**data, "facts": stored})
+             return added
+ 
++    def record_opened(self, track: str, scenario_id: str, mode: str) -> None:
++        """Remplace le dernier scénario ouvert (`last_opened`) ; les faits ne changent pas."""
++        with self._lock:
++            now = datetime.now().astimezone()
++            data = ensure_progress(self.data_dir, now)
++            last = {
++                "track": track,
++                "scenario_id": scenario_id,
++                "mode": mode,
++                "at": now.isoformat(timespec="seconds"),
++            }
++            write_json_atomic(self.data_dir / FILENAME, {**data, "last_opened": last})
++
++    def last_opened(self) -> tuple[str, str, str] | None:
++        """`(parcours, scenario_id, mode)` du dernier scénario ouvert (AD-14), ou `None`."""
++        with self._lock:
++            path = self.data_dir / FILENAME
++            if not path.exists():
++                return None
++            last = _read_json(path).get("last_opened")
++        if not isinstance(last, dict):
++            return None
++        found = (last.get("track"), last.get("scenario_id"), last.get("mode"))
++        return found if all(isinstance(part, str) and part for part in found) else None
++
+     def progress(self, track: str, scenario_id: str, mode: str) -> ScenarioProgress:
+         """États dérivés d'un scénario (une lecture du fichier)."""
+         return derive(self.facts(), track, scenario_id, mode)
+diff --git a/src/wavedevsecops/web/catalogue.py b/src/wavedevsecops/web/catalogue.py
+index cce9989..3462ea7 100644
+--- a/src/wavedevsecops/web/catalogue.py
++++ b/src/wavedevsecops/web/catalogue.py
+@@ -34,13 +34,16 @@ from wavedevsecops.engine import (
+     WorkspaceManager,
+     WorkspaceNotFound,
+     parse_workspace_id,
++    resume_position,
+     workspace_id_for,
+ )
++from wavedevsecops.engine.resume import RESUME_BLOCKED_TEXT
+ from wavedevsecops.progress import report as progress_report
+ from wavedevsecops.progress.facts import ProgressStore, ScenarioProgress
+ from wavedevsecops.scenarios import LoadedScenario, ScenarioError, load_scenario, scenario_files
+ from wavedevsecops.scenarios.order import SOCLE_SECTION, catalogue_rank
+ from wavedevsecops.web.shell import TRACKS, track_options
++from wavedevsecops.wsfs import Layout
+ 
+ log = logging.getLogger("wavedevsecops")
+ 
+@@ -314,7 +317,9 @@ def catalogue_body(settings: Settings, track: str | None = None) -> dict[str, An
+     }
+     if track is None:
+         return body
+-    progress = ProgressStore.for_dir(settings.resolved_data_dir()).all_progress()
++    store = ProgressStore.for_dir(settings.resolved_data_dir())
++    progress = store.all_progress()
++    last_opened = store.last_opened()
+     labels = tool_labels(settings)
+     probed: dict[str, bool] = {}
+     grouped: dict[str, dict[str, Any]] = {}
+@@ -350,6 +355,18 @@ def catalogue_body(settings: Settings, track: str | None = None) -> dict[str, An
+                 "diagnostic_text": DIAGNOSTIC_TEXT,
+                 "diagnostic_path": DIAGNOSTIC_PATH,
+             }
++        elif last_opened == (track, scenario.scenario_id, scenario.mode):
++            layout = Layout.for_scenario(
++                settings.workspaces_path(), track, scenario.scenario_id, scenario.mode
++            )
++            position = resume_position(layout, scenario, done)
++            if position is not None:
++                number, total = position
++                mode["resume"] = {
++                    "step_number": number,
++                    "step_total": total,
++                    "text": f"Étape {number} sur {total}",
++                }
+         entry["modes"].append(mode)
+     scenarios = sorted(grouped.values(), key=lambda s: catalogue_rank(s["scenario_id"]))
+     for number, entry in enumerate(scenarios, start=1):
+@@ -434,6 +451,9 @@ def install_catalogue_routes(app: FastAPI, manager: WorkspaceManager, settings:
+             scenario_id, mode = str(body["scenario_id"]), str(body["mode"])
+         except UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError:
+             return _refusal(422, "La demande d'ouverture est illisible. Rechargez la page.")
++        resume, restart = body.get("resume") is True, body.get("restart") is True
++        if resume and restart:
++            return _refusal(422, "La demande d'ouverture est illisible. Rechargez la page.")
+         loaded = await asyncio.to_thread(find, scenario_id, mode)
+         if loaded is None:
+             return _refusal(404, "Ce scénario n'existe pas. Revenez au catalogue.")
+@@ -451,8 +471,9 @@ def install_catalogue_routes(app: FastAPI, manager: WorkspaceManager, settings:
+             )
+         workspace_id = workspace_id_for(track, loaded.scenario.key)
+ 
+-        def open_it() -> bool:
+-            """Vrai si l'espace est en préparation, faux s'il existait déjà.
++        def open_it() -> bool | None:
++            """Vrai si l'espace est en préparation, faux s'il existait déjà, `None` si la
++            reprise est refusée.
+ 
+             Vérifier puis créer se fait sous verrou, et un `setup` encore en cours compte comme
+             une préparation : un double clic ne lance qu'un `setup`.
+@@ -462,6 +483,16 @@ def install_catalogue_routes(app: FastAPI, manager: WorkspaceManager, settings:
+                 if pending is not None and not pending.done():
+                     return True
+                 preparing.pop(workspace_id, None)
++                if restart:
++                    _engine, future = manager.restart(loaded, track)
++                    preparing[workspace_id] = future
++                    return True
++                if resume:
++                    # Contrôle avant toute ouverture ; rien n'est créé ni réparé.
++                    if not manager.check_resume(loaded, track).ok:
++                        return None
++                    manager.get(workspace_id)
++                    return False
+                 if manager.layout(workspace_id).root.is_dir():
+                     manager.get(workspace_id)
+                     return False
+@@ -475,6 +506,19 @@ def install_catalogue_routes(app: FastAPI, manager: WorkspaceManager, settings:
+             return _refusal(409, refused.reason_text)
+         except AppError as error:
+             return _refusal(409, f"{error.cause_text} {error.action_text}")
++        if is_preparing is None:
++            return JSONResponse(
++                {"reason_text": RESUME_BLOCKED_TEXT, "resume_blocked": True}, status_code=409
++            )
++
++        def record() -> None:
++            try:
++                store = ProgressStore.for_dir(settings.resolved_data_dir())
++                store.record_opened(track, loaded.scenario.scenario_id, loaded.scenario.mode)
++            except Exception:  # noqa: BLE001 - le suivi ne bloque pas l'ouverture
++                log.exception("Dernier scénario ouvert non enregistré (%s)", workspace_id)
++
++        await asyncio.to_thread(record)
+         return JSONResponse(
+             {
+                 "workspace_id": workspace_id,
+diff --git a/src/wavedevsecops/web/static/css/catalogue.css b/src/wavedevsecops/web/static/css/catalogue.css
+index 43f31a8..676fc75 100644
+--- a/src/wavedevsecops/web/static/css/catalogue.css
++++ b/src/wavedevsecops/web/static/css/catalogue.css
+@@ -111,6 +111,23 @@
+   text-decoration: underline;
+ }
+ 
++/* Reprendre (Story 6.4) : deux boutons et un encart dans la colonne étroite. */
++.scenario-mode button[data-action="resume"] {
++  margin-bottom: var(--space-2);
++}
++
++.scenario-mode-blocked .notice-card {
++  margin-top: var(--space-2);
++  padding: var(--space-2);
++  overflow-wrap: anywhere;
++}
++
++.scenario-mode-blocked .notice-actions {
++  display: flex;
++  flex-wrap: wrap;
++  gap: var(--space-2);
++}
++
+ /* Export du rapport (Story 6.5) : pied du catalogue et report-preview. */
+ .report-entry {
+   margin-top: var(--space-6);
+diff --git a/src/wavedevsecops/web/static/js/catalogue.js b/src/wavedevsecops/web/static/js/catalogue.js
+index b484a42..32e1657 100644
+--- a/src/wavedevsecops/web/static/js/catalogue.js
++++ b/src/wavedevsecops/web/static/js/catalogue.js
+@@ -5,13 +5,14 @@
+ // que ce que dit le serveur (AD-2) : ordre, états, textes et disponibilité viennent de
+ // `GET /api/catalogue?track=…`.
+ import { el } from "./dom.js";
++import { restartFoot } from "./restart.js";
+ 
+ export const NO_SCENARIO_TEXT = "Aucun scénario n'est déclaré dans cette installation.";
+ 
+ export async function openMode(
+   scenario,
+   mode,
+-  { fetchImpl = (...a) => fetch(...a), track = null } = {},
++  { fetchImpl = (...a) => fetch(...a), track = null, resume = false, restart = false } = {},
+ ) {
+   const response = await fetchImpl("/api/open", {
+     method: "POST",
+@@ -21,10 +22,16 @@ export async function openMode(
+       scenario_id: scenario.scenario_id,
+       mode: mode.mode,
+       ...(track || mode.track ? { track: track || mode.track } : {}),
++      ...(resume ? { resume: true } : {}),
++      ...(restart ? { restart: true } : {}),
+     }),
+   });
+   const body = await response.json();
+-  if (!response.ok) throw new Error(body.reason_text || "Le scénario n'a pas pu s'ouvrir.");
++  if (!response.ok) {
++    const error = new Error(body.reason_text || "Le scénario n'a pas pu s'ouvrir.");
++    error.resumeBlocked = body.resume_blocked === true;
++    throw error;
++  }
+   return body;
+ }
+ 
+@@ -61,6 +68,55 @@ export function renderPicker(container, catalogue, onPick) {
+   return group;
+ }
+ 
++/** Encart d'une reprise refusée : texte du serveur, puis « Recommencer » et sa confirmation. */
++function resumeBlockedNotice(text, onRestart) {
++  const card = el("div", "notice-card notice-warning", { role: "alert" });
++  const message = el("p", "notice-explanation");
++  message.textContent = text;
++  card.append(message);
++  let foot = null;
++  const draw = (confirming) => {
++    const next = restartFoot({
++      confirming,
++      onAsk: () => draw(true),
++      onConfirm: onRestart,
++      onCancel: () => draw(false),
++    });
++    if (foot) foot.remove();
++    card.append(next);
++    foot = next;
++    next.querySelector("button").focus();
++  };
++  return { card, show: () => draw(false) };
++}
++
++/** « Reprendre » et son encart ; les autres erreurs vont dans l'alerte de la colonne. */
++function resumeParts(scenario, mode, onOpen, alert) {
++  const blocked = el("div", "scenario-mode-blocked");
++  const button = el("button", "btn btn-primary", { type: "button", "data-action": "resume" });
++  button.textContent = "Reprendre";
++  button.setAttribute("aria-label", `Reprendre ${scenario.title} en mode ${mode.mode}`);
++  const open = async (options) => {
++    alert.textContent = "";
++    try {
++      await onOpen(scenario, mode, options);
++    } catch (err) {
++      if (!err.resumeBlocked) {
++        alert.textContent = err.message;
++        return;
++      }
++      const notice = resumeBlockedNotice(err.message, () => open({ restart: true }));
++      blocked.replaceChildren(notice.card);
++      notice.show(); // le focus ne prend que sur un élément déjà dans la page
++    }
++  };
++  button.addEventListener("click", () => {
++    blocked.replaceChildren();
++    return open({ resume: true });
++  });
++  return { button, blocked };
++}
++
+ function modeColumn(scenario, mode, onOpen) {
+   const column = el("div", "scenario-mode", {
+     "data-mode": mode.mode,
+@@ -85,9 +141,10 @@ function modeColumn(scenario, mode, onOpen) {
+   const state = el("p", "scenario-mode-state");
+   state.textContent = mode.state_text;
+   column.append(state);
+-  if (mode.detail_text) {
++  const detailText = mode.resume ? mode.resume.text : mode.detail_text;
++  if (detailText) {
+     const detail = el("p", "scenario-mode-detail");
+-    detail.textContent = mode.detail_text;
++    detail.textContent = detailText;
+     column.append(detail);
+   }
+   const alert = el("p", "scenario-card-alert", { role: "alert" });
+@@ -102,7 +159,12 @@ function modeColumn(scenario, mode, onOpen) {
+       alert.textContent = err.message;
+     }
+   });
+-  column.append(button, alert);
++  if (mode.resume) {
++    const resume = resumeParts(scenario, mode, onOpen, alert);
++    column.append(resume.button, button, resume.blocked, alert);
++  } else {
++    column.append(button, alert);
++  }
+   return column;
+ }
+ 
+@@ -123,7 +185,7 @@ function card(scenario, onOpen) {
+ 
+ /**
+  * Dessine le catalogue dans `container`. Sans parcours choisi (`catalogue.track` nul), seul le
+- * `path-picker` apparaît ; `onPick(track)` reçoit le choix. `onOpen(scenario, mode)` ouvre l'espace.
++ * `path-picker` apparaît ; `onPick(track)` reçoit le choix. `onOpen(scenario, mode, options)` ouvre l'espace.
+  */
+ export function renderCatalogue(container, catalogue, onOpen, onPick = () => {}) {
+   container.replaceChildren();
+diff --git a/src/wavedevsecops/web/static/js/main.js b/src/wavedevsecops/web/static/js/main.js
+index 73fc34f..3403b22 100644
+--- a/src/wavedevsecops/web/static/js/main.js
++++ b/src/wavedevsecops/web/static/js/main.js
+@@ -93,8 +93,8 @@ async function showCatalogue(container) {
+     renderCatalogue(
+       container,
+       catalogue,
+-      async (scenario, mode) => {
+-        const opened = await openMode(scenario, mode, { track: catalogue.track });
++      async (scenario, mode, options = {}) => {
++        const opened = await openMode(scenario, mode, { ...options, track: catalogue.track });
+         window.location.assign(workspacePath(opened.workspace_id));
+       },
+       (picked) => {
+diff --git a/tests/test_catalogue_dom.py b/tests/test_catalogue_dom.py
+index eccc13b..5ad1485 100644
+--- a/tests/test_catalogue_dom.py
++++ b/tests/test_catalogue_dom.py
+@@ -213,3 +213,114 @@ console.log(JSON.stringify(seen));
+         [422, ""],
+         [502, ""],
+     ]
++
++
++RESUME_MODE = {
++    "mode": "A",
++    "track": "llm",
++    "workspace_id": "llm.x.A",
++    "state": "in_progress",
++    "state_text": "En cours",
++    "detail_text": "1 indice",
++    "available": True,
++    "resume": {"step_number": 2, "step_total": 3, "text": "Étape 2 sur 3"},
++}
++RESUME_SCENARIO = {"scenario_id": "x", "title": "Titre", "number": 1, "modes": [RESUME_MODE]}
++RESUME_SECTION = {"key": "s", "title": "S", "subtitle": "s", "scenarios": [RESUME_SCENARIO]}
++RESUME_CATALOGUE = {
++    "track": "llm",
++    "tracks": TRACKS,
++    "picker": {"question": QUESTION},
++    "sections": [RESUME_SECTION],
++}
++
++
++def test_reprendre_encart_et_confirmation(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        f"""
++const calls = [];
++let blocked = true;
++renderCatalogue(main, {json.dumps(RESUME_CATALOGUE)}, async (s, m, options) => {{
++  calls.push(options || null);
++  if (options && options.resume && blocked) {{
++    const e = new Error("Ne peut pas reprendre."); e.resumeBlocked = true; throw e;
++  }}
++  if (options && options.resume) throw new Error("Autre refus.");
++}});
++const click = async (s) => {{
++  $(s).dispatchEvent(makeEvent("click"));
++  await new Promise((r) => setTimeout(r, 0));
++}};
++const focused = () => document.activeElement.getAttribute("data-action");
++const before = {{
++  detail: $(".scenario-mode-detail").textContent,
++  actions: $$(".scenario-mode button").map((b) => b.getAttribute("data-action") || "open"),
++  cls: $('[data-action="resume"]').className,
++  label: $('[data-action="resume"]').getAttribute("aria-label"),
++}};
++await click('[data-action="resume"]');
++const card = $(".notice-card");
++const notice = {{
++  cls: card.className,
++  role: card.getAttribute("role"),
++  text: $(".notice-explanation").textContent,
++  focus: focused(),
++  alert: $(".scenario-card-alert").textContent,
++}};
++await click('[data-action="restart-ask"]');
++const asked = focused();
++await click('[data-action="restart-cancel"]');
++const cancelled = [focused(), calls.length];
++await click('[data-action="restart-ask"]');
++await click('[data-action="restart-confirm"]');
++blocked = false;
++await click('[data-action="resume"]');
++const after = [$$(".notice-card").length, $(".scenario-card-alert").textContent];
++console.log(JSON.stringify({{ before, notice, asked, cancelled, calls, after }}));
++""",
++    )
++    assert out["before"] == {
++        "detail": "Étape 2 sur 3",
++        "actions": ["resume", "open"],
++        "cls": "btn btn-primary",
++        "label": "Reprendre Titre en mode A",
++    }
++    assert out["notice"] == {
++        "cls": "notice-card notice-warning",
++        "role": "alert",
++        "text": "Ne peut pas reprendre.",
++        "focus": "restart-ask",
++        "alert": "",
++    }
++    assert out["asked"] == "restart-cancel"
++    assert out["cancelled"] == ["restart-ask", 1]
++    assert out["calls"] == [{"resume": True}, {"restart": True}, {"resume": True}]
++    assert out["after"] == [0, "Autre refus."]
++
++
++def test_open_mode_transmet_resume_restart_et_le_refus(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        """
++const bodies = [];
++const ok = async (u, init) => {
++  bodies.push(JSON.parse(init.body));
++  return { ok: true, json: async () => ({}) };
++};
++const s = { scenario_id: "x" }, m = { mode: "A" };
++await openMode(s, m, { fetchImpl: ok, resume: true });
++await openMode(s, m, { fetchImpl: ok, restart: true });
++const flags = [];
++for (const body of [{ reason_text: "a", resume_blocked: true }, { reason_text: "b" }]) {
++  try { await openMode(s, m, { fetchImpl: async () => ({ ok: false, json: async () => body }) }); }
++  catch (e) { flags.push([e.message, e.resumeBlocked]); }
++}
++console.log(JSON.stringify({ bodies, flags }));
++""",
++    )
++    assert out["bodies"] == [
++        {"scenario_id": "x", "mode": "A", "resume": True},
++        {"scenario_id": "x", "mode": "A", "restart": True},
++    ]
++    assert out["flags"] == [["a", True], ["b", False]]
+diff --git a/tests/test_catalogue_parcours.py b/tests/test_catalogue_parcours.py
+index cf2bf03..9a0b962 100644
+--- a/tests/test_catalogue_parcours.py
++++ b/tests/test_catalogue_parcours.py
+@@ -8,6 +8,7 @@ from collections.abc import Iterator
+ from pathlib import Path
+ 
+ import pytest
++from test_restart import SCENARIO as RESUME_SCENARIO
+ 
+ from wavedevsecops import cli, toolrun
+ from wavedevsecops.config import Settings
+@@ -239,3 +240,40 @@ def test_scenarios_du_socle_livres_figurent_dans_l_ordre_conseille() -> None:
+         if loaded.scenario.catalogue and loaded.scenario.section in (None, SOCLE_SECTION)
+     }
+     assert socle - hors_ordre <= set(SOCLE_ORDER)
++
++
++def test_reprendre_seulement_sur_le_dernier_scenario_ouvert(settings: Settings) -> None:
++    path = settings.scenarios_path() / "reprise.A.yaml"
++    path.write_text(RESUME_SCENARIO, encoding="utf-8")
++    store = ProgressStore.for_dir(settings.resolved_data_dir())
++
++    def resumes(track: str) -> dict[str, dict]:
++        (section,) = catalogue_body(settings, track)["sections"]
++        return {
++            m["workspace_id"]: m["resume"]
++            for s in section["scenarios"]
++            for m in s["modes"]
++            if "resume" in m
++        }
++
++    assert resumes("llm") == {}  # jamais ouvert
++    store.record_opened("llm", "reprise", "A")
++    expected = {"step_number": 1, "step_total": 2, "text": "Étape 1 sur 2"}
++    assert resumes("llm") == {"llm.reprise.A": expected}
++    assert resumes("no_ai") == {}  # autre parcours
++    store.record_opened("llm", "add-commit", "A")  # sans étape
++    assert resumes("llm") == {}
++    store.record_opened("llm", "reprise", "A")
++    store.submit([fact("scenario_completed", "llm", "reprise", step="")])
++    assert resumes("llm") == {}  # terminé
++
++
++def test_pas_de_reprise_sur_un_mode_indisponible(settings: Settings, gitleaks_missing) -> None:
++    path = settings.scenarios_path() / "reprise.A.yaml"
++    path.write_text(
++        RESUME_SCENARIO.replace("tools: [git]", "tools: [git, gitleaks]"), encoding="utf-8"
++    )
++    ProgressStore.for_dir(settings.resolved_data_dir()).record_opened("llm", "reprise", "A")
++    (section,) = catalogue_body(settings, "llm")["sections"]
++    modes = [m for s in section["scenarios"] for m in s["modes"]]
++    assert not any("resume" in m for m in modes)
+diff --git a/tests/test_progress_facts.py b/tests/test_progress_facts.py
+index c8508fb..e22c9ae 100644
+--- a/tests/test_progress_facts.py
++++ b/tests/test_progress_facts.py
+@@ -173,3 +173,41 @@ def test_tous_les_etats_en_un_passage(store: ProgressStore) -> None:
+     assert states[(TRACK, SCENARIO, MODE)].state == "done"
+     assert states[("no_ai", SCENARIO, MODE)] == store.progress("no_ai", SCENARIO, MODE)
+     assert states[("no_ai", SCENARIO, MODE)].state == "in_progress"
++
++
++def test_dernier_scenario_ouvert_remplace_sans_toucher_aux_faits(tmp_path: Path) -> None:
++    store = ProgressStore.for_dir(tmp_path)
++    assert store.last_opened() is None
++    assert not (tmp_path / "progress.json").exists()
++    store.record_opened("llm", "x", "A")
++    store.record_opened("no_ai", "y", "B")
++    assert store.last_opened() == ("no_ai", "y", "B")
++    assert store.facts() == []
++    assert store.all_progress() == {}
++    data = json.loads((tmp_path / "progress.json").read_text(encoding="utf-8"))
++    assert data["last_opened"]["at"]
++    fact = Fact(
++        kind="step_validated",
++        track="llm",
++        scenario_id="x",
++        mode="A",
++        step_id="s1",
++        workspace_id="llm.x.A",
++        epoch=0,
++        op_id="o",
++    )
++    store.submit([fact])
++    before = store.facts()
++    assert store.last_opened() == ("no_ai", "y", "B")  # `submit` conserve la clé
++    store.record_opened("llm", "x", "A")
++    assert store.facts() == before
++
++
++@pytest.mark.parametrize("bad", [None, "llm.x.A", {"track": "llm"}, {"track": 1}])
++def test_dernier_scenario_mal_forme(tmp_path: Path, bad: object) -> None:
++    store = ProgressStore.for_dir(tmp_path)
++    store.record_opened("llm", "x", "A")
++    path = tmp_path / "progress.json"
++    data = json.loads(path.read_text(encoding="utf-8"))
++    path.write_text(json.dumps({**data, "last_opened": bad}), encoding="utf-8")
++    assert store.last_opened() is None
+diff --git a/tests/test_resume.py b/tests/test_resume.py
+new file mode 100644
+index 0000000..f41579f
+--- /dev/null
++++ b/tests/test_resume.py
+@@ -0,0 +1,364 @@
++# ruff: noqa: F811 - les fixtures `instance` et `cookie` sont importées de test_catalogue
++"""Reprendre le dernier scénario (Story 6.4) : contrôle, rang de l'étape, empreinte enregistrée
++et « Recommencer » depuis un espace disparu, avec un vrai git."""
++
++from __future__ import annotations
++
++import json
++import shutil
++import time
++from collections.abc import Callable, Iterator
++from pathlib import Path
++
++import pytest
++from test_catalogue import call, cookie, instance  # noqa: F401
++from test_restart import ALLOWLIST, SCENARIO, WAIT, WS
++
++from wavedevsecops import cli, terminal, wsfs
++from wavedevsecops.config import Settings
++from wavedevsecops.engine import (
++    FutureRunFileError,
++    ResumeCheck,
++    RunFileError,
++    WorkspaceManager,
++    build_operation,
++    fingerprint,
++    load_run,
++    restart,
++    resume_position,
++    save_run,
++)
++from wavedevsecops.github_sim import FutureGithubSimError
++from wavedevsecops.gitio import Git
++from wavedevsecops.progress.facts import ProgressStore, ScenarioProgress
++from wavedevsecops.scenarios import LoadedScenario, load_scenario
++from wavedevsecops.wsfs import Layout
++
++OK = ResumeCheck(True, "")
++
++
++class FakeWatcher:
++    """Frontière système de fichiers : le test déclenche lui-même le changement observé."""
++
++    def __init__(self, _repo: Path, on_change: Callable[[], None]) -> None:
++        self.on_change = on_change
++
++    def start(self) -> None: ...
++    def stop(self) -> None: ...
++    def suspend(self) -> None: ...
++    def resume(self) -> None: ...
++
++
++class Space:
++    def __init__(self, tmp_path: Path, git_path: Path) -> None:
++        content = tmp_path / "content"
++        (content / "scenarios").mkdir(parents=True)
++        self.path = content / "scenarios" / "reprise.A.yaml"
++        self.path.write_text(SCENARIO, encoding="utf-8", newline="\n")
++        shutil.copy(ALLOWLIST, content / ALLOWLIST.name)
++        data = tmp_path / "data"
++        self.settings = Settings(data_dir=data, content_dir=content, restore_retry_ms=1)
++        self.git_path = git_path
++        self.watchers: list[FakeWatcher] = []
++        self.manager = self._manager()
++        self.engine, setup = self.manager.create(self.loaded, "llm")
++        setup.result(WAIT)
++        self.layout = self.engine.layout
++
++    def _manager(self) -> WorkspaceManager:
++        def factory(repo: Path, on_change: Callable[[], None]) -> FakeWatcher:
++            self.watchers.append(FakeWatcher(repo, on_change))
++            return self.watchers[-1]
++
++        return WorkspaceManager(self.settings, git_path=self.git_path, watcher_factory=factory)
++
++    @property
++    def loaded(self) -> LoadedScenario:
++        return load_scenario(self.path, self.settings)
++
++    def restart_app(self) -> None:
++        self.manager.close()
++        self.manager = self._manager()
++
++    def run(self, intent: str, body: dict) -> None:
++        self.engine.submit(build_operation(self.engine, intent, body)).result(WAIT)
++
++    def check(self) -> ResumeCheck:
++        return self.manager.check_resume(self.loaded, "llm")
++
++    def current_fingerprint(self) -> str:
++        git = Git.for_workspace(self.git_path, self.layout.root, self.settings)
++        return fingerprint(self.layout, git)
++
++    def files(self) -> dict[str, tuple[bytes, int]]:
++        return {
++            p.relative_to(self.layout.root).as_posix(): (p.read_bytes(), p.stat().st_mtime_ns)
++            for p in self.layout.root.rglob("*")
++            if p.is_file()
++        }
++
++    def facts(self) -> list[dict]:
++        return ProgressStore.for_dir(self.settings.resolved_data_dir()).facts()
++
++
++@pytest.fixture
++def space(tmp_path: Path, git_path: Path) -> Iterator[Space]:
++    terminal.register_intents()
++    restart.register_intents()
++    made = Space(tmp_path, git_path)
++    yield made
++    made.manager.close()
++
++
++def test_reprise_apres_redemarrage_meme_etape_memes_fichiers(space: Space) -> None:
++    space.run("quiz_choice", {"choice_id": "revert"})
++    (space.layout.repo / "brouillon.txt").write_text("en cours\n", encoding="utf-8")
++    space.run("terminal_line", {"line": "git status"})  # l'application voit le fichier
++    assert load_run(space.layout)["last_fingerprint"] == space.current_fingerprint()
++    space.restart_app()
++
++    before = space.files()
++    assert space.check() == OK
++    assert space.files() == before  # le contrôle n'écrit rien
++    engine = space.manager.get(WS)
++    assert engine.workspace_id == WS
++    assert load_run(space.layout)["step_id"] == "ensuite"
++    assert (space.layout.repo / "brouillon.txt").read_text(encoding="utf-8") == "en cours\n"
++
++
++def test_modification_espace_ferme_refusee_sans_toucher_run_json(space: Space) -> None:
++    space.restart_app()
++    (space.layout.repo / "README.md").write_text("changé\n", encoding="utf-8")
++    before = space.files()
++    assert space.check() == ResumeCheck(False, "fingerprint")
++    assert space.files() == before
++
++
++def test_espace_actif_l_empreinte_n_est_pas_comparee(space: Space) -> None:
++    (space.layout.repo / "README.md").write_text("changé\n", encoding="utf-8")
++    assert space.check() == OK
++
++
++def test_changement_pris_en_compte_par_le_surveillant(space: Space) -> None:
++    before = load_run(space.layout)["last_fingerprint"]
++    (space.layout.repo / "README.md").write_text("changé\n", encoding="utf-8")
++    space.watchers[-1].on_change()
++    deadline = time.monotonic() + WAIT
++    while load_run(space.layout)["last_fingerprint"] == before:
++        assert time.monotonic() < deadline
++        time.sleep(0.05)
++    space.restart_app()
++    assert space.check() == OK
++
++
++def test_espace_sans_empreinte_enregistree_est_admis(space: Space) -> None:
++    space.restart_app()
++    run = load_run(space.layout)
++    del run["last_fingerprint"]
++    save_run(space.layout, run)
++    (space.layout.repo / "README.md").write_text("changé\n", encoding="utf-8")
++    assert space.check() == OK
++
++
++@pytest.mark.parametrize("gone", ["root", "repo/.git", "origin.git", "run.json"])
++def test_espace_disparu_rien_n_est_cree(space: Space, gone: str) -> None:
++    space.restart_app()
++    target = space.layout.root if gone == "root" else space.layout.root / gone
++    if target.is_dir():
++        wsfs.remove_tree(target)
++    else:
++        target.unlink()
++    assert space.check() == ResumeCheck(False, "missing")
++    assert not target.exists()
++
++
++def test_depot_illisible_par_git(space: Space) -> None:
++    space.restart_app()
++    (space.layout.repo / ".git" / "HEAD").write_text("abime\n", encoding="utf-8")
++    assert space.check() == ResumeCheck(False, "fingerprint")
++
++
++@pytest.mark.parametrize("content", ["{abime", '{"schema_version": 1, "pulls": 3}'])
++def test_github_json_abime_propose_recommencer(space: Space, content: str) -> None:
++    space.restart_app()
++    space.layout.github_json.write_text(content, encoding="utf-8")
++    assert space.check() == ResumeCheck(False, "fingerprint")
++    _, future = space.manager.restart(space.loaded, "llm")
++    future.result(WAIT)
++    space.restart_app()
++    assert space.check() == OK
++
++
++def test_github_json_version_future_garde_son_message(space: Space) -> None:
++    space.restart_app()
++    space.layout.github_json.write_text('{"schema_version": 99}', encoding="utf-8")
++    with pytest.raises(FutureGithubSimError) as caught:
++        space.check()
++    assert "version plus récente" in caught.value.cause_text
++
++
++def test_restore_failed(space: Space) -> None:
++    space.restart_app()
++    save_run(space.layout, {**load_run(space.layout), "restore_failed": {"reason_text": "x"}})
++    assert space.check() == ResumeCheck(False, "restore_failed")
++
++
++def test_restauration_interrompue_acceptee_aussitot(space: Space) -> None:
++    space.restart_app()
++    run = load_run(space.layout)
++    save_run(space.layout, {**run, "restoring": {"snapshot_id": 0, "phase": "copy"}})
++    wsfs.remove_tree(space.layout.origin)
++    assert space.check() == OK
++
++
++def test_contenu_retouche_admis_etapes_changees_refusees(space: Space) -> None:
++    space.restart_app()
++    text = SCENARIO.replace("Une branche est un pointeur.", "Une branche pointe un commit.")
++    space.path.write_text(text, encoding="utf-8", newline="\n")
++    assert space.check() == OK
++    space.path.write_text(
++        text.replace("step_id: ensuite", "step_id: apres"), encoding="utf-8", newline="\n"
++    )
++    assert space.check() == ResumeCheck(False, "content_changed")
++
++
++def test_etape_inconnue_refusee(space: Space) -> None:
++    space.restart_app()
++    save_run(space.layout, {**load_run(space.layout), "step_id": "ailleurs"})
++    assert space.check() == ResumeCheck(False, "content_changed")
++
++
++def test_quiz_en_attente_reprend_en_quiz_altered(space: Space) -> None:
++    space.run("quiz_choice", {"choice_id": "reset_hard"})
++    space.restart_app()
++    assert space.check() == OK
++    assert space.manager.get(WS).rest_state == "quiz_altered"
++
++
++def test_version_future_ni_controle_ni_recommencer(space: Space) -> None:
++    space.restart_app()
++    space.layout.run_json.write_text('{"schema_version": 99}', encoding="utf-8")
++    with pytest.raises(FutureRunFileError) as caught:
++        space.check()
++    assert "version plus récente" in caught.value.cause_text
++    with pytest.raises(FutureRunFileError):
++        space.manager.restart(space.loaded, "llm")
++    assert space.layout.run_json.read_text(encoding="utf-8") == '{"schema_version": 99}'
++    assert space.manager.active_ids() == []
++
++
++@pytest.mark.parametrize("damage", ["supprime", "run_json_corrompu"])
++def test_recommencer_reconstruit_un_espace_disparu_ou_abime(space: Space, damage: str) -> None:
++    space.run("quiz_choice", {"choice_id": "revert"})
++    earlier = space.facts()
++    space.restart_app()
++    if damage == "supprime":
++        wsfs.remove_tree(space.layout.root)
++    else:
++        space.layout.run_json.write_text("{pas du json", encoding="utf-8")
++        with pytest.raises(RunFileError):
++            space.manager.get(WS)  # « Ouvrir » reste inchangé
++
++    engine, future = space.manager.restart(space.loaded, "llm")
++    future.result(WAIT)
++    assert load_run(space.layout)["step_id"] == "annuler"
++    assert (space.layout.repo / ".git").is_dir()
++    facts = space.facts()
++    assert facts[: len(earlier)] == earlier
++    assert [f["kind"] for f in facts[len(earlier) :]] == ["scenario_reset"]
++    assert engine.rest_state == "idle"
++    space.restart_app()
++    assert space.check() == OK
++
++
++def _progress(*validated: str, state: str = "in_progress") -> ScenarioProgress:
++    return ScenarioProgress(state=state, steps_validated=list(validated))
++
++
++@pytest.mark.parametrize(
++    ("run", "progress", "expected"),
++    [
++        ({"step_id": "ensuite"}, None, (2, 2)),
++        ({"step_id": "annuler"}, _progress("annuler", "ensuite", state="done"), (1, 2)),
++        ({"step_id": None}, _progress("annuler"), None),
++        (None, None, (1, 2)),
++        (None, _progress("annuler"), (2, 2)),
++        (None, _progress("annuler", state="done"), None),
++        (None, _progress("annuler", "ensuite"), None),
++        ("{illisible", _progress("annuler"), (2, 2)),
++        ({"schema_version": 99}, _progress("annuler"), (2, 2)),
++    ],
++)
++def test_rang_de_l_etape(
++    tmp_path: Path, run: object, progress: ScenarioProgress | None, expected: object
++) -> None:
++    path = tmp_path / "reprise.A.yaml"
++    path.write_text(SCENARIO, encoding="utf-8")
++    scenario = load_scenario(path, Settings(data_dir=tmp_path)).scenario
++    layout = Layout.for_scenario(tmp_path / "ws", "llm", "reprise", "A")
++    if run is not None:
++        layout.root.mkdir(parents=True)
++        text = run if isinstance(run, str) else json.dumps({"schema_version": 1, **run})
++        layout.run_json.write_text(text, encoding="utf-8")
++    assert resume_position(layout, scenario, progress) == expected
++    assert resume_position(layout, scenario.model_copy(update={"steps": []}), progress) is None
++
++
++def _wait_idle(instance: cli.Instance, cookie: dict, epoch: int) -> None:
++    deadline = time.monotonic() + WAIT
++    while True:
++        _, state = call(instance, "GET", "/api/ws/no_ai.add-commit.A/state", cookie)
++        if state["state"] == "idle" and state["epoch"] >= epoch:
++            return
++        assert time.monotonic() < deadline, state
++        time.sleep(0.1)
++
++
++def test_api_open_reprise_refus_et_recommencer(instance: cli.Instance, cookie: dict) -> None:
++    ask = {"scenario_id": "add-commit", "mode": "A", "track": "no_ai"}
++    settings = Settings(data_dir=instance.data_dir)
++    store = ProgressStore.for_dir(settings.resolved_data_dir())
++
++    def post(**extra: object):
++        return call(instance, "POST", "/api/open", cookie, {**ask, **extra})
++
++    assert post(resume=True, restart=True)[0] == 422
++    assert store.last_opened() is None
++    assert post()[0] == 202
++    assert store.last_opened() == ("no_ai", "add-commit", "A")
++    _wait_idle(instance, cookie, 1)
++    status, body = post(resume=True)
++    assert (status, body["preparing"]) == (200, False)
++    _, catalogue = call(instance, "GET", "/api/catalogue?track=no_ai", cookie)
++    resumes = [
++        (m["workspace_id"], m["resume"]["step_number"])
++        for s in catalogue["sections"][0]["scenarios"]
++        for m in s["modes"]
++        if "resume" in m
++    ]
++    assert resumes == [("no_ai.add-commit.A", 1)]
++
++    (path,) = list(settings.workspaces_path().glob("**/run.json"))
++    step_id = json.loads(path.read_bytes())["step_id"]
++    assert step_id
++    path.write_text('{"schema_version": 99}', encoding="utf-8")
++    for extra in ({"resume": True}, {"restart": True}):
++        status, body = post(**extra)
++        assert status == 409 and "version plus récente" in body["reason_text"]
++        assert "resume_blocked" not in body
++    assert path.read_text(encoding="utf-8") == '{"schema_version": 99}'
++
++    path.unlink()
++    status, body = post(resume=True)
++    assert status == 409
++    assert body == {
++        "reason_text": "Ce scénario ne peut pas reprendre là où vous l'aviez laissé.",
++        "resume_blocked": True,
++    }
++    assert not path.exists()
++
++    status, body = post(restart=True)
++    assert (status, body["preparing"]) == (202, True)
++    _wait_idle(instance, cookie, 2)
++    assert json.loads(path.read_bytes())["step_id"] == step_id
++    assert [f["kind"] for f in store.facts()] == ["scenario_reset"]

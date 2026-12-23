@@ -1,0 +1,1065 @@
+diff --git a/src/slmsp/core/ports.py b/src/slmsp/core/ports.py
+index fdfe5f0..c08de78 100644
+--- a/src/slmsp/core/ports.py
++++ b/src/slmsp/core/ports.py
+@@ -38,7 +38,12 @@ class Passage:
+ 
+ @runtime_checkable
+ class LlmPort(Protocol):
+-    """Modèle de génération (llama-server en v1)."""
++    """Modèle de génération (llama-server en v1).
++
++    Attribut facultatif `contexte: int | None` : taille du contexte en tokens. Il ne fait
++    pas partie du protocole (`runtime_checkable`) ; absent ou `None`, la taille est
++    inconnue et les comptes rendus ne sont pas découpés.
++    """
+ 
+     def generer(
+         self,
+diff --git a/src/slmsp/harness/decoupage.py b/src/slmsp/harness/decoupage.py
+new file mode 100644
+index 0000000..d65401e
+--- /dev/null
++++ b/src/slmsp/harness/decoupage.py
+@@ -0,0 +1,159 @@
++"""Découpage d'un long texte en morceaux qui tiennent dans le budget (AD-14, story 4.4).
++
++Fonctions pures : la même entrée et la même mesure donnent les mêmes morceaux. La mesure
++est fournie par l'appelant (`tient`), qui connaît le prompt et le contexte du modèle. Elle
++est supposée croissante avec le texte ; seule une taille réellement mesurée est retenue.
++"""
++
++from __future__ import annotations
++
++import re
++from collections.abc import Callable, Sequence
++from typing import Final
++
++from slmsp.core.erreurs import SlmspError
++
++_FIN_DE_PHRASE: Final = re.compile(r"(?<=[.!?…])\s+")
++
++
++class DecoupageImpossible(SlmspError):
++    """Une unité indivisible ne tient pas dans le budget."""
++
++
++def paragraphes(texte: str) -> list[str]:
++    """Paragraphes séparés par des lignes vides ; sans ligne vide, une ligne par paragraphe."""
++    lignes = texte.replace("\r\n", "\n").split("\n")
++    pleines = [indice for indice, ligne in enumerate(lignes) if ligne.strip()]
++    if not pleines:
++        return []
++    lignes = lignes[pleines[0] : pleines[-1] + 1]
++    if len(pleines) == len(lignes):
++        return lignes
++    blocs: list[str] = []
++    courant: list[str] = []
++    for ligne in [*lignes, ""]:
++        if ligne.strip():
++            courant.append(ligne)
++        elif courant:
++            blocs.append("\n".join(courant))
++            courant = []
++    return blocs
++
++
++def _taille(maximum: int, tient: Callable[[int], bool]) -> int:
++    """Plus grand `n` de `1..maximum` mesuré comme tenant (0 si 1 ne tient pas).
++
++    Doublement puis dichotomie : avec le vrai modèle, chaque mesure coûte deux requêtes.
++    """
++    if maximum < 1 or not tient(1):
++        return 0
++    bon = 1
++    while bon < maximum:
++        essai = min(2 * bon, maximum)
++        if not tient(essai):
++            break
++        bon = essai
++    else:
++        return bon
++    mauvais = essai
++    while mauvais - bon > 1:
++        milieu = (bon + mauvais) // 2
++        if tient(milieu):
++            bon = milieu
++        else:
++            mauvais = milieu
++    return bon
++
++
++def empaqueter(
++    unites: Sequence[str],
++    tient: Callable[[str], bool],
++    chevauchement: int = 0,
++    separateur: str = "\n\n",
++) -> list[str]:
++    """Morceaux gloutons d'unités consécutives.
++
++    Chaque morceau porte au moins une unité nouvelle, précédée d'au plus `chevauchement`
++    unités du morceau précédent (moins si elles ne tiennent pas avec la suivante). Lève
++    `DecoupageImpossible` si une unité ne tient pas seule.
++    """
++    morceaux: list[str] = []
++    precedent: list[str] = []
++    debut = 0
++    while debut < len(unites):
++        reprise = precedent[-chevauchement:] if chevauchement > 0 else []
++        while True:
++            nombre = _taille(
++                len(unites) - debut,
++                lambda n, i=debut, avant=reprise: tient(
++                    separateur.join([*avant, *unites[i : i + n]])
++                ),
++            )
++            if nombre or not reprise:
++                break
++            reprise = reprise[1:]
++        if not nombre:
++            raise DecoupageImpossible("une unité ne tient pas dans le budget d'entrée")
++        precedent = [*reprise, *unites[debut : debut + nombre]]
++        morceaux.append(separateur.join(precedent))
++        debut += nombre
++    return morceaux
++
++
++_NIVEAUX: Final[tuple[tuple[str, Callable[[str], list[str]]], ...]] = (
++    ("\n", lambda texte: [ligne for ligne in texte.split("\n") if ligne.strip()]),
++    (" ", lambda texte: [phrase for phrase in _FIN_DE_PHRASE.split(texte.strip()) if phrase]),
++    (" ", str.split),
++    ("", list),
++)
++"""Séparateur et fonction de coupe : lignes, phrases, mots, caractères."""
++
++
++def _couper(texte: str, tient: Callable[[str], bool], niveau: int = 0) -> list[str]:
++    """Fragments d'un paragraphe trop long, coupés au niveau le plus grossier possible."""
++    separateur, scinder = _NIVEAUX[niveau]
++    parties = scinder(texte)
++    fragments: list[str] = []
++    debut = 0
++    while debut < len(parties):
++        nombre = _taille(
++            len(parties) - debut,
++            lambda n, i=debut: tient(separateur.join(parties[i : i + n])),
++        )
++        if nombre:
++            fragments.append(separateur.join(parties[debut : debut + nombre]))
++        elif niveau + 1 < len(_NIVEAUX):
++            fragments.extend(_couper(parties[debut], tient, niveau + 1))
++        else:
++            raise DecoupageImpossible("un caractère ne tient pas dans le budget d'entrée")
++        debut += nombre or 1
++    return fragments
++
++
++def decouper(texte: str, tient: Callable[[str], bool], chevauchement: int) -> list[str]:
++    """Morceaux de `texte` sur des limites de paragraphe, avec chevauchement.
++
++    Un paragraphe qui ne tient pas seul est coupé par lignes, puis phrases, mots et
++    caractères. Lève `DecoupageImpossible` si même un caractère ne tient pas.
++    """
++    unites: list[str] = []
++    for paragraphe in paragraphes(texte):
++        if tient(paragraphe):
++            unites.append(paragraphe)
++        else:
++            unites.extend(_couper(paragraphe, tient))
++    return empaqueter(unites, tient, chevauchement)
++
++
++def regrouper(elements: Sequence[str], tient: Callable[[list[str]], bool]) -> list[list[str]]:
++    """Groupes consécutifs gloutons ; un élément qui ne tient pas seul forme son groupe."""
++    groupes: list[list[str]] = []
++    for element in elements:
++        if groupes and tient([*groupes[-1], element]):
++            groupes[-1].append(element)
++        else:
++            groupes.append([element])
++    return groupes
++
++
++__all__ = ["DecoupageImpossible", "decouper", "empaqueter", "paragraphes", "regrouper"]
+diff --git a/src/slmsp/harness/prompts.py b/src/slmsp/harness/prompts.py
+index f8992d2..cbd53f0 100644
+--- a/src/slmsp/harness/prompts.py
++++ b/src/slmsp/harness/prompts.py
+@@ -102,6 +102,9 @@ CLES_CONTENU: Final[tuple[str, ...]] = (
+ CLES_OPTIONS: Final[tuple[str, ...]] = ("longueur_demandee", "type_courrier")
+ """Clés que `core.items.vers_requete` place dans `options` et qui reviennent dans l'entrée."""
+ 
++SYNONYMES_CLES: Final[Mapping[str, str]] = {"type": "type_courrier"}
++"""Clés d'entrée admises par `entree_de_requete` sous un autre nom (items CT)."""
++
+ ENTETE_PASSAGES: Final = "Passages de l'Index local :"
+ AUCUN_PASSAGE: Final = "Aucun passage pertinent n'a été trouvé dans l'Index local."
+ DATE_INCONNUE: Final = "non précisée"
+@@ -273,7 +276,8 @@ def entree_de_requete(requete: RequeteTache) -> str | dict[str, Any]:
+     """Entrée prête pour `construire_messages`, depuis une `RequeteTache` de `core.items`.
+ 
+     Une entrée objet reçoit `longueur_demandee` (RE) et `type_courrier` (CT) depuis les
+-    options, sauf si elle les porte déjà. L'entrée est copiée : la requête n'est jamais
++    options, sauf si elle les porte déjà. Les clés de `SYNONYMES_CLES` sont renommées ; la
++    clé canonique l'emporte si elle existe. L'entrée est copiée : la requête n'est jamais
+     modifiée.
+     """
+     entree = copy.deepcopy(requete.entree)
+@@ -281,4 +285,7 @@ def entree_de_requete(requete: RequeteTache) -> str | dict[str, Any]:
+         for cle in CLES_OPTIONS:
+             if cle in requete.options and cle not in entree:
+                 entree[cle] = copy.deepcopy(requete.options[cle])
++        for synonyme, canonique in SYNONYMES_CLES.items():
++            if synonyme in entree:
++                entree.setdefault(canonique, entree.pop(synonyme))
+     return entree
+diff --git a/src/slmsp/harness/taches/compte_rendu.py b/src/slmsp/harness/taches/compte_rendu.py
+new file mode 100644
+index 0000000..cf643e6
+--- /dev/null
++++ b/src/slmsp/harness/taches/compte_rendu.py
+@@ -0,0 +1,191 @@
++"""Traitement du compte rendu (FR-13, FR-38, story 4.4).
++
++Entrée qui tient dans le contexte du modèle moins la réserve de sortie (ou contexte
++inconnu) : un seul appel avec le prompt CR. Sinon, l'historique est écarté puis, si cela ne
++suffit pas, les notes et la transcription sont découpées (`harness.decoupage`), chaque
++morceau est synthétisé (`CR-morceau`) et les synthèses sont fusionnées (`CR-fusion`), par
++niveaux s'il le faut. Seuls les jetons de la dernière fusion sont émis, avec un seul `Fin`.
++
++Aucun outil, Index, Mode ni réseau. Aucun texte saisi ou généré dans les exceptions.
++"""
++
++from __future__ import annotations
++
++import dataclasses
++from collections.abc import Generator, Iterator, Mapping, Sequence
++from types import MappingProxyType
++from typing import Any, Final
++
++from slmsp.core.erreurs import SlmspError
++from slmsp.core.evenements import Avertissement, Evenement, Fin, Jeton, Progression
++from slmsp.harness.citations import urls_inventees
++from slmsp.harness.decoupage import DecoupageImpossible, decouper, regrouper
++from slmsp.harness.prompts import LIBELLES_CLES, construire_messages
++from slmsp.harness.taches import ContexteTache, diffuser, redaction
++
++CLES_DECOUPEES: Final[tuple[str, ...]] = ("notes", "transcription")
++"""Clés découpées, dans l'ordre de traitement."""
++
++PARTIE_MESUREE: Final = "999 sur 999"
++"""Valeur de `partie` pendant le découpage, quand le nombre de parties est inconnu."""
++
++CLES_USAGE: Final[tuple[str, ...]] = ("prompt_tokens", "completion_tokens", "total_tokens")
++
++AVERTISSEMENT_HISTORIQUE: Final = Avertissement(
++    code="historique-ignore",
++    message=("Conversation trop longue : les échanges précédents n'ont pas été pris en compte."),
++)
++
++
++class SyntheseInutilisable(SlmspError):
++    """Synthèse intermédiaire interrompue ou vide."""
++
++
++def traiter(ctx: ContexteTache) -> Iterator[Evenement]:
++    """Un seul appel si l'entrée tient dans le budget, découpage et fusion sinon."""
++    contexte = getattr(ctx.llm, "contexte", None)
++    if contexte is None:
++        yield from redaction.traiter(ctx)
++        return
++    budget = contexte - ctx.config.compte_rendu.reserve_sortie_tokens
++
++    def tient(messages: Sequence[Mapping[str, Any]]) -> bool:
++        return ctx.llm.compter_tokens(messages) <= budget
++
++    if tient(ctx.messages_pour(construire_messages(ctx.tache, ctx.entree))):
++        yield from redaction.traiter(ctx)
++        return
++
++    appel = dataclasses.replace(ctx, historique=())
++    alertes = [AVERTISSEMENT_HISTORIQUE] if ctx.historique else []
++    if ctx.historique:
++        messages = appel.messages_pour(construire_messages(ctx.tache, ctx.entree))
++        if tient(messages):
++            texte, fin = yield from diffuser(appel, messages, tools=None)
++            yield from _conclure(ctx, texte, fin, [fin], alertes)
++            return
++    yield from _long(ctx, appel, tient, alertes)
++
++
++def _long(
++    origine: ContexteTache,
++    ctx: ContexteTache,
++    tient: Any,
++    alertes: list[Avertissement],
++) -> Iterator[Evenement]:
++    """Découpage, synthèse de chaque morceau, puis fusion ; `ctx` est sans historique."""
++    entree = ctx.entree
++    assert isinstance(entree, Mapping)  # validé par `construire_messages` dans le service
++    commun = {"consigne": entree["consigne"]} if "consigne" in entree else {}
++
++    def messages_de(variante: str, valeurs: Mapping[str, Any]) -> list[dict[str, Any]]:
++        construits = construire_messages(ctx.tache, {**commun, **valeurs}, variante=variante)
++        return ctx.messages_pour(construits)
++
++    # Tout le découpage précède la première génération : un échec n'en lance aucune.
++    morceaux: list[tuple[str, str]] = []
++    for cle in CLES_DECOUPEES:
++        if cle not in entree:
++            continue
++        morceaux.extend(
++            (cle, morceau)
++            for morceau in decouper(
++                _rendre(ctx, cle, entree[cle]),
++                lambda texte, cle=cle: tient(
++                    messages_de("morceau", {"partie": PARTIE_MESUREE, cle: texte})
++                ),
++                ctx.config.compte_rendu.chevauchement_paragraphes,
++            )
++        )
++
++    fins: list[Fin] = []
++    syntheses: list[str] = []
++    total = len(morceaux)
++    for rang, (cle, morceau) in enumerate(morceaux, start=1):
++        partie = f"{rang} sur {total}"
++        messages = messages_de("morceau", {"partie": partie, cle: morceau})
++        yield Progression(etape=f"Partie {partie}", fait=rang - 1, total=total)
++        syntheses.append((yield from _synthetiser(ctx, messages, fins)))
++
++    def tient_fusion(groupe: list[str]) -> bool:
++        return tient(messages_de("fusion", {"parties": groupe}))
++
++    while not tient_fusion(syntheses):
++        groupes = regrouper(syntheses, tient_fusion)
++        if len(groupes) >= len(syntheses):
++            raise DecoupageImpossible("les synthèses ne peuvent pas être fusionnées")
++        syntheses = []
++        for groupe in groupes:
++            if len(groupe) == 1:
++                syntheses.append(groupe[0])
++            else:
++                messages = messages_de("fusion", {"parties": groupe})
++                syntheses.append((yield from _synthetiser(ctx, messages, fins)))
++
++    messages = messages_de("fusion", {"parties": syntheses})
++    texte, fin = yield from diffuser(ctx, messages, tools=None)
++    yield from _conclure(origine, texte, fin, [*fins, fin], alertes)
++
++
++def _rendre(ctx: ContexteTache, cle: str, valeur: Any) -> str:
++    """Texte d'une valeur tel que le prompt CR le rend, sans l'en-tête « Libellé : »."""
++    contenu = construire_messages(ctx.tache, {cle: valeur})[-1]["content"]
++    return contenu.removeprefix(f"{LIBELLES_CLES[cle]} :\n")
++
++
++def _synthetiser(
++    ctx: ContexteTache, messages: list[dict[str, Any]], fins: list[Fin]
++) -> Generator[Evenement, None, str]:
++    """Appel intermédiaire : jetons retenus, `Fin` ajouté à `fins`, texte renvoyé.
++
++    La sortie est bornée par la réserve, pour que les fusions convergent, même si l'appelant
++    demande une valeur négative (« illimité » pour llama-server).
++    """
++    reserve = ctx.config.compte_rendu.reserve_sortie_tokens
++    demande = ctx.options_llm.get("max_tokens")
++    plafond = reserve if demande is None or demande < 0 else min(reserve, demande)
++    borne = dataclasses.replace(
++        ctx, options_llm=MappingProxyType({**ctx.options_llm, "max_tokens": plafond})
++    )
++    flux = diffuser(borne, messages, tools=None)
++    try:
++        while True:
++            try:
++                evenement = next(flux)
++            except StopIteration as arret:
++                texte, fin = arret.value
++                break
++            if not isinstance(evenement, Jeton):
++                yield evenement
++    finally:
++        flux.close()
++    if fin.raison == "interrompue" or not texte.strip():
++        raise SyntheseInutilisable("synthèse intermédiaire interrompue ou vide")
++    fins.append(fin)
++    return texte
++
++
++def _conclure(
++    ctx: ContexteTache,
++    texte: str,
++    fin: Fin,
++    fins: Sequence[Fin],
++    alertes: Sequence[Avertissement],
++) -> Iterator[Evenement]:
++    """Avertissements puis l'unique `Fin` : raison, usage cumulé, URL inventées."""
++    yield from alertes
++    raison = fin.raison
++    if raison == "terminee" and any(autre.raison == "longueur" for autre in fins):
++        raison = "longueur"
++    usage = {}
++    for cle in CLES_USAGE:
++        valeurs = [autre.usage[cle] for autre in fins if autre.usage and cle in autre.usage]
++        if valeurs:
++            usage[cle] = sum(valeurs)
++    yield Fin(
++        raison=raison,
++        usage=usage or None,
++        urls_inventees=urls_inventees(
++            texte, resultats_outils=ctx.resultats_outils, textes_fournis=ctx.textes_saisis
++        ),
++    )
+diff --git a/src/slmsp/inference/client.py b/src/slmsp/inference/client.py
+index 2231025..1247ae0 100644
+--- a/src/slmsp/inference/client.py
++++ b/src/slmsp/inference/client.py
+@@ -157,6 +157,7 @@ class ClientLlama:
+         protocole_outils: str = "natif",
+         chat_template_kwargs: Mapping[str, Any] | None = None,
+         transport_interne: Any = None,
++        contexte: int | None = None,
+     ) -> None:
+         if protocole_outils not in PROTOCOLES:
+             raise ValueError(
+@@ -165,6 +166,7 @@ class ClientLlama:
+             )
+         self.port = port
+         self.protocole_outils = protocole_outils
++        self.contexte = contexte
+         self.chat_template_kwargs = dict(chat_template_kwargs or {})
+         self._http = client_local(port, transport_interne=transport_interne)
+         self._base = f"http://127.0.0.1:{port}"
+diff --git a/src/slmsp/inference/serveur.py b/src/slmsp/inference/serveur.py
+index 160a706..02cfa58 100644
+--- a/src/slmsp/inference/serveur.py
++++ b/src/slmsp/inference/serveur.py
+@@ -581,6 +581,7 @@ class ServeurLlama:
+                 self.port,
+                 protocole_outils=self.config.protocole_outils,
+                 chat_template_kwargs=self.config.chat_template_kwargs,
++                contexte=self.config.contexte,
+             )
+         return self._client
+ 
+diff --git a/tests/harness/factices.py b/tests/harness/factices.py
+index fc4f52b..1a15762 100644
+--- a/tests/harness/factices.py
++++ b/tests/harness/factices.py
+@@ -66,10 +66,11 @@ class FakeLlm:
+ 
+     Un élément de script qui est une exception est levé à cet endroit du flux. Chaque appel
+     enregistre `messages`, `tools` et `options` (copies). `fermetures` compte les flux fermés
+-    avant leur fin (`close`).
++    avant leur fin (`close`). `contexte` simule la taille du contexte du modèle (`None` : inconnue).
+     """
+ 
+-    def __init__(self, *scripts: Sequence[Any]) -> None:
++    def __init__(self, *scripts: Sequence[Any], contexte: int | None = None) -> None:
++        self.contexte = contexte
+         self.scripts = [list(s) for s in scripts] or [script("")]
+         self.appels: list[dict[str, Any]] = []
+         self.fermetures = 0
+diff --git a/tests/harness/test_compte_rendu.py b/tests/harness/test_compte_rendu.py
+new file mode 100644
+index 0000000..cb73b28
+--- /dev/null
++++ b/tests/harness/test_compte_rendu.py
+@@ -0,0 +1,376 @@
++"""Comptes rendus longs : découpage et fusion (FR-13, story 4.4).
++
++`FakeLlm` compte un token par mot. Aucun réseau, aucun texte rédigé.
++"""
++
++from __future__ import annotations
++
++import logging
++import re
++
++import pytest
++from harness_factices import (
++    FakeEmbedder,
++    FakeLlm,
++    FakeVectorStore,
++    SpyModePort,
++    SpyToolPort,
++    jetons,
++    mots,
++    script,
++    url_factice,
++)
++
++from slmsp.core.evenements import (
++    AppelNonConforme,
++    AppelOutil,
++    Avertissement,
++    Erreur,
++    Fin,
++    Jeton,
++    Progression,
++)
++from slmsp.harness.config import ConfigCompteRendu
++from slmsp.harness.prompts import construire_messages
++from slmsp.harness.service import CODE_ERREUR, MESSAGE_ERREUR, AssistantService
++
++ERREUR = Erreur(code=CODE_ERREUR, message=MESSAGE_ERREUR)
++RESERVE = 1024
++
++
++class LlmParRole(FakeLlm):
++    """`FakeLlm` dont le script dépend du prompt reçu ; note chaque mesure."""
++
++    def __init__(self, table, *, contexte=None, morceau=None, fusion=None, cr=None) -> None:
++        super().__init__(contexte=contexte)
++        fiche = table.tache("CR")
++        self.roles = {
++            fiche.prompt.consigne: "cr",
++            fiche.prompt_pour("morceau").consigne: "morceau",
++            fiche.prompt_pour("fusion").consigne: "fusion",
++        }
++        self.sorties = {
++            "cr": cr or script("sortie cr"),
++            "morceau": morceau or script("synthese partielle"),
++            "fusion": fusion or script("compte rendu final"),
++        }
++        self.mesures = 0
++
++    def generer(self, messages, *, tools=None, options=None):
++        role = self.roles[messages[0]["content"]]
++        self.scripts = [list(self.sorties[role])]
++        return super().generer(messages, tools=tools, options=options)
++
++    def compter_tokens(self, messages, tools=None):
++        self.mesures += 1
++        return super().compter_tokens(messages, tools)
++
++    def de(self, role: str) -> list[str]:
++        """Contenus `user` des appels du rôle donné."""
++        return [
++            appel["messages"][-1]["content"]
++            for appel in self.appels
++            if self.roles[appel["messages"][0]["content"]] == role
++        ]
++
++
++def compter(messages) -> int:
++    return FakeLlm().compter_tokens(messages)
++
++
++def base_fusion(table) -> int:
++    """Tokens d'un prompt de fusion d'une synthèse d'un mot."""
++    fiche = table.tache("CR")
++    return compter(construire_messages(fiche, {"parties": ["x"]}, variante="fusion"))
++
++
++def texte_long(n_blocs: int, taille: int = 100, nom: str = "bloc") -> list[str]:
++    return [mots(taille, f"{nom}-{i}") for i in range(n_blocs)]
++
++
++def notes_longues() -> dict[str, str]:
++    return {"notes": "\n\n".join(texte_long(12))}
++
++
++def historique_factice() -> list[dict[str, str]]:
++    return [
++        {"role": "user", "content": mots(5, "h1")},
++        {"role": "assistant", "content": mots(5, "h2")},
++    ]
++
++
++def lancer(llm, table, config, entree, *, historique=(), **options):
++    store = FakeVectorStore()
++    embedder = FakeEmbedder()
++    service = AssistantService(
++        llm, embedder, store, SpyToolPort(), SpyModePort(), config, taches=table
++    )
++    messages = [*historique, {"role": "user", "content": "demande"}]
++    evenements = list(service.repondre("CR", messages, {"entree": entree, **options}))
++    assert embedder.textes == [] and store.appels == []
++    assert all(appel["tools"] is None for appel in llm.appels)
++    return evenements
++
++
++def avec_reserve(config, reserve: int):
++    cr = ConfigCompteRendu(reserve_sortie_tokens=reserve, chevauchement_paragraphes=1)
++    return config.model_copy(update={"compte_rendu": cr})
++
++
++def texte_des_jetons(evenements) -> str:
++    return "".join(e.texte for e in evenements if isinstance(e, Jeton))
++
++
++def test_entree_au_budget_exact_un_seul_appel(table, config_harnais) -> None:
++    fiche = table.tache("CR")
++    entree = {"notes": mots(500, "n")}
++    attendus = construire_messages(fiche, entree)
++    llm = LlmParRole(table, contexte=compter(attendus) + RESERVE)
++    evenements = lancer(llm, table, config_harnais, entree)
++    assert [a["messages"] for a in llm.appels] == [attendus]
++    assert llm.appels[0]["messages"][0]["content"] == fiche.prompt.consigne
++    assert texte_des_jetons(evenements) == "sortie cr"
++    assert [type(e) for e in evenements if not isinstance(e, Jeton)] == [Fin]
++
++
++def test_un_mot_de_plus_declenche_le_decoupage(table, config_harnais) -> None:
++    entree = {"notes": mots(500, "n")}
++    budget = compter(construire_messages(table.tache("CR"), entree))
++    llm = LlmParRole(table, contexte=budget + RESERVE)
++    lancer(llm, table, config_harnais, {"notes": entree["notes"] + " mot"})
++    assert llm.de("cr") == []
++    assert len(llm.de("morceau")) >= 1 and len(llm.de("fusion")) == 1
++
++
++@pytest.mark.parametrize("retirer", [False, True])
++def test_contexte_inconnu_un_appel_sans_mesure(table, config_harnais, retirer) -> None:
++    llm = LlmParRole(table)
++    if retirer:
++        del llm.contexte
++    lancer(llm, table, config_harnais, {"transcription": mots(9000, "t")})
++    assert len(llm.de("cr")) == 1 and len(llm.appels) == 1
++    assert llm.mesures == 0
++
++
++def test_contexte_inconnu_depassement_donne_erreur(table, config_harnais) -> None:
++    llm = LlmParRole(table, cr=[RuntimeError("contexte")])
++    assert lancer(llm, table, config_harnais, {"notes": mots(50, "n")}) == [ERREUR]
++
++
++def test_entree_longue_paragraphes_progression_et_fusion(table, config_harnais) -> None:
++    blocs = texte_long(90)
++    consigne = mots(6, "consigne")
++    llm = LlmParRole(table, contexte=4096)
++    entree = {"consigne": consigne, "transcription": "\n\n".join(blocs)}
++    evenements = lancer(llm, table, config_harnais, entree)
++
++    assert all(compter(a["messages"]) <= 4096 - RESERVE for a in llm.appels)
++    morceaux = llm.de("morceau")
++    n = len(morceaux)
++    assert n > 1
++    parties = []
++    for rang, contenu in enumerate(morceaux, start=1):
++        entete = f"Consigne :\n{consigne}\n\nPartie :\n{rang} sur {n}\n\nTranscription :\n"
++        assert contenu.startswith(entete)
++        parties.append(contenu.removeprefix(entete).split("\n\n"))
++    assert all(bloc in blocs for partie in parties for bloc in partie)
++    assert all(
++        suivant[0] == precedent[-1]
++        for precedent, suivant in zip(parties, parties[1:], strict=False)
++    )
++    assert [b for i, p in enumerate(parties) for b in p[i > 0 :]] == blocs
++
++    (fusion,) = llm.de("fusion")
++    assert fusion.startswith(f"Consigne :\n{consigne}\n\nParties :\n")
++    assert fusion.count("- synthese partielle") == n
++
++    assert evenements[:n] == [
++        Progression(etape=f"Partie {i} sur {n}", fait=i - 1, total=n) for i in range(1, n + 1)
++    ]
++    assert evenements[n:-1] == jetons("compte rendu final")
++    assert isinstance(evenements[-1], Fin) and evenements[-1].raison == "terminee"
++
++
++@pytest.mark.parametrize("contexte", [1500, 100_000, None])
++def test_six_mille_mots_sans_perte(table, config_harnais, contexte) -> None:
++    saisie = mots(6000, "six")
++    llm = LlmParRole(table, contexte=contexte)
++    evenements = lancer(llm, table, config_harnais, {"notes": saisie})
++    assert isinstance(evenements[-1], Fin)
++    envoyes = set(" ".join([*llm.de("cr"), *llm.de("morceau")]).split())
++    assert set(saisie.split()) <= envoyes
++
++
++def test_notes_puis_transcription(table, config_harnais) -> None:
++    entree = {
++        "transcription": "\n\n".join(texte_long(12, nom="transcription")),
++        "notes": "\n\n".join(texte_long(12, nom="notes")),
++    }
++    llm = LlmParRole(table, contexte=RESERVE + 600)
++    lancer(llm, table, config_harnais, entree)
++    morceaux = llm.de("morceau")
++    cles = [re.search(r"\n\n(Notes|Transcription) :\n", m).group(1) for m in morceaux]
++    assert cles == sorted(cles) and set(cles) == {"Notes", "Transcription"}
++    assert all(f"Partie :\n{i} sur {len(morceaux)}\n" in m for i, m in enumerate(morceaux, 1))
++    assert not any("Notes :" in m and "Transcription :" in m for m in morceaux)
++
++
++def test_notes_en_liste(table, config_harnais) -> None:
++    notes = texte_long(12, nom="liste")
++    llm = LlmParRole(table, contexte=RESERVE + 600)
++    lancer(llm, table, config_harnais, {"notes": notes})
++    envoye = "\n".join(llm.de("morceau"))
++    assert all(f"- {note}" in envoye for note in notes)
++    assert envoye.count("Notes :") == len(llm.de("morceau"))
++
++
++def test_fusions_intermediaires(table, config_harnais) -> None:
++    base = base_fusion(table)
++    final = mots(60, "fusion")
++    llm = LlmParRole(
++        table,
++        contexte=200 + base + 250,
++        morceau=script(mots(100, "synthese")),
++        fusion=script(final),
++    )
++    entree = {"notes": "\n\n".join(texte_long(12, taille=80))}
++    evenements = lancer(llm, table, avec_reserve(config_harnais, 200), entree)
++    assert len(llm.de("fusion")) > 1
++    assert all(compter(a["messages"]) <= base + 250 for a in llm.appels)
++    assert texte_des_jetons(evenements) == final
++    assert [type(e) for e in evenements].count(Fin) == 1
++
++
++def test_fusion_impossible(table, config_harnais) -> None:
++    llm = LlmParRole(
++        table, contexte=200 + base_fusion(table) + 250, morceau=script(mots(200, "gros"))
++    )
++    entree = {"notes": "\n\n".join(texte_long(12, taille=80))}
++    evenements = lancer(llm, table, avec_reserve(config_harnais, 200), entree)
++    assert evenements[-1] == ERREUR
++    assert llm.de("fusion") == [] and len(llm.de("morceau")) > 1
++
++
++def test_synthese_coupee_et_usage_cumule(table, config_harnais) -> None:
++    usage = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
++    coupee = [Jeton(texte="abc"), Fin(raison="longueur", usage=usage)]
++    llm = LlmParRole(table, contexte=RESERVE + 600, morceau=coupee)
++    fin = lancer(llm, table, config_harnais, notes_longues())[-1]
++    n = len(llm.appels)
++    assert n > 2 and len(llm.de("fusion")) == 1
++    assert fin.raison == "longueur"
++    # La fusion finale a l'usage par défaut de `script` : 11, 7, 18.
++    assert {cle: fin.usage[cle] for cle in usage} == {
++        "prompt_tokens": 10 * (n - 1) + 11,
++        "completion_tokens": 2 * (n - 1) + 7,
++        "total_tokens": 12 * (n - 1) + 18,
++    }
++
++
++def test_usage_inconnu(table, config_harnais) -> None:
++    sans = [Jeton(texte="abc"), Fin(raison="terminee")]
++    llm = LlmParRole(table, contexte=RESERVE + 600, morceau=sans, fusion=sans)
++    fin = lancer(llm, table, config_harnais, notes_longues())[-1]
++    assert set(fin.usage) == {"delai_premier_token_ms"}
++
++
++@pytest.mark.parametrize(
++    ("demande", "borne"), [(None, RESERVE), (50, 50), (5000, RESERVE), (-1, RESERVE)]
++)
++def test_max_tokens(table, config_harnais, demande, borne) -> None:
++    llm = LlmParRole(table, contexte=RESERVE + 600)
++    options = {"seed": 3} if demande is None else {"seed": 3, "max_tokens": demande}
++    lancer(llm, table, config_harnais, notes_longues(), **options)
++    *intermediaires, finale = [a["options"] for a in llm.appels]
++    assert intermediaires
++    assert all(o == {"seed": 3, "max_tokens": borne} for o in intermediaires)
++    assert finale == options
++
++
++@pytest.mark.parametrize(
++    "sortie",
++    [
++        [Jeton(texte="abc"), Fin(raison="interrompue")],
++        [Jeton(texte="abc")],
++        [Jeton(texte=" \n "), Fin(raison="terminee")],
++    ],
++)
++def test_synthese_inutilisable(table, config_harnais, sortie, caplog) -> None:
++    entree = notes_longues()
++    llm = LlmParRole(table, contexte=RESERVE + 600, morceau=sortie)
++    with caplog.at_level(logging.ERROR, logger="slmsp.harness"):
++        evenements = lancer(llm, table, config_harnais, entree)
++    assert [type(e) for e in evenements] == [Progression, Erreur]
++    assert evenements[-1] == ERREUR
++    assert len(llm.appels) == 1
++    assert "SyntheseInutilisable" in caplog.text
++    assert entree["notes"].split()[0] not in caplog.text
++
++
++def test_consigne_trop_longue_aucune_generation(table, config_harnais) -> None:
++    llm = LlmParRole(table, contexte=RESERVE + 5)
++    assert lancer(llm, table, config_harnais, {"notes": mots(20, "n")}) == [ERREUR]
++    assert llm.appels == []
++
++
++def test_historique_ecarte_avec_avertissement(table, config_harnais) -> None:
++    entree = {"notes": mots(100, "n")}
++    attendus = construire_messages(table.tache("CR"), entree)
++    llm = LlmParRole(table, contexte=compter(attendus) + RESERVE)
++    evenements = lancer(llm, table, config_harnais, entree, historique=historique_factice())
++    assert [a["messages"] for a in llm.appels] == [attendus]
++    assert evenements[:-2] == jetons("sortie cr")
++    assert evenements[-2] == Avertissement(
++        code="historique-ignore",
++        message=(
++            "Conversation trop longue : les échanges précédents n'ont pas été pris en compte."
++        ),
++    )
++    assert isinstance(evenements[-1], Fin)
++
++
++def test_historique_conserve_s_il_tient(table, config_harnais) -> None:
++    llm = LlmParRole(table, contexte=100_000)
++    historique = historique_factice()
++    evenements = lancer(llm, table, config_harnais, {"notes": "abc"}, historique=historique)
++    assert llm.appels[0]["messages"][1:3] == historique
++    assert not any(isinstance(e, Avertissement) for e in evenements)
++
++
++def test_historique_ecarte_puis_decoupage(table, config_harnais) -> None:
++    llm = LlmParRole(table, contexte=RESERVE + 600)
++    evenements = lancer(
++        llm, table, config_harnais, notes_longues(), historique=historique_factice()
++    )
++    assert all(len(a["messages"]) == 2 for a in llm.appels)
++    assert evenements[-2].code == "historique-ignore"
++    assert [type(e) for e in evenements].count(Avertissement) == 1
++
++
++def test_url_inventee_et_url_saisie(table, config_harnais) -> None:
++    saisie, inventee = url_factice("saisie"), url_factice("inventee")
++    blocs = [*texte_long(12), saisie]
++    llm = LlmParRole(table, contexte=RESERVE + 600, fusion=script(f"{saisie} {inventee}"))
++    evenements = lancer(llm, table, config_harnais, {"notes": "\n\n".join(blocs)})
++    assert evenements[-1].urls_inventees == [inventee]
++
++
++def test_appel_outil_d_un_morceau_relaye(table, config_harnais) -> None:
++    sortie = [AppelOutil(id="a1", nom="outil", arguments={}), *script("abc")]
++    llm = LlmParRole(table, contexte=RESERVE + 600, morceau=sortie)
++    evenements = lancer(llm, table, config_harnais, notes_longues())
++    relayes = [e for e in evenements if isinstance(e, AppelNonConforme)]
++    assert len(relayes) == len(llm.de("morceau"))
++    assert texte_des_jetons(evenements) == "compte rendu final"
++
++
++def test_fermeture_pendant_la_fusion(table, config_harnais) -> None:
++    llm = LlmParRole(table, contexte=RESERVE + 600)
++    service = AssistantService(llm, None, None, config=config_harnais, taches=table)
++    messages = [{"role": "user", "content": "demande"}]
++    flux = service.repondre("CR", messages, {"entree": notes_longues()})
++    next(e for e in flux if isinstance(e, Jeton))
++    avant = llm.fermetures
++    assert avant == len(llm.de("morceau"))
++    flux.close()
++    assert llm.fermetures == avant + 1
+diff --git a/tests/harness/test_decoupage.py b/tests/harness/test_decoupage.py
+new file mode 100644
+index 0000000..e9e007a
+--- /dev/null
++++ b/tests/harness/test_decoupage.py
+@@ -0,0 +1,116 @@
++"""Découpage des longs textes (story 4.4) : fonctions pures, mesure en mots."""
++
++from __future__ import annotations
++
++import pytest
++from harness_factices import mots
++
++from slmsp.harness.decoupage import (
++    DecoupageImpossible,
++    decouper,
++    empaqueter,
++    paragraphes,
++    regrouper,
++)
++
++
++def au_plus(n: int):
++    """Mesure factice : au plus `n` mots."""
++    return lambda texte: len(texte.split()) <= n
++
++
++def test_paragraphes_lignes_vides_et_crlf() -> None:
++    assert paragraphes("a b\r\nc\r\n\r\n  \r\nd\r\n") == ["a b\nc", "d"]
++
++
++def test_paragraphes_sans_ligne_vide() -> None:
++    assert paragraphes("\n\na\nb c\nd\n\n") == ["a", "b c", "d"]
++    assert paragraphes(" \n\n ") == []
++
++
++@pytest.mark.parametrize(
++    ("chevauchement", "attendu"),
++    [
++        (0, ["a\n\nb", "c\n\nd", "e"]),
++        (1, ["a\n\nb", "b\n\nc", "c\n\nd", "d\n\ne"]),
++    ],
++)
++def test_empaqueter_chevauchement(chevauchement, attendu) -> None:
++    assert empaqueter(list("abcde"), au_plus(2), chevauchement) == attendu
++
++
++def test_empaqueter_chevauchement_reduit() -> None:
++    unites = [mots(3, 1), mots(3, 2), mots(5, 3)]
++    # 2 unités de reprise + 5 mots dépassent 8 : une seule est reprise, puis aucune.
++    assert empaqueter(unites, au_plus(8), 2) == [
++        f"{unites[0]}\n\n{unites[1]}",
++        f"{unites[1]}\n\n{unites[2]}",
++    ]
++    assert empaqueter(unites, au_plus(6), 2) == [f"{unites[0]}\n\n{unites[1]}", unites[2]]
++
++
++def test_empaqueter_taille_maximale_et_unite_impossible() -> None:
++    unites = [mots(1, i) for i in range(23)]
++    assert empaqueter(unites, au_plus(13), separateur=" ") == [
++        " ".join(unites[:13]),
++        " ".join(unites[13:]),
++    ]
++    with pytest.raises(DecoupageImpossible):
++        empaqueter([mots(1, "a"), mots(4, "b")], au_plus(3))
++    assert empaqueter([], au_plus(3)) == []
++
++
++def test_decouper_deterministe_sans_perte() -> None:
++    blocs = [mots(7 + i % 5, f"bloc-{i}") for i in range(40)]
++    texte = "\n\n".join(blocs)
++    morceaux = decouper(texte, au_plus(30), 1)
++    assert morceaux == decouper(texte, au_plus(30), 1)
++    assert all(au_plus(30)(morceau) for morceau in morceaux)
++    parties = [morceau.split("\n\n") for morceau in morceaux]
++    assert all(
++        suivant[0] == precedent[-1]
++        for precedent, suivant in zip(parties, parties[1:], strict=False)
++    )
++    assert [bloc for i, p in enumerate(parties) for bloc in p[i > 0 :]] == blocs
++
++
++def test_decouper_paragraphe_geant_par_lignes() -> None:
++    lignes = [mots(4, f"ligne-{i}") for i in range(5)]
++    assert decouper("\n".join(lignes) + "\n\nfin", au_plus(9), 0) == [
++        "\n".join(lignes[:2]),
++        "\n".join(lignes[2:4]),
++        f"{lignes[4]}\n\nfin",
++    ]
++
++
++def test_decouper_par_phrases_puis_mots() -> None:
++    assert decouper("a b. c d? e f!", au_plus(4), 0) == ["a b. c d?", "e f!"]
++    # Phrase sans mot : conservée.
++    assert decouper("a b. ... c d.", au_plus(2), 0) == ["a b.", "...", "c d."]
++    geant = mots(25, "geant")
++    morceaux = decouper(geant, au_plus(10), 0)
++    assert [len(m.split()) for m in morceaux] == [10, 10, 5]
++    assert " ".join(morceaux) == geant
++
++
++def test_decouper_mot_geant_par_caracteres() -> None:
++    mot = "abcdefghij"
++    assert decouper(mot, lambda texte: len(texte) <= 4, 0) == ["abcd", "efgh", "ij"]
++
++
++def test_decouper_impossible() -> None:
++    with pytest.raises(DecoupageImpossible, match="caractère"):
++        decouper("abc def", lambda texte: False, 1)
++
++
++def test_regrouper() -> None:
++    def tient(groupe: list[str]) -> bool:
++        return sum(len(e) for e in groupe) <= 4
++
++    assert regrouper(["aa", "bb", "c", "dddddd", "e", "f"], tient) == [
++        ["aa", "bb"],
++        ["c"],
++        ["dddddd"],
++        ["e", "f"],
++    ]
++    assert regrouper([], tient) == []
+diff --git a/tests/harness/test_prompts.py b/tests/harness/test_prompts.py
+index 686096e..18c117b 100644
+--- a/tests/harness/test_prompts.py
++++ b/tests/harness/test_prompts.py
+@@ -22,6 +22,7 @@ from slmsp.harness.prompts import (
+     AUCUN_PASSAGE,
+     LIBELLES_CLES,
+     ORDRE_CLES,
++    SYNONYMES_CLES,
+     EntreeInvalide,
+     construire_messages,
+     entree_de_requete,
+@@ -418,3 +419,19 @@ def test_entree_de_requete(table: TableTaches) -> None:
+     assert entree_de_requete(deja) == {"type_courrier": _f(3)}
+     texte = RequeteTache(tache="Q", entree=_f(0), options={"parametres": {}})
+     assert entree_de_requete(texte) == _f(0)
++
++
++def test_entree_de_requete_synonyme(table: TableTaches) -> None:
++    assert SYNONYMES_CLES == {"type": "type_courrier"}
++    seul = RequeteTache(tache="CT", entree={"objet": _f(1), "type": _f(2)}, options={})
++    entree = entree_de_requete(seul)
++    assert entree == {"objet": _f(1), "type_courrier": _f(2)}
++    assert seul.entree == {"objet": _f(1), "type": _f(2)}
++    construire_messages(table.tache("CT"), entree)
++    with pytest.raises(EntreeInvalide, match="type"):
++        construire_messages(table.tache("CT"), seul.entree)
++
++    double = RequeteTache(tache="CT", entree={"type": _f(2), "type_courrier": _f(3)}, options={})
++    assert entree_de_requete(double) == {"type_courrier": _f(3)}
++    option = RequeteTache(tache="CT", entree={"type": _f(2)}, options={"type_courrier": _f(0)})
++    assert entree_de_requete(option) == {"type_courrier": _f(0)}
+diff --git a/tests/harness/test_service.py b/tests/harness/test_service.py
+index c91da6a..d8ecf70 100644
+--- a/tests/harness/test_service.py
++++ b/tests/harness/test_service.py
+@@ -47,6 +47,7 @@ from slmsp.harness.taches import (
+     diffuser,
+     traitement,
+ )
++from slmsp.harness.taches import compte_rendu as module_compte_rendu
+ from slmsp.harness.taches import question as module_question
+ from slmsp.harness.taches import redaction as module_redaction
+ 
+@@ -293,7 +294,7 @@ def test_entree_brute_tache_objet(table, config_harnais, code, cle) -> None:
+ def test_registre_paresseux_et_repli(monkeypatch) -> None:
+     assert traitement("Q") is module_question.traiter
+     assert traitement("LC") is module_redaction.traiter
+-    assert traitement("CR") is module_redaction.traiter  # repli tant que la 4.4 manque
++    assert traitement("CR") is module_compte_rendu.traiter
+     assert traitement("Q") is traitement("Q")
+     with pytest.raises(TacheInconnue):
+         traitement("ZZ")
+@@ -305,6 +306,16 @@ def test_registre_paresseux_et_repli(monkeypatch) -> None:
+         traitement("LC")
+ 
+ 
++def test_repli_d_un_module_absent(monkeypatch) -> None:
++    modules = dict(module_taches.MODULES_TRAITEMENT)
++    modules["CR"] = "module_absent"
++    monkeypatch.setattr(module_taches, "MODULES_TRAITEMENT", MappingProxyType(modules))
++    monkeypatch.setattr(
++        module_taches, "REPLIS_TRAITEMENT", MappingProxyType({"module_absent": "redaction"})
++    )
++    assert traitement("CR") is module_redaction.traiter
++
++
+ def test_module_absent_leve_au_moment_de_l_appel(table, config_harnais, monkeypatch) -> None:
+     modules = dict(module_taches.MODULES_TRAITEMENT)
+     modules["CO"] = "module_absent"
+diff --git a/tests/inference/test_client.py b/tests/inference/test_client.py
+index 437599f..a423fcf 100644
+--- a/tests/inference/test_client.py
++++ b/tests/inference/test_client.py
+@@ -57,6 +57,12 @@ def test_est_un_llmport(client: ClientLlama) -> None:
+     assert isinstance(client, LlmPort)
+ 
+ 
++def test_contexte_expose(serveur_factice: Any, client: ClientLlama) -> None:
++    assert client.contexte is None
++    with ClientLlama(serveur_factice.port, contexte=4096) as instance:
++        assert instance.contexte == 4096
++
++
+ def test_flux_texte(client: ClientLlama, serveur_factice: Any) -> None:
+     evenements = list(
+         client.generer(MESSAGES, tools=OUTILS, options={"temperature": 0, "seed": 42})
+diff --git a/tests/inference/test_serveur.py b/tests/inference/test_serveur.py
+index dd2f2ba..0c46c7d 100644
+--- a/tests/inference/test_serveur.py
++++ b/tests/inference/test_serveur.py
+@@ -233,6 +233,7 @@ def test_demarrer_generer_arreter(
+         assert appel["arguments"][2:6] == ["--host", "127.0.0.1", "--port", str(s.port)]
+         (entree,) = _entrees()
+         assert entree["pid"] == s.pid and entree["port"] == s.port
++        assert s.client().contexte == 4096
+         evenements = list(s.client().generer([{"role": "user", "content": "<factice>"}]))
+         assert evenements[:2] == [Jeton(texte="Bon"), Jeton(texte="jour")]
+         assert isinstance(evenements[-1], Fin)

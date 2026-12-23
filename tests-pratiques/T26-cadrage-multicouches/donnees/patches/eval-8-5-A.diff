@@ -1,0 +1,1324 @@
+diff --git a/src/evaldojo/adapters/db/measure_reader.py b/src/evaldojo/adapters/db/measure_reader.py
+new file mode 100644
+index 0000000..932e452
+--- /dev/null
++++ b/src/evaldojo/adapters/db/measure_reader.py
+@@ -0,0 +1,56 @@
++"""Lecture SQL des lots d'import (``MeasureReader``) : des ``select`` seulement."""
++
++from __future__ import annotations
++
++import json
++from typing import Any
++
++from sqlalchemy import Engine, Select, select
++
++from evaldojo.adapters.db import schema
++from evaldojo.domain.import_batches import CompleteCommit, latest_complete
++from evaldojo.domain.measure import ImportBatch
++
++
++def _batch(row: Any) -> ImportBatch:
++    values = dict(row)
++    values["reasons"] = tuple(json.loads(values["reasons"]))
++    values["warnings"] = tuple(json.loads(values["warnings"]))
++    return ImportBatch(**values)
++
++
++class SqlMeasureReader:
++    def __init__(self, engine: Engine) -> None:
++        self._engine = engine
++
++    def _batches(self, query: Select) -> list[ImportBatch]:
++        with self._engine.connect() as connection:
++            return [_batch(row) for row in connection.execute(query).mappings()]
++
++    def import_batch(self, batch_id: str) -> ImportBatch | None:
++        table = schema.import_batch
++        found = self._batches(select(table).where(table.c.id == batch_id))
++        return found[0] if found else None
++
++    def committed_batch(
++        self, campaign_id: str, bench_commit: str, relative_path: str
++    ) -> ImportBatch | None:
++        table = schema.import_batch
++        query = (
++            select(table)
++            .where(
++                table.c.campaign_id == campaign_id,
++                table.c.bench_commit == bench_commit,
++                table.c.relative_path == relative_path,
++                table.c.status == "committed",
++            )
++            .order_by(table.c.created_at.desc(), table.c.id.desc())
++            .limit(1)
++        )
++        found = self._batches(query)
++        return found[0] if found else None
++
++    def latest_complete_commit(self, campaign_id: str) -> CompleteCommit | None:
++        table = schema.import_batch
++        query = select(table).where(table.c.campaign_id == campaign_id, table.c.kind == "bench")
++        return latest_complete(self._batches(query))
+diff --git a/src/evaldojo/adapters/db/measure_store.py b/src/evaldojo/adapters/db/measure_store.py
+index 4dce8af..fe410ea 100644
+--- a/src/evaldojo/adapters/db/measure_store.py
++++ b/src/evaldojo/adapters/db/measure_store.py
+@@ -15,7 +15,7 @@ from contextlib import contextmanager
+ from dataclasses import fields
+ from typing import Any
+ 
+-from sqlalchemy import Connection, Engine, Table, insert
++from sqlalchemy import Connection, Engine, Table, delete, exists, insert, select, update
+ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+ from sqlalchemy.exc import IntegrityError
+ 
+@@ -85,6 +85,40 @@ class SqlMeasureWriter:
+     def add_calibration_report(self, report: CalibrationReport) -> None:
+         self._insert(schema.calibration_report, [report])
+ 
++    def replace_import_batch(self, old_batch_id: str, new_batch_id: str) -> None:
++        # Clés étrangères sans cascade : l'ordre des écritures compte.
++        item, batches = schema.item, schema.import_batch
++        campaign = select(batches.c.campaign_id).where(batches.c.id == old_batch_id)
++        dataset_id = campaign.scalar_subquery()
++        self._connection.execute(
++            update(item)
++            .where(item.c.import_batch_id == old_batch_id)
++            .values(import_batch_id=new_batch_id)
++        )
++        for table in (
++            schema.verdict,
++            schema.label,
++            schema.annotation,
++            schema.calibration_report,
++            schema.judgment_manifest,
++        ):
++            self._connection.execute(delete(table).where(table.c.import_batch_id == old_batch_id))
++        # Un item encore cité, quel que soit le lot qui le cite, est gardé.
++        uncited = [
++            ~exists().where(
++                table.c.dataset_id == item.c.dataset_id, table.c.item_key == item.c.item_key
++            )
++            for table in (schema.verdict, schema.label, schema.annotation)
++        ]
++        self._connection.execute(
++            delete(item).where(
++                item.c.dataset_id == dataset_id, item.c.import_batch_id.is_not(None), *uncited
++            )
++        )
++        removed = self._connection.execute(delete(batches).where(batches.c.id == old_batch_id))
++        if removed.rowcount == 0:
++            raise MeasureConflictError(f"lot à remplacer introuvable : {old_batch_id}")
++
+ 
+ class SqlMeasureSession:
+     """``MeasureSession`` : une transaction SQLite par lot, annulée sur toute exception."""
+diff --git a/src/evaldojo/app/ingest/bench.py b/src/evaldojo/app/ingest/bench.py
+index 80f1c77..26b568d 100644
+--- a/src/evaldojo/app/ingest/bench.py
++++ b/src/evaldojo/app/ingest/bench.py
+@@ -3,7 +3,8 @@
+ Chaque dossier ``judgment-<juge>/`` qui n'est pas un rejeu forme un lot et une transaction :
+ le lot, la campagne (``dataset``), le manifeste, les items nés des lignes, puis les
+ verdicts. Un lot refusé entier est enregistré ``failed`` avec son motif, sans aucune
+-ligne ; les autres dossiers continuent.
++ligne ; les autres dossiers continuent. Un dossier déjà importé est ignoré, refusé ou
++remplacé selon ``app.ingest.reimport``.
+ """
+ 
+ from __future__ import annotations
+@@ -11,7 +12,15 @@ from __future__ import annotations
+ from dataclasses import dataclass
+ from typing import Literal
+ 
++from evaldojo.app.ingest.reimport import (
++    ALREADY_IMPORTED,
++    EMPTY_REPLACEMENT,
++    MODIFIED_DATA,
++    batch_transaction,
++    decide,
++)
+ from evaldojo.domain.ids import new_id
++from evaldojo.domain.import_batches import is_judgment_folder_path
+ from evaldojo.domain.measure import Dataset, ImportBatch, Item
+ from evaldojo.ports.bench_source import (
+     BenchSource,
+@@ -19,6 +28,7 @@ from evaldojo.ports.bench_source import (
+     JudgmentFolderRead,
+     JudgmentFolderRef,
+ )
++from evaldojo.ports.measure_reader import MeasureReader
+ from evaldojo.ports.measure_store import MeasureConflictError, MeasureSession
+ 
+ # Contrat (texte exact) : un dossier de rejeu est sauté sans lot jusqu'à CAP-10 (story 10.1).
+@@ -28,6 +38,10 @@ NULL_CODE_COMMIT = "code_commit nul : ascendance non vérifiable"
+ FolderStatus = Literal["committed", "failed", "skipped"]
+ 
+ 
++class RetryError(RuntimeError):
++    """Le lot désigné ne peut pas être repris ; rien n'est écrit."""
++
++
+ @dataclass(frozen=True, kw_only=True)
+ class FolderReport:
+     """Compte rendu d'un dossier : lignes acceptées, refusées avec motif, avertissements."""
+@@ -63,7 +77,9 @@ def _failed(
+     bench_commit: str,
+     reason: str,
+     warnings: tuple[str, ...],
++    refusals: tuple[str, ...] = (),
+ ) -> FolderReport:
++    reasons = (reason, *refusals)
+     batch = ImportBatch(
+         id=batch_id,
+         kind="bench",
+@@ -74,7 +90,7 @@ def _failed(
+         bench_commit=bench_commit,
+         accepted=0,
+         refused=read.lines,
+-        reasons=(reason,),
++        reasons=reasons,
+         warnings=warnings,
+     )
+     with session.transaction() as writer:
+@@ -83,7 +99,7 @@ def _failed(
+         folder=folder.name,
+         status="failed",
+         refused=read.lines,
+-        reasons=(reason,),
++        reasons=reasons,
+         warnings=warnings,
+         batch_id=batch_id,
+     )
+@@ -91,22 +107,55 @@ def _failed(
+ 
+ def import_judgment_folder(
+     source: BenchSource,
++    reader: MeasureReader,
+     session: MeasureSession,
+     folder: JudgmentFolderRef,
+     *,
+     campaign_id: str,
+     bench_commit: str,
+     ancestry: CommitAncestry | None = None,
++    replace: bool = False,
+ ) -> FolderReport:
+     if folder.replay_index > 0:
+         return FolderReport(folder=folder.name, status="skipped", warnings=(REPLAY_SKIPPED,))
+     batch_id = new_id()
+     read = source.read_judgment_folder(folder, import_batch_id=batch_id)
++    existing = reader.committed_batch(campaign_id, bench_commit, read.relative_path)
++    decision = decide(existing, read.file_sha256, replace=replace)
++    if decision.action == "skip" and existing is not None:
++        return FolderReport(
++            folder=folder.name,
++            status="skipped",
++            warnings=(ALREADY_IMPORTED,),
++            batch_id=existing.id,
++        )
++    if decision.action == "refuse":
++        return _failed(
++            session,
++            folder,
++            read,
++            batch_id,
++            campaign_id=campaign_id,
++            bench_commit=bench_commit,
++            reason=MODIFIED_DATA,
++            warnings=read.warnings,
++        )
+     warnings = (*read.warnings, *_ancestry_warnings(read, ancestry, bench_commit))
+     common = {"campaign_id": campaign_id, "bench_commit": bench_commit, "warnings": warnings}
+     if read.failure is not None or read.manifest is None:
+         reason = read.failure or "manifeste absent"
+         return _failed(session, folder, read, batch_id, reason=reason, **common)
++    if decision.replaced_batch_id is not None and not read.verdicts:
++        # Remplacer par un lot vide effacerait les anciens verdicts sans rien écrire.
++        return _failed(
++            session,
++            folder,
++            read,
++            batch_id,
++            reason=EMPTY_REPLACEMENT,
++            refusals=read.refusals,
++            **common,
++        )
+ 
+     batch = ImportBatch(
+         id=batch_id,
+@@ -123,8 +172,9 @@ def import_judgment_folder(
+     )
+     item_keys = dict.fromkeys(verdict.item_key for verdict in read.verdicts)
+     try:
+-        with session.transaction() as writer:
+-            writer.add_import_batch(batch)
++        with batch_transaction(
++            session, batch, replaced_batch_id=decision.replaced_batch_id
++        ) as writer:
+             writer.add_datasets([Dataset(id=campaign_id, kind="bench")])
+             writer.add_judgment_manifest(read.manifest)
+             writer.add_items(
+@@ -148,21 +198,69 @@ def import_judgment_folder(
+ 
+ def import_bench_judgments(
+     source: BenchSource,
++    reader: MeasureReader,
+     session: MeasureSession,
+     *,
+     campaign_id: str,
+     bench_commit: str,
+     ancestry: CommitAncestry | None = None,
++    replace: bool = False,
+ ) -> list[FolderReport]:
+     """Importe chaque dossier de jugement de la campagne, dans l'ordre de ``source``."""
+     return [
+         import_judgment_folder(
+             source,
++            reader,
+             session,
+             folder,
+             campaign_id=campaign_id,
+             bench_commit=bench_commit,
+             ancestry=ancestry,
++            replace=replace,
+         )
+         for folder in source.judgment_folders()
+     ]
++
++
++def batch_to_retry(reader: MeasureReader, batch_id: str) -> ImportBatch:
++    """Le lot ``failed`` d'un dossier de jugement désigné par ``batch_id``."""
++    batch = reader.import_batch(batch_id)
++    if batch is None:
++        raise RetryError(f"Lot inconnu : {batch_id}")
++    if batch.status != "failed":
++        raise RetryError(f"Le lot {batch_id} n'est pas refusé : rien à reprendre")
++    if (
++        batch.kind != "bench"
++        or batch.campaign_id is None
++        or batch.bench_commit is None
++        or not is_judgment_folder_path(batch.relative_path)
++    ):
++        raise RetryError(f"Le lot {batch_id} n'est pas un dossier de jugement du banc")
++    return batch
++
++
++def retry_judgment_folder(
++    source: BenchSource,
++    reader: MeasureReader,
++    session: MeasureSession,
++    batch: ImportBatch,
++    *,
++    ancestry: CommitAncestry | None = None,
++) -> FolderReport:
++    """Rejoue le dossier d'un lot refusé (``batch_to_retry``) dans un nouveau lot.
++
++    Ne supprime ni ne modifie rien : l'ancien lot reste ``failed``.
++    """
++    for folder in source.judgment_folders():
++        if folder.relative_path == batch.relative_path:
++            return import_judgment_folder(
++                source,
++                reader,
++                session,
++                folder,
++                campaign_id=batch.campaign_id,
++                bench_commit=batch.bench_commit,
++                ancestry=ancestry,
++                replace=False,
++            )
++    raise RetryError(f"Dossier introuvable dans les données du banc : {batch.relative_path}")
+diff --git a/src/evaldojo/app/ingest/reimport.py b/src/evaldojo/app/ingest/reimport.py
+new file mode 100644
+index 0000000..e66f5c9
+--- /dev/null
++++ b/src/evaldojo/app/ingest/reimport.py
+@@ -0,0 +1,52 @@
++"""Réimport d'un fichier déjà connu : ignorer, refuser ou remplacer (AD-9).
++
++La décision est lue hors de la transaction d'écriture : elle sert au message, pas à la
++protection. Deux imports simultanés sont départagés par ``dedup_key UNIQUE``, deux
++remplacements par ``replace_import_batch`` ; le perdant finit en lot ``failed``.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Iterator
++from contextlib import contextmanager
++from dataclasses import dataclass
++from typing import Literal
++
++from evaldojo.domain.measure import ImportBatch
++from evaldojo.ports.measure_store import MeasureSession, MeasureWriter
++
++ALREADY_IMPORTED = "déjà importé : même sha256, fichier ignoré"
++MODIFIED_DATA = "données modifiées sous le même bench_commit"
++EMPTY_REPLACEMENT = "remplacement refusé : aucune ligne acceptée, ancien lot gardé"
++
++
++@dataclass(frozen=True, kw_only=True)
++class Decision:
++    action: Literal["import", "skip", "refuse"]
++    replaced_batch_id: str | None = None
++
++
++def decide(existing: ImportBatch | None, file_sha256: str, *, replace: bool) -> Decision:
++    """``existing`` : le lot ``committed`` du même fichier au même commit, s'il y en a un."""
++    if existing is None:
++        return Decision(action="import")
++    if existing.file_sha256 == file_sha256:
++        return Decision(action="skip")
++    if replace:
++        return Decision(action="import", replaced_batch_id=existing.id)
++    return Decision(action="refuse")
++
++
++@contextmanager
++def batch_transaction(
++    session: MeasureSession, batch: ImportBatch, *, replaced_batch_id: str | None = None
++) -> Iterator[MeasureWriter]:
++    """La transaction d'un lot : insère ``batch``, retire le lot remplacé, rend le dépôt.
++
++    Toute exception, dans le bloc ou avant, laisse l'ancien lot intact.
++    """
++    with session.transaction() as writer:
++        writer.add_import_batch(batch)
++        if replaced_batch_id is not None:
++            writer.replace_import_batch(replaced_batch_id, batch.id)
++        yield writer
+diff --git a/src/evaldojo/cli.py b/src/evaldojo/cli.py
+index 47b3e20..dfbc912 100644
+--- a/src/evaldojo/cli.py
++++ b/src/evaldojo/cli.py
+@@ -6,6 +6,7 @@ Les stories d'import ajoutent leurs sous-commandes à ``import`` via ``_add_impo
+ from __future__ import annotations
+ 
+ import argparse
++import os
+ import sqlite3
+ import sys
+ from collections.abc import Callable, Sequence
+@@ -17,11 +18,18 @@ from sqlalchemy.exc import DatabaseError
+ from evaldojo import __version__
+ from evaldojo.adapters.db.backup import backup_database
+ from evaldojo.adapters.db.engine import create_db_engine
++from evaldojo.adapters.db.measure_reader import SqlMeasureReader
+ from evaldojo.adapters.db.measure_store import SqlMeasureSession
+ from evaldojo.adapters.db.migrations import MigrationsNotFoundError, upgrade_to_head
+ from evaldojo.adapters.ingest.bench import BenchDirectory
+ from evaldojo.adapters.ingest.git_repo import GitAncestry
+-from evaldojo.app.ingest.bench import FolderReport, import_bench_judgments
++from evaldojo.app.ingest.bench import (
++    FolderReport,
++    RetryError,
++    batch_to_retry,
++    import_bench_judgments,
++    retry_judgment_folder,
++)
+ from evaldojo.ports.bench_source import BenchDataError
+ from evaldojo.settings import Settings
+ from evaldojo.web.app import DatabaseNotReadyError, create_app, ensure_database_ready
+@@ -67,7 +75,9 @@ def cmd_serve(_args: argparse.Namespace, settings: Settings) -> int:
+     return 0
+ 
+ 
+-def cmd_import_without_source(_args: argparse.Namespace, _settings: Settings) -> int:
++def cmd_import_without_source(args: argparse.Namespace, settings: Settings) -> int:
++    if args.retry_batch_id is not None:
++        return cmd_import_retry(args, settings)
+     _error("Précisez la source de l'import : evaldojo import bench (voir --help).")
+     return 1
+ 
+@@ -80,13 +90,53 @@ def _print_folder_report(report: FolderReport) -> None:
+         f"{report.folder} : {_STATUS_LABELS[report.status]}, "
+         f"{report.accepted} acceptée(s), {report.refused} refusée(s)"
+     )
++    if report.status == "failed":
++        _print(f"  lot refusé : {report.batch_id}")
+     for reason in report.reasons:
+         _print(f"  refus : {reason}")
+     for warning in report.warnings:
+         _print(f"  avertissement : {warning}")
+ 
+ 
++def cmd_import_retry(args: argparse.Namespace, settings: Settings) -> int:
++    try:
++        ensure_database_ready(settings)
++    except DatabaseNotReadyError as error:
++        _error(str(error))
++        return 1
++    engine = create_db_engine(settings.database_path)
++    try:
++        reader = SqlMeasureReader(engine)
++        batch = batch_to_retry(reader, args.retry_batch_id)
++        data = args.retry_data
++        if data is None:
++            variable = os.environ.get("QUALITY_BENCH_DATA")
++            if not variable:
++                _error("Racine des données du banc inconnue : --data ou QUALITY_BENCH_DATA.")
++                return 1
++            data = Path(variable)
++        repo = args.retry_bench_repo
++        report = retry_judgment_folder(
++            BenchDirectory(data, batch.campaign_id, batch.bench_commit),
++            reader,
++            SqlMeasureSession(engine),
++            batch,
++            ancestry=GitAncestry(repo) if repo is not None else None,
++        )
++    except (RetryError, BenchDataError) as error:
++        _error(str(error))
++        return 1
++    finally:
++        engine.dispose()
++    _print(f"Campagne {batch.campaign_id} au commit {batch.bench_commit} :")
++    _print_folder_report(report)
++    return 1 if report.status == "failed" else 0
++
++
+ def cmd_import_bench(args: argparse.Namespace, settings: Settings) -> int:
++    if (args.retry_batch_id, args.retry_data, args.retry_bench_repo) != (None, None, None):
++        _error("--retry ne se combine pas avec bench ; les options de bench se placent après lui.")
++        return 1
+     try:
+         ensure_database_ready(settings)
+     except DatabaseNotReadyError as error:
+@@ -106,10 +156,12 @@ def cmd_import_bench(args: argparse.Namespace, settings: Settings) -> int:
+     try:
+         reports = import_bench_judgments(
+             source,
++            SqlMeasureReader(engine),
+             SqlMeasureSession(engine),
+             campaign_id=args.campaign,
+             bench_commit=args.bench_commit,
+             ancestry=ancestry,
++            replace=args.replace,
+         )
+     finally:
+         engine.dispose()
+@@ -140,6 +192,11 @@ def _add_import_commands(subparsers: argparse._SubParsersAction) -> None:
+         default=None,
+         help="clone du banc : vérifie que code_commit est un ancêtre de --bench-commit",
+     )
++    bench.add_argument(
++        "--replace",
++        action="store_true",
++        help="remplace le lot d'un fichier modifié sous le même --bench-commit",
++    )
+     bench.set_defaults(handler=cmd_import_bench)
+ 
+ 
+@@ -164,6 +221,26 @@ def build_parser() -> argparse.ArgumentParser:
+ 
+     import_parser = commands.add_parser("import", help="importe des données dans la base")
+     import_parser.set_defaults(handler=cmd_import_without_source)
++    import_parser.add_argument(
++        "--retry",
++        dest="retry_batch_id",
++        metavar="BATCH_ID",
++        help="rejoue le dossier de jugement d'un lot refusé",
++    )
++    import_parser.add_argument(
++        "--data",
++        dest="retry_data",
++        metavar="DOSSIER",
++        type=Path,
++        help="avec --retry : racine des données du banc (défaut : $QUALITY_BENCH_DATA)",
++    )
++    import_parser.add_argument(
++        "--bench-repo",
++        dest="retry_bench_repo",
++        metavar="DEPOT",
++        type=Path,
++        help="avec --retry : clone du banc, pour vérifier l'ascendance de code_commit",
++    )
+     _add_import_commands(import_parser.add_subparsers(dest="import_kind", metavar="SOURCE"))
+     return parser
+ 
+diff --git a/src/evaldojo/domain/import_batches.py b/src/evaldojo/domain/import_batches.py
+new file mode 100644
+index 0000000..a7dde63
+--- /dev/null
++++ b/src/evaldojo/domain/import_batches.py
+@@ -0,0 +1,71 @@
++"""Fonctions pures sur les lots d'import : quels commits du banc sont complets (AD-7, AD-9).
++
++Les lots reçus sont ceux d'une même campagne. Un chemin est acquis s'il a au moins un lot
++``committed`` : un refus, antérieur ou postérieur, laisse les données valides en base. Un
++commit est complet s'il a au moins un dossier de jugement, si tous ses dossiers connus
++sont acquis, et si ses étiquettes et son rapport de calibration le sont.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Iterable
++from dataclasses import dataclass
++from datetime import datetime
++from pathlib import PurePosixPath
++
++from evaldojo.domain.measure import ImportBatch
++
++
++@dataclass(frozen=True, kw_only=True)
++class CompleteCommit:
++    """Un ``bench_commit`` complet, daté de son lot ``committed`` le plus récent."""
++
++    bench_commit: str
++    imported_at: datetime
++
++
++def is_judgment_folder_path(relative_path: str) -> bool:
++    return PurePosixPath(relative_path).name.startswith("judgment-")
++
++
++def is_labels_path(relative_path: str) -> bool:
++    return PurePosixPath(relative_path).parts[-2:] == ("calibration", "labels.jsonl")
++
++
++def is_calibration_report_path(relative_path: str) -> bool:
++    return PurePosixPath(relative_path).name == "calibration-report.json"
++
++
++def complete_commits(batches: Iterable[ImportBatch]) -> tuple[CompleteCommit, ...]:
++    """Commits complets, du premier importé au dernier.
++
++    À date égale, l'``id`` du lot le plus récent de chaque commit les départage.
++    """
++    by_commit: dict[str, list[ImportBatch]] = {}
++    for batch in batches:
++        if batch.kind == "bench" and batch.bench_commit is not None:
++            by_commit.setdefault(batch.bench_commit, []).append(batch)
++
++    complete: list[tuple[datetime, str, str]] = []
++    for bench_commit, lots in by_commit.items():
++        committed = [lot for lot in lots if lot.status == "committed"]
++        acquired = {lot.relative_path for lot in committed}
++        folders = {lot.relative_path for lot in lots if is_judgment_folder_path(lot.relative_path)}
++        if (
++            folders
++            and folders <= acquired
++            and any(is_labels_path(path) for path in acquired)
++            and any(is_calibration_report_path(path) for path in acquired)
++        ):
++            imported_at, batch_id = max((lot.created_at, lot.id) for lot in committed)
++            complete.append((imported_at, batch_id, bench_commit))
++    return tuple(
++        CompleteCommit(bench_commit=bench_commit, imported_at=imported_at)
++        for imported_at, _, bench_commit in sorted(complete)
++    )
++
++
++def latest_complete(batches: Iterable[ImportBatch]) -> CompleteCommit | None:
++    """Le commit complet importé en dernier, ou ``None``."""
++    commits = complete_commits(batches)
++    return commits[-1] if commits else None
+diff --git a/src/evaldojo/ports/measure_reader.py b/src/evaldojo/ports/measure_reader.py
+new file mode 100644
+index 0000000..8633585
+--- /dev/null
++++ b/src/evaldojo/ports/measure_reader.py
+@@ -0,0 +1,22 @@
++"""Port de lecture des données de mesure : lots d'import et complétude d'une campagne."""
++
++from __future__ import annotations
++
++from typing import Protocol
++
++from evaldojo.domain.import_batches import CompleteCommit
++from evaldojo.domain.measure import ImportBatch
++
++
++class MeasureReader(Protocol):
++    def import_batch(self, batch_id: str) -> ImportBatch | None: ...
++
++    def committed_batch(
++        self, campaign_id: str, bench_commit: str, relative_path: str
++    ) -> ImportBatch | None:
++        """Lot ``committed`` le plus récent de ce fichier, ou ``None``."""
++        ...
++
++    def latest_complete_commit(self, campaign_id: str) -> CompleteCommit | None:
++        """Commit complet importé en dernier (AD-7, AD-9), ou ``None``."""
++        ...
+diff --git a/src/evaldojo/ports/measure_store.py b/src/evaldojo/ports/measure_store.py
+index 3bd7dbc..77f5739 100644
+--- a/src/evaldojo/ports/measure_store.py
++++ b/src/evaldojo/ports/measure_store.py
+@@ -43,6 +43,14 @@ class MeasureWriter(Protocol):
+ 
+     def add_calibration_report(self, report: CalibrationReport) -> None: ...
+ 
++    def replace_import_batch(self, old_batch_id: str, new_batch_id: str) -> None:
++        """Supprime le lot ``old_batch_id`` et ses lignes, une fois ``new_batch_id`` inséré.
++
++        Seul cas de suppression (``--replace``). Lève ``MeasureConflictError`` si l'ancien
++        lot n'existe plus.
++        """
++        ...
++
+ 
+ class MeasureConflictError(RuntimeError):
+     """La base refuse l'écriture (contrainte violée) ; la transaction est annulée."""
+diff --git a/tests/test_architecture.py b/tests/test_architecture.py
+index 660a05d..f2eaa8f 100644
+--- a/tests/test_architecture.py
++++ b/tests/test_architecture.py
+@@ -238,7 +238,11 @@ SQL_WRITE_NAMES = frozenset({"insert", "update", "delete"})
+ def _writer_methods() -> set[str]:
+     from evaldojo.ports.measure_store import MeasureWriter
+ 
+-    return {name for name in vars(MeasureWriter) if name.startswith("add_")}
++    return {
++        name
++        for name, member in vars(MeasureWriter).items()
++        if callable(member) and not name.startswith("_")
++    }
+ 
+ 
+ def _measure_tables() -> tuple[str, ...]:
+@@ -393,7 +397,8 @@ def measure_write_violations(
+ 
+ 
+ def test_only_app_ingest_writes_measure_tables() -> None:
+-    assert {"add_verdicts", "add_import_batch", "add_labels"} <= _writer_methods()
++    expected = {"add_verdicts", "add_import_batch", "add_labels", "replace_import_batch"}
++    assert expected <= _writer_methods()
+     paths = sorted(PACKAGE.rglob("*.py"))
+     sources = {_module_name(path): path.read_text(encoding="utf-8") for path in paths}
+     packages = frozenset(_module_name(path) for path in paths if path.name == "__init__.py")
+@@ -406,6 +411,7 @@ def test_only_app_ingest_writes_measure_tables() -> None:
+     [
+         ("evaldojo.web.app", "store.add_verdicts(rows)"),
+         ("evaldojo.cli", "writer.add_import_batch(batch)"),
++        ("evaldojo.cli", "writer.replace_import_batch(old, new)"),
+         ("evaldojo.app.judge_exercise", "store.add_verdicts([v])"),
+         ("evaldojo.adapters.db.reports", "connection.execute(schema.verdict.delete())"),
+         # Contournements relevés en revue (second avis) :
+diff --git a/tests/test_import_batches.py b/tests/test_import_batches.py
+new file mode 100644
+index 0000000..0cb8056
+--- /dev/null
++++ b/tests/test_import_batches.py
+@@ -0,0 +1,140 @@
++"""Complétude d'une campagne et décision de réimport, en fonctions pures (story 8.5)."""
++
++from __future__ import annotations
++
++from datetime import UTC, datetime
++
++import pytest
++
++from evaldojo.app.ingest.reimport import ALREADY_IMPORTED, MODIFIED_DATA, Decision, decide
++from evaldojo.domain.import_batches import (
++    CompleteCommit,
++    complete_commits,
++    is_calibration_report_path,
++    is_labels_path,
++    latest_complete,
++)
++from evaldojo.domain.measure import ImportBatch
++
++FOLDER = "campaigns/c/judgment-opus"
++LABELS = "calibration/labels.jsonl"
++REPORT = "campaigns/c/calibration-report.json"
++
++
++def _at(day: int) -> datetime:
++    return datetime(2026, 12, day, tzinfo=UTC)
++
++
++def _batch(
++    path: str,
++    *,
++    commit: str = "aaa",
++    day: int = 1,
++    status: str = "committed",
++    batch_id: str = "id",
++    kind: str = "bench",
++) -> ImportBatch:
++    return ImportBatch(
++        id=batch_id,
++        kind=kind,
++        relative_path=path,
++        file_sha256="s",
++        status=status,
++        campaign_id="c",
++        bench_commit=commit,
++        created_at=_at(day),
++    )
++
++
++def _full(commit: str, day: int, batch_id: str = "id") -> list[ImportBatch]:
++    return [
++        _batch(path, commit=commit, day=day, batch_id=batch_id) for path in (FOLDER, LABELS, REPORT)
++    ]
++
++
++@pytest.mark.parametrize(
++    "incomplete",
++    [
++        [],
++        [_batch(LABELS, commit="bbb"), _batch(REPORT, commit="bbb")],
++        [_batch(FOLDER, commit="bbb"), _batch(REPORT, commit="bbb")],
++        [_batch(FOLDER, commit="bbb"), _batch(LABELS, commit="bbb")],
++        [*_full("bbb", 9), _batch("campaigns/c/judgment-zzz", commit="bbb", status="failed")],
++        [
++            _batch(FOLDER, commit="bbb"),
++            _batch(LABELS, commit="bbb", status="failed"),
++            _batch(REPORT, commit="bbb"),
++        ],
++    ],
++    ids=["vide", "sans dossier", "sans étiquettes", "sans rapport", "dossier refusé", "refus"],
++)
++def test_incomplete_commit_is_left_out(incomplete: list[ImportBatch]) -> None:
++    expected = CompleteCommit(bench_commit="aaa", imported_at=_at(2))
++    assert latest_complete([*_full("aaa", 2), *incomplete]) == expected
++
++
++def test_no_complete_commit_is_none() -> None:
++    assert complete_commits([]) == ()
++    assert latest_complete([_batch(FOLDER)]) is None
++
++
++@pytest.mark.parametrize("failed_day", [1, 5])
++def test_a_committed_batch_acquires_the_path_despite_refusals(failed_day: int) -> None:
++    batches = [*_full("aaa", 3), _batch(FOLDER, status="failed", day=failed_day)]
++    assert latest_complete(batches) == CompleteCommit(bench_commit="aaa", imported_at=_at(3))
++
++
++def test_import_date_is_the_latest_committed_batch() -> None:
++    later = _batch("campaigns/c/judgment-zzz", day=8)
++    assert complete_commits([*_full("bbb", 4), *_full("aaa", 2), later]) == (
++        CompleteCommit(bench_commit="bbb", imported_at=_at(4)),
++        CompleteCommit(bench_commit="aaa", imported_at=_at(8)),
++    )
++
++
++@pytest.mark.parametrize(
++    ("first_id", "second_id", "winner"), [("1", "2", "bbb"), ("2", "1", "aaa")]
++)
++def test_same_date_is_settled_by_the_batch_id(first_id: str, second_id: str, winner: str) -> None:
++    latest = latest_complete([*_full("aaa", 1, first_id), *_full("bbb", 1, second_id)])
++    assert latest is not None and latest.bench_commit == winner
++
++
++def test_other_batch_kinds_do_not_count() -> None:
++    other = _batch("campaigns/c/judgment-x", status="failed", kind="annotation")
++    assert latest_complete([*_full("aaa", 1), other]) is not None
++
++
++@pytest.mark.parametrize(
++    ("path", "labels", "report"),
++    [
++        ("calibration/labels.jsonl", True, False),
++        ("campaigns/c/calibration/labels.jsonl", True, False),
++        ("labels.jsonl", False, False),
++        ("xcalibration/labels.jsonl", False, False),
++        ("campaigns/c/calibration-report.json", False, True),
++        ("campaigns/c/old-calibration-report.json", False, False),
++    ],
++)
++def test_path_kinds(path: str, labels: bool, report: bool) -> None:
++    assert (is_labels_path(path), is_calibration_report_path(path)) == (labels, report)
++
++
++@pytest.mark.parametrize(
++    ("existing", "sha", "replace", "expected"),
++    [
++        (None, "s", False, Decision(action="import")),
++        (None, "s", True, Decision(action="import")),
++        (_batch(FOLDER), "s", False, Decision(action="skip")),
++        (_batch(FOLDER), "s", True, Decision(action="skip")),
++        (_batch(FOLDER), "t", False, Decision(action="refuse")),
++        (_batch(FOLDER), "t", True, Decision(action="import", replaced_batch_id="id")),
++    ],
++)
++def test_decide(existing: ImportBatch | None, sha: str, replace: bool, expected: Decision) -> None:
++    assert decide(existing, sha, replace=replace) == expected
++
++
++def test_contract_texts() -> None:
++    assert ALREADY_IMPORTED == "déjà importé : même sha256, fichier ignoré"
++    assert MODIFIED_DATA == "données modifiées sous le même bench_commit"
+diff --git a/tests/test_import_bench.py b/tests/test_import_bench.py
+index 5cb9934..c107769 100644
+--- a/tests/test_import_bench.py
++++ b/tests/test_import_bench.py
+@@ -192,20 +192,312 @@ def test_unencodable_string_is_refused_before_the_database(
+     assert "chaîne non encodable en UTF-8" in capsys.readouterr().out
+ 
+ 
+-def test_second_run_is_refused_by_the_database_without_duplicates(
++# --- Réimport, remplacement et reprise (story 8.5) -------------------------------------------
++
++TABLES = (
++    "dataset",
++    "item",
++    "verdict",
++    "judgment_manifest",
++    "label",
++    "annotation",
++    "annotator",
++    "calibration_report",
++    "import_batch",
++)
++
++
++def _dump(database: Path) -> dict[str, list[tuple]]:
++    return {table: _rows(database, f"SELECT * FROM {table} ORDER BY 1, 2") for table in TABLES}
++
++
++def _rewrite(root: Path, judge: str, keys: tuple[str, ...], *, verdict: bool = True) -> None:
++    """Corrige ``judgment.jsonl`` d'un dossier existant."""
++    path = root / "campaigns" / CAMPAIGN / f"judgment-{judge}" / "judgment.jsonl"
++    lines = [json.dumps(line_v1(key, judge, verdict=verdict)) + "\n" for key in keys]
++    path.write_bytes("".join(lines).encode("utf-8"))
++
++
++def _break(root: Path, judge: str) -> None:
++    (root / "campaigns" / CAMPAIGN / f"judgment-{judge}" / "judgment.jsonl").write_bytes(b"")
++
++
++def _batches(database: Path, judge: str) -> list[tuple]:
++    """``(id, status, reasons)`` des lots d'un juge, du plus ancien au plus récent."""
++    return _rows(
++        database,
++        "SELECT id, status, reasons FROM import_batch "
++        f"WHERE relative_path = 'campaigns/{CAMPAIGN}/judgment-{judge}' "
++        "ORDER BY created_at, id",
++    )
++
++
++def _retry(batch_id: str, root: Path | None, *extra: str) -> int:
++    data = [] if root is None else ["--data", str(root)]
++    return cli.main(["import", "--retry", batch_id, *data, *extra])
++
++
++@pytest.mark.parametrize("extra", [(), ("--replace",)])
++def test_identical_rerun_is_skipped_and_writes_nothing(
++    migrated: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: tuple[str, ...]
++) -> None:
++    root = tmp_path / "bench"
++    write_judge(root, "opus")
++    assert _import(root) == 0
++    before = _dump(migrated)
++    capsys.readouterr()
++
++    assert _import(root, *extra) == 0
++
++    assert _dump(migrated) == before
++    out = capsys.readouterr().out
++    assert "judgment-opus : sauté, 0 acceptée(s), 0 refusée(s)" in out
++    assert "  avertissement : déjà importé : même sha256, fichier ignoré" in out
++
++
++def test_modified_file_is_refused_and_others_continue(
+     migrated: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+ ) -> None:
+-    """Sans la politique de réimport (8.5), une seconde passe échoue proprement."""
+     root = tmp_path / "bench"
+     write_judge(root, "opus")
+     assert _import(root) == 0
++    verdicts = _rows(migrated, "SELECT * FROM verdict ORDER BY id")
++    old_id = _batches(migrated, "opus")[0][0]
++    _rewrite(root, "opus", KEYS, verdict=False)
++    write_judge(root, "zzz")
++    capsys.readouterr()
++
+     assert _import(root) == 1
+-    statuses = _rows(migrated, "SELECT status, reasons FROM import_batch ORDER BY created_at")
+-    assert [row[0] for row in statuses] == ["committed", "failed"]
+-    assert "écriture refusée par la base, lot annulé" in statuses[1][1]
+-    assert _rows(migrated, "SELECT count(*) FROM verdict") == [(3,)]
+-    assert _rows(migrated, "SELECT count(*) FROM judgment_manifest") == [(1,)]
+-    assert "judgment-opus : refusé" in capsys.readouterr().out
++
++    old, new = _batches(migrated, "opus")
++    assert old == (old_id, "committed", "[]")
++    assert new[1:] == ("failed", '["données modifiées sous le même bench_commit"]')
++    assert _rows(migrated, "SELECT * FROM verdict WHERE judge_id = 'opus' ORDER BY id") == verdicts
++    assert _rows(migrated, "SELECT count(*) FROM verdict WHERE judge_id = 'zzz'") == [(3,)]
++    out = capsys.readouterr().out
++    assert f"  lot refusé : {new[0]}" in out
++    assert "  refus : données modifiées sous le même bench_commit" in out
++
++
++def test_replace_removes_the_old_batch_and_orphan_items_only(
++    migrated: Path, tmp_path: Path
++) -> None:
++    """``opus`` crée les items ; ``zzz`` cite la deuxième clé, personne la troisième."""
++    root = tmp_path / "bench"
++    write_judge(root, "opus")
++    write_judge(root, "zzz", KEYS[1:2])
++    assert _import(root) == 0
++    old_id = _batches(migrated, "opus")[0][0]
++    other_id = _batches(migrated, "zzz")[0][0]
++    _rewrite(root, "opus", KEYS[:1], verdict=False)
++
++    assert _import(root, "--replace") == 0
++
++    [(new_id, status, _)] = _batches(migrated, "opus")
++    assert new_id != old_id and status == "committed"
++    assert _rows(migrated, "SELECT id FROM import_batch ORDER BY id") == sorted(
++        [(new_id,), (other_id,)]
++    )
++    assert _rows(
++        migrated, "SELECT judge_id, item_key, value, import_batch_id FROM verdict ORDER BY 1"
++    ) == [("opus", KEYS[0], "false", new_id), ("zzz", KEYS[1], "true", other_id)]
++    assert _rows(
++        migrated, "SELECT judge_id, import_batch_id FROM judgment_manifest ORDER BY 1"
++    ) == [("opus", new_id), ("zzz", other_id)]
++    assert _rows(migrated, "SELECT item_key, import_batch_id FROM item ORDER BY 1") == [
++        (KEYS[0], new_id),
++        (KEYS[1], new_id),
++    ]
++
++
++@pytest.mark.parametrize("failure", ["lecture", "base"])
++def test_failed_replace_leaves_the_old_batch_intact(
++    migrated: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], failure: str
++) -> None:
++    root = tmp_path / "bench"
++    write_judge(root, "opus")
++    assert _import(root) == 0
++    before = _dump(migrated)
++    if failure == "lecture":
++        _break(root, "opus")
++        reason = "judgment.jsonl ne contient aucune ligne"
++    else:
++        # La base refuse l'écriture du dernier verdict, après les suppressions.
++        with closing(sqlite3.connect(migrated)) as connection:
++            connection.execute(
++                "CREATE TRIGGER refus BEFORE INSERT ON verdict "
++                f"WHEN NEW.item_key = '{KEYS[2]}' BEGIN SELECT RAISE(ABORT, 'refus'); END"
++            )
++            connection.commit()
++        _rewrite(root, "opus", KEYS, verdict=False)
++        reason = "écriture refusée par la base, lot annulé : refus"
++
++    assert _import(root, "--replace") == 1
++
++    after = _dump(migrated)
++    assert {t: after[t] for t in TABLES if t != "import_batch"} == {
++        t: before[t] for t in TABLES if t != "import_batch"
++    }
++    old, new = _batches(migrated, "opus")
++    assert old[1] == "committed"
++    assert new[1:] == ("failed", json.dumps([reason], ensure_ascii=False))
++
++
++def test_replace_without_any_accepted_line_keeps_the_old_batch(
++    migrated: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    """Fichier lisible, mais toutes ses lignes sont refusées : rien n'est supprimé."""
++    root = tmp_path / "bench"
++    write_judge(root, "opus")
++    assert _import(root) == 0
++    before = _dump(migrated)
++    path = root / "campaigns" / CAMPAIGN / "judgment-opus" / "judgment.jsonl"
++    path.write_text(json.dumps(line_v1(KEYS[0], verdict="oui")) + "\n", encoding="utf-8")
++    capsys.readouterr()
++
++    assert _import(root, "--replace") == 1
++
++    after = _dump(migrated)
++    assert {t: after[t] for t in TABLES if t != "import_batch"} == {
++        t: before[t] for t in TABLES if t != "import_batch"
++    }
++    old, new = _batches(migrated, "opus")
++    assert old[:2] == (before["import_batch"][0][0], "committed")
++    assert new[1] == "failed"
++    assert json.loads(new[2]) == [
++        "remplacement refusé : aucune ligne acceptée, ancien lot gardé",
++        'ligne 1 : verdict hors table : "oui"',
++    ]
++    assert "judgment-opus : refusé, 0 acceptée(s), 1 refusée(s)" in capsys.readouterr().out
++
++
++def test_new_bench_commit_adds_batches_and_shares_items(migrated: Path, tmp_path: Path) -> None:
++    root = tmp_path / "bench"
++    write_judge(root, "opus")
++    assert _import(root) == 0
++    old_batches = _rows(migrated, "SELECT * FROM import_batch")
++    old_items = _rows(migrated, "SELECT * FROM item ORDER BY item_key")
++
++    assert _import(root, commit="abcdef0") == 0
++
++    assert (
++        _rows(migrated, f"SELECT * FROM import_batch WHERE bench_commit = '{BENCH_COMMIT}'")
++        == old_batches
++    )
++    assert _rows(migrated, "SELECT bench_commit, count(*) FROM verdict GROUP BY 1 ORDER BY 1") == [
++        (BENCH_COMMIT, 3),
++        ("abcdef0", 3),
++    ]
++    assert _rows(migrated, "SELECT * FROM item ORDER BY item_key") == old_items
++
++
++def test_retry_after_correction_keeps_the_first_duplicate_line(
++    migrated: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    root = tmp_path / "bench"
++    write_judge(root, "opus")
++    _break(root, "opus")
++    assert _import(root) == 1
++    failed = _batches(migrated, "opus")[0]
++    failed_row = _rows(migrated, "SELECT * FROM import_batch")
++    _rewrite(root, "opus", (KEYS[0], KEYS[0], KEYS[1]))
++    capsys.readouterr()
++
++    assert _retry(failed[0], root) == 0
++
++    assert _rows(migrated, f"SELECT * FROM import_batch WHERE id = '{failed[0]}'") == failed_row
++    assert [row[1] for row in _batches(migrated, "opus")] == ["failed", "committed"]
++    assert _rows(migrated, "SELECT item_key FROM verdict ORDER BY 1") == [(KEYS[0],), (KEYS[1],)]
++    assert "  refus : ligne 2 : doublon de dedup_key (gardée : ligne 1)" in capsys.readouterr().out
++
++    after = _dump(migrated)
++    assert _retry(failed[0], root) == 0
++    assert _dump(migrated) == after
++    assert "déjà importé : même sha256" in capsys.readouterr().out
++
++
++def test_retry_of_a_still_invalid_folder_adds_a_failed_batch(
++    migrated: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    root = tmp_path / "bench"
++    write_judge(root, "opus")
++    _break(root, "opus")
++    assert _import(root) == 1
++    failed_id = _batches(migrated, "opus")[0][0]
++    monkeypatch.setenv("QUALITY_BENCH_DATA", str(root))
++
++    assert _retry(failed_id, None) == 1
++
++    assert [row[1] for row in _batches(migrated, "opus")] == ["failed", "failed"]
++    assert _rows(migrated, "SELECT count(*) FROM verdict") == [(0,)]
++
++
++@pytest.mark.parametrize(
++    ("case", "message"),
++    [
++        ("inconnu", "Lot inconnu : absent"),
++        ("committed", "n'est pas refusé : rien à reprendre"),
++        ("autre", "n'est pas un dossier de jugement du banc"),
++        ("disparu", "Dossier introuvable dans les données du banc : "),
++        ("campagne", "Dossier de campagne introuvable"),
++        ("racine", "Racine des données du banc inconnue : --data ou QUALITY_BENCH_DATA."),
++    ],
++)
++def test_impossible_retry_writes_nothing(
++    migrated: Path,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    capsys: pytest.CaptureFixture[str],
++    case: str,
++    message: str,
++) -> None:
++    monkeypatch.delenv("QUALITY_BENCH_DATA", raising=False)
++    root = tmp_path / "bench"
++    write_judge(root, "bon")
++    write_judge(root, "opus")
++    _break(root, "opus")
++    assert _import(root) == 1
++    batch_id = _batches(migrated, "opus")[0][0]
++    data: Path | None = root
++    if case == "inconnu":
++        batch_id = "absent"
++    elif case == "committed":
++        batch_id = _batches(migrated, "bon")[0][0]
++    elif case == "autre":
++        with closing(sqlite3.connect(migrated)) as connection:
++            connection.execute(
++                "UPDATE import_batch SET relative_path = 'calibration/labels.jsonl' WHERE id = ?",
++                (batch_id,),
++            )
++            connection.commit()
++    elif case == "disparu":
++        shutil.rmtree(root / "campaigns" / CAMPAIGN / "judgment-opus")
++    elif case == "campagne":
++        data = tmp_path / "ailleurs"
++    else:
++        data = None
++    before = _dump(migrated)
++    capsys.readouterr()
++
++    assert _retry(batch_id, data) == 1
++
++    assert _dump(migrated) == before
++    captured = capsys.readouterr()
++    assert message in captured.err
++    assert captured.out == ""
++
++
++@pytest.mark.parametrize("option", [("--retry", "x"), ("--data", "x"), ("--bench-repo", "x")])
++def test_retry_options_do_not_combine_with_bench(
++    data_dir: Path,
++    tmp_path: Path,
++    capsys: pytest.CaptureFixture[str],
++    option: tuple[str, str],
++) -> None:
++    arguments = ["import", *option, "bench", "--campaign", CAMPAIGN]
++    arguments += ["--bench-commit", BENCH_COMMIT, "--data", str(tmp_path)]
++    assert cli.main(arguments) == 1
++    assert "--retry ne se combine pas avec bench" in capsys.readouterr().err
+ 
+ 
+ def test_import_needs_a_migrated_database(
+@@ -319,3 +611,24 @@ def test_bench_repo_warns_but_never_refuses(
+     ]
+     assert _rows(migrated, "SELECT count(*) FROM verdict") == [(3,)]
+     assert "  avertissement : code_commit nul : ascendance non vérifiable" in out
++
++
++@needs_git
++def test_retry_checks_ancestry_with_bench_repo(
++    migrated: Path, tmp_path: Path, repo: tuple[Path, str, str]
++) -> None:
++    path, first, second = repo
++    root = tmp_path / "bench"
++    document = manifest("opus")
++    document["informative"]["code_commit"] = second
++    write_folder(root, "opus", [line_v1()], document)
++    _break(root, "opus")
++    assert _import(root, commit=first) == 1
++    _rewrite(root, "opus", KEYS)
++
++    assert _retry(_batches(migrated, "opus")[0][0], root, "--bench-repo", str(path)) == 0
++
++    [(warnings,)] = _rows(migrated, "SELECT warnings FROM import_batch WHERE status = 'committed'")
++    assert json.loads(warnings) == [
++        f"code_commit {second} n'est pas un ancêtre de bench_commit {first}"
++    ]
+diff --git a/tests/test_measure_reader.py b/tests/test_measure_reader.py
+new file mode 100644
+index 0000000..1559c1a
+--- /dev/null
++++ b/tests/test_measure_reader.py
+@@ -0,0 +1,125 @@
++"""``SqlMeasureReader`` sur une base migrée, et remplacement concurrent (story 8.5)."""
++
++from __future__ import annotations
++
++import threading
++from collections.abc import Iterator
++from datetime import UTC, datetime
++from pathlib import Path
++
++import pytest
++from sqlalchemy import Engine
++
++from evaldojo.adapters.db.engine import create_db_engine
++from evaldojo.adapters.db.measure_reader import SqlMeasureReader
++from evaldojo.adapters.db.measure_store import SqlMeasureSession
++from evaldojo.adapters.db.migrations import upgrade_to_head
++from evaldojo.app.ingest.reimport import batch_transaction
++from evaldojo.domain.import_batches import CompleteCommit
++from evaldojo.domain.measure import ImportBatch
++from evaldojo.ports.measure_store import MeasureConflictError
++
++PATHS = (
++    "campaigns/c/judgment-opus",
++    "calibration/labels.jsonl",
++    "campaigns/c/calibration-report.json",
++)
++
++
++@pytest.fixture
++def engine(tmp_path: Path) -> Iterator[Engine]:
++    database = tmp_path / "base.sqlite3"
++    upgrade_to_head(database)
++    engine = create_db_engine(database)
++    yield engine
++    engine.dispose()
++
++
++def _batch(path: str, day: int, *, commit: str = "aaa", **changes: object) -> ImportBatch:
++    values: dict = {
++        "kind": "bench",
++        "relative_path": path,
++        "file_sha256": "s",
++        "status": "committed",
++        "campaign_id": "c",
++        "bench_commit": commit,
++        "created_at": datetime(2026, 12, day, tzinfo=UTC),
++    }
++    return ImportBatch(**{**values, **changes})
++
++
++def _write(engine: Engine, *batches: ImportBatch) -> None:
++    with SqlMeasureSession(engine).transaction() as writer:
++        for batch in batches:
++            writer.add_import_batch(batch)
++
++
++def test_batches_are_read_back(engine: Engine) -> None:
++    old = _batch(PATHS[0], 1)
++    new = _batch(PATHS[0], 2, accepted=2, refused=1, reasons=("é",), warnings=("w",))
++    failed = _batch(PATHS[0], 3, status="failed")
++    _write(engine, old, new, failed)
++    reader = SqlMeasureReader(engine)
++
++    assert reader.import_batch(new.id) == new
++    assert reader.import_batch("absent") is None
++    assert reader.committed_batch("c", "aaa", PATHS[0]) == new
++    assert reader.committed_batch("autre", "aaa", PATHS[0]) is None
++    assert reader.committed_batch("c", "bbb", PATHS[0]) is None
++    assert reader.committed_batch("c", "aaa", PATHS[1]) is None
++
++
++def test_latest_complete_commit(engine: Engine) -> None:
++    reader = SqlMeasureReader(engine)
++    _write(engine, *(_batch(path, 1) for path in PATHS))
++    # Second commit : sans rapport, donc incomplet.
++    _write(engine, *(_batch(path, 5, commit="bbb") for path in PATHS[:2]))
++    first = CompleteCommit(bench_commit="aaa", imported_at=datetime(2026, 12, 1, tzinfo=UTC))
++    assert reader.latest_complete_commit("c") == first
++    assert reader.latest_complete_commit("autre") is None
++
++    _write(engine, _batch(PATHS[2], 6, commit="bbb"))
++    assert reader.latest_complete_commit("c") == CompleteCommit(
++        bench_commit="bbb", imported_at=datetime(2026, 12, 6, tzinfo=UTC)
++    )
++
++
++def test_replacing_a_vanished_batch_is_a_conflict(engine: Engine) -> None:
++    """Deux ``--replace`` simultanés : le perdant n'écrit rien."""
++    loser = _batch(PATHS[0], 2)
++    with pytest.raises(MeasureConflictError, match="lot à remplacer introuvable : parti"):
++        with batch_transaction(SqlMeasureSession(engine), loser, replaced_batch_id="parti"):
++            pytest.fail("le bloc ne doit pas s'exécuter")
++    assert SqlMeasureReader(engine).import_batch(loser.id) is None
++
++
++def test_two_concurrent_replacements_keep_one_winner(engine: Engine) -> None:
++    """Course réelle : les deux ont lu le même ancien lot avant d'écrire."""
++    old = _batch(PATHS[0], 1)
++    _write(engine, old)
++    contenders = [_batch(PATHS[0], 2), _batch(PATHS[0], 3)]
++    barrier = threading.Barrier(2, timeout=10)
++    outcomes: dict[str, str] = {}
++
++    def replace(batch: ImportBatch) -> None:
++        barrier.wait()
++        try:
++            with batch_transaction(SqlMeasureSession(engine), batch, replaced_batch_id=old.id):
++                pass
++        except MeasureConflictError:
++            outcomes[batch.id] = "conflit"
++        else:
++            outcomes[batch.id] = "gagnant"
++
++    threads = [threading.Thread(target=replace, args=(batch,)) for batch in contenders]
++    for thread in threads:
++        thread.start()
++    for thread in threads:
++        thread.join()
++
++    assert sorted(outcomes.values()) == ["conflit", "gagnant"]
++    reader = SqlMeasureReader(engine)
++    assert reader.import_batch(old.id) is None
++    for batch in contenders:
++        found = reader.import_batch(batch.id)
++        assert found == (batch if outcomes[batch.id] == "gagnant" else None)

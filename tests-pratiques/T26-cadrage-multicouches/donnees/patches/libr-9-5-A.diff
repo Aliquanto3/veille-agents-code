@@ -1,0 +1,791 @@
+diff --git a/experiments/mini-real-haiku.yaml b/experiments/mini-real-haiku.yaml
+index a8404cf..f461b1c 100644
+--- a/experiments/mini-real-haiku.yaml
++++ b/experiments/mini-real-haiku.yaml
+@@ -10,6 +10,9 @@ questions: ../corpora/minicorpus/questions.yaml
+ split: dev
+ max_questions: 5
+ conditions: [standard]
++# AD-14 : `claude-opus-5-5`, Juge unique prévu pour les Expériences notées (story 9.5), est de la
++# Famille `claude` et ne peut pas juger un Generator Claude. Les Juges restent factices : le
++# Rapport dit « qualité non interprétable : Juges factices ».
+ judges:
+   pool: [fake-llm-b, fake-llm-c]
+   panel_size: 2
+diff --git a/src/wavelibrarian/config/panel.py b/src/wavelibrarian/config/panel.py
+index 60b402d..11b8c67 100644
+--- a/src/wavelibrarian/config/panel.py
++++ b/src/wavelibrarian/config/panel.py
+@@ -1,7 +1,7 @@
+ """Formation du Panel de Juges et choix du Juge closed-book (AD-14, FR-37)."""
+ 
+ import json
+-from collections.abc import Collection, Sequence
++from collections.abc import Collection, Mapping, Sequence
+ from pathlib import Path
+ 
+ from pydantic import BaseModel, ConfigDict, StrictBool
+@@ -9,12 +9,34 @@ from pydantic import BaseModel, ConfigDict, StrictBool
+ from wavelibrarian.config.catalog import ModelCatalog
+ from wavelibrarian.config.schemas import valider
+ from wavelibrarian.core.errors import ConfigError
++from wavelibrarian.core.types import JUDGED_CRITERIA
+ 
+ PANEL_MIN = 2  # moins de deux Juges admissibles : la Configuration est refusée
+ 
+ 
++class FicheJuge(BaseModel):
++    """Fiche d'un Juge : `excluded` booléen strict ; kappas et Critères en champs libres."""
++
++    model_config = ConfigDict(extra="allow", frozen=True)
++    excluded: StrictBool
++
++
++class _Calibration(BaseModel):
++    model_config = ConfigDict(extra="allow", frozen=True)
++    judges: dict[str, FicheJuge]
++
++
+ def excluded_judges(chemin: Path) -> frozenset[str]:
+     """Juges exclus par un `calibration.json` (`{"judges": {<modèle>: {"excluded": bool}}}`)."""
++    return exclus_des_fiches(lire_fiches(chemin))
++
++
++def exclus_des_fiches(fiches: Mapping[str, FicheJuge]) -> frozenset[str]:
++    return frozenset(m for m, fiche in fiches.items() if fiche.excluded)
++
++
++def lire_fiches(chemin: Path) -> dict[str, FicheJuge]:
++    """Fiches par Juge d'un `calibration.json` ; `ConfigError` s'il est illisible ou mal formé."""
+     try:
+         donnees = json.loads(chemin.read_text(encoding="utf-8"))
+     except (OSError, ValueError) as exc:
+@@ -27,19 +49,7 @@ def excluded_judges(chemin: Path) -> frozenset[str]:
+         raise ConfigError(
+             "judges.excluded_from", f"{chemin.as_posix()} : {exc.path} : {exc.message}"
+         ) from exc
+-    return frozenset(m for m, fiche in calibration.judges.items() if fiche.excluded)
+-
+-
+-class _FicheJuge(BaseModel):
+-    """Fiche d'un Juge : `excluded` booléen strict ; kappas et Critères libres jusqu'à l'epic 3."""
+-
+-    model_config = ConfigDict(extra="allow", frozen=True)
+-    excluded: StrictBool
+-
+-
+-class _Calibration(BaseModel):
+-    model_config = ConfigDict(extra="allow", frozen=True)
+-    judges: dict[str, _FicheJuge]
++    return calibration.judges
+ 
+ 
+ def form_panel(
+@@ -48,15 +58,26 @@ def form_panel(
+     producers: Collection[str],
+     catalog: ModelCatalog,
+     excluded: Collection[str] = (),
++    fiches: Mapping[str, FicheJuge] | None = None,
++    seuil: float = 0.6,
+ ) -> tuple[str, ...]:
+     """Les `panel_size` premiers modèles du réservoir, dans l'ordre déclaré, d'une autre Famille.
+ 
+     Écartés : les modèles de la Famille d'un `answer_producer` de la Configuration et les Juges
+     exclus par la calibration. Moins de `PANEL_MIN` Juges restants : `ConfigError`.
++
++    `panel_size == 1` (story 9.5) : le premier Juge admissible est admis seul si `fiches` (la
++    calibration de `judges.excluded_from`) lui donne sur chaque Critère jugé un kappa au moins
++    égal à `seuil` ; sinon `ConfigError`, sans repli sur le Juge suivant.
+     """
+     familles = {catalog.get(m).family for m in producers}
+     admissibles = [m for m in pool if m not in excluded and catalog.get(m).family not in familles]
+     panel = tuple(admissibles[:panel_size])
++    if panel_size == 1:
++        if not panel:
++            raise _refus_sans_juge(pool, familles, catalog, fiches or {}, seuil)
++        _exiger_calibre(panel[0], fiches, seuil)
++        return panel
+     if len(panel) < PANEL_MIN:
+         ecartes = [m for m in pool if m not in admissibles]
+         raise ConfigError(
+@@ -68,6 +89,73 @@ def form_panel(
+     return panel
+ 
+ 
++def _refus(message: str) -> ConfigError:
++    return ConfigError("judges.pool", message)
++
++
++def kappas_juges(fiche: FicheJuge) -> dict[str, float | None]:
++    """Kappa par Critère jugé ; `None` s'il est absent ou n'est pas un nombre fini."""
++    criteres = (fiche.model_extra or {}).get("criteria")
++    criteres = criteres if isinstance(criteres, dict) else {}
++    kappas: dict[str, float | None] = {}
++    for critere in JUDGED_CRITERIA:
++        f = criteres.get(critere)
++        k = f.get("kappa") if isinstance(f, dict) else None
++        kappas[critere] = None
++        if isinstance(k, int | float) and not isinstance(k, bool):
++            if -float("inf") < k < float("inf"):  # faux pour NaN
++                kappas[critere] = k
++    return kappas
++
++
++def _exiger_calibre(juge: str, fiches: Mapping[str, FicheJuge] | None, seuil: float) -> None:
++    entete = f"Juge unique {juge!r} refusé"
++    if fiches is None:
++        raise _refus(f"{entete} : panel_size 1 exige une calibration (judges.excluded_from requis)")
++    if (fiche := fiches.get(juge)) is None:
++        raise _refus(
++            f"{entete} : absent de la calibration, Critères non calibrés : "
++            f"{', '.join(JUDGED_CRITERIA)}"
++        )
++    defauts: list[str] = []
++    for critere, kappa in kappas_juges(fiche).items():
++        if kappa is None:
++            defauts.append(f"{critere} : kappa absent ou inutilisable")
++        elif kappa < seuil:
++            defauts.append(f"{critere} : kappa {kappa} sous le seuil {seuil}")
++    if defauts:
++        raise _refus(f"{entete} : {' ; '.join(defauts)}")
++
++
++def _refus_sans_juge(
++    pool: Sequence[str],
++    familles: Collection[str],
++    catalog: ModelCatalog,
++    fiches: Mapping[str, FicheJuge],
++    seuil: float,
++) -> ConfigError:
++    """Aucun Juge admissible pour un Panel d'un seul : la Famille, sinon les exclusions."""
++    motifs: list[str] = []
++    for juge in pool:
++        if catalog.get(juge).family in familles:
++            continue
++        fiche = fiches.get(juge)
++        sous = [
++            f"{critere} (kappa {kappa} sous le seuil {seuil})"
++            for critere, kappa in (kappas_juges(fiche).items() if fiche else ())
++            if kappa is not None and kappa < seuil
++        ]
++        raison = (fiche.model_extra or {}).get("reason") if fiche else None
++        detail = ", ".join(sous) or str(raison or "sans raison indiquée")
++        motifs.append(f"{juge!r} exclu par la calibration : {detail}")
++    if not motifs:
++        return _refus(
++            f"aucun Juge unique : tout le réservoir ({', '.join(pool)}) est de la Famille du "
++            "Generator ; il faut un Juge d'une autre Famille (AD-14)"
++        )
++    return _refus(f"aucun Juge unique admissible : {' ; '.join(motifs)}")
++
++
+ def closed_book_judge(tested_model: str, pool: Sequence[str], catalog: ModelCatalog) -> str:
+     """Premier modèle du réservoir d'une autre Famille que `tested_model` (AD-14)."""
+     famille = catalog.get(tested_model).family
+diff --git a/src/wavelibrarian/config/validate.py b/src/wavelibrarian/config/validate.py
+index e8ba8af..cd822bc 100644
+--- a/src/wavelibrarian/config/validate.py
++++ b/src/wavelibrarian/config/validate.py
+@@ -14,7 +14,7 @@ from wavelibrarian import registry
+ from wavelibrarian.config.catalog import ModelCatalog, load_catalog
+ from wavelibrarian.config.experiment import Experiment, ResolvedExperiment
+ from wavelibrarian.config.load import load_experiment
+-from wavelibrarian.config.panel import excluded_judges, form_panel
++from wavelibrarian.config.panel import FicheJuge, exclus_des_fiches, form_panel, lire_fiches
+ from wavelibrarian.config.resolve import Collecte, resolve_experiment
+ from wavelibrarian.core.errors import ConfigError, ValidationFailed
+ from wavelibrarian.ports.architecture import ArchCapabilities
+@@ -120,7 +120,8 @@ def _verifier_juges(
+     resolved: ResolvedExperiment,
+     catalog: ModelCatalog,
+     connus: set[str],
+-    excluded: frozenset[str],
++    fiches: dict[str, FicheJuge] | None,
++    calibration_illisible: bool,
+     pool_connu: bool,
+     erreurs: list[ConfigError],
+     panels: dict[str, tuple[str, ...]],
+@@ -136,12 +137,19 @@ def _verifier_juges(
+                     f"{familles[famille]!r} (FR-37)",
+                 )
+             )
+-    if not pool_connu:
+-        return
+     j = resolved.judges
++    # Juge unique et calibration illisible : la seule erreur est `judges.excluded_from`.
++    if not pool_connu or (calibration_illisible and j.panel_size == 1):
++        return
+     try:
+         panels[col.config_id] = form_panel(
+-            j.pool or (), j.panel_size or 0, producteurs, catalog, excluded
++            j.pool or (),
++            j.panel_size or 0,
++            producteurs,
++            catalog,
++            exclus_des_fiches(fiches or {}),
++            fiches,
++            j.kappa_threshold,
+         )
+     except ConfigError as exc:
+         erreurs.append(ConfigError(exc.path, f"Configuration {col.config_id!r} : {exc.message}"))
+@@ -154,7 +162,8 @@ def validate_experiment(
+ 
+     Contrôles : noms au registre, paramètres, modèles du Catalogue, `requires_hybrid_store`
+     contre `StoreCapabilities.hybrid`, `requires_prompt_cache` contre `prompt_cache`, dimension
+-    d'un index réutilisé, Juges explicites et Panel admissible (AD-13, AD-14). Les prix des
++    d'un index réutilisé, Juges explicites et Panel admissible (AD-13, AD-14), Juge unique calibré
++    compris (`panel_size: 1`, story 9.5). Les prix des
+     modèles d'API sont exigés au chargement du Catalogue (story 1.4).
+     """
+     erreurs: list[ConfigError] = []
+@@ -179,11 +188,13 @@ def validate_experiment(
+             catalog.get(juge_calib)
+         except ConfigError as exc:
+             erreurs.append(ConfigError("judges.calibration_judge", exc.message))
+-    excluded: frozenset[str] = frozenset()
++    fiches: dict[str, FicheJuge] | None = None
++    calibration_illisible = False
+     if resolved.judges.excluded_from:
+         try:
+-            excluded = excluded_judges(Path(resolved.judges.excluded_from))
++            fiches = lire_fiches(Path(resolved.judges.excluded_from))
+         except ConfigError as exc:
++            calibration_illisible = True
+             erreurs.append(exc)
+ 
+     reuse = {c.id: c.reuse_index for c in experience.configurations}
+@@ -193,7 +204,17 @@ def validate_experiment(
+         _verifier_capacites(col, catalog, connus, erreurs)
+         if (cle := reuse.get(col.config_id)) is not None:
+             _verifier_index_reutilise(col, cle, home, catalog, erreurs)
+-        _verifier_juges(col, resolved, catalog, connus, excluded, pool_connu, erreurs, panels)
++        _verifier_juges(
++            col,
++            resolved,
++            catalog,
++            connus,
++            fiches,
++            calibration_illisible,
++            pool_connu,
++            erreurs,
++            panels,
++        )
+ 
+     uniques = list({(e.path, e.message): e for e in erreurs}.values())
+     if uniques:
+diff --git a/src/wavelibrarian/report/generer.py b/src/wavelibrarian/report/generer.py
+index 0d86b08..30a903d 100644
+--- a/src/wavelibrarian/report/generer.py
++++ b/src/wavelibrarian/report/generer.py
+@@ -15,7 +15,8 @@ from datetime import UTC, datetime
+ from pathlib import Path
+ from typing import Any
+ 
+-from wavelibrarian.config.panel import excluded_judges
++from wavelibrarian.config.catalog import load_catalog
++from wavelibrarian.config.panel import excluded_judges, kappas_juges, lire_fiches
+ from wavelibrarian.core.bilan import decrire_cause
+ from wavelibrarian.core.errors import ConfigError
+ from wavelibrarian.report.ancrages import Resolveur, ResolveurCorpus, resolveur_de
+@@ -258,11 +259,12 @@ def _juges(ex: Execution) -> list[str]:
+                 note = f" (calibration du {_date_calibration(Path(chemin))})"
+         except ConfigError as erreur:
+             note = f" (calibration illisible : {erreur.message})"
++    unique = ex.experience.judges.panel_size == 1
+     lignes = [
+         [
+             f"`{c.id}`",
+             ", ".join(f"`{j}`" for j in sorted(admissibles[c.id])) or "aucun",
+-            str(egalites[c.id]),
++            "n/a" if unique else str(egalites[c.id]),
+         ]
+         for c in ex.experience.configurations
+     ]
+@@ -274,9 +276,62 @@ def _juges(ex: Execution) -> list[str]:
+         + (", ".join(f"`{j}`" for j in exclus) if exclus else "aucun")
+         + f"{note}.",
+         "",
++        *(_juge_unique(ex, admissibles) if unique else []),
++        *_juges_factices(ex, {j for juges in admissibles.values() for j in juges}),
+     ]
+ 
+ 
++def _juge_unique(ex: Execution, admissibles: dict[str, set[str]]) -> list[str]:
++    """« Juge unique calibré » (story 9.5) : une ligne par Juge, avec ses kappas lus dans
++    `judges.excluded_from`, le fichier qui l'a admis."""
++    configs: dict[str, list[str]] = defaultdict(list)
++    for c in ex.experience.configurations:
++        for juge in sorted(admissibles.get(c.id, ())):
++            configs[juge].append(c.id)
++    if not configs:
++        return ["Juge unique calibré : aucun verdict de Panel dans cette Exécution.", ""]
++    sortie: list[str] = []
++    for juge, ids in sorted(configs.items()):
++        ou = "" if len(configs) == 1 else f" pour {', '.join(f'`{i}`' for i in ids)}"
++        detail = _kappas_de(Path(ex.experience.judges.excluded_from or ""), juge)
++        sortie += [f"Juge unique calibré : `{juge}`{ou} ({detail}).", ""]
++    return sortie
++
++
++def _kappas_de(chemin: Path, juge: str) -> str:
++    """Les trois kappas du Juge et la date ; « kappas indisponibles » si le fichier ne les donne
++    plus (déplacé ou modifié depuis l'Exécution). Même lecture que la validation."""
++    try:
++        fiche = lire_fiches(chemin).get(juge)
++    except ConfigError:
++        fiche = None
++    kappas = kappas_juges(fiche) if fiche else {}
++    if not kappas or None in kappas.values():
++        return "kappas indisponibles"
++    texte = " ; ".join(f"{c} {_kappa(k)}" for c, k in kappas.items())
++    return f"kappas : {texte} ; calibration du {_date_calibration(chemin)}"
++
++
++def _juges_factices(ex: Execution, juges: set[str]) -> list[str]:
++    """Avertit si un Panel contient un Juge `fake` au Catalogue de l'Expérience."""
++    chemin = ex.experience.catalog
++    try:
++        catalogue = load_catalog(Path(chemin) if chemin else None)
++    except ConfigError as erreur:
++        return [f"Juges factices non vérifiés : Catalogue illisible ({erreur.message}).", ""]
++    factices: list[str] = []
++    for juge in sorted(juges):
++        try:
++            if catalogue.get(juge).provider == "fake":
++                factices.append(juge)
++        except ConfigError:
++            continue  # modèle inconnu du Catalogue : le Rapport reste produit
++    if not factices:
++        return []
++    noms = ", ".join(f"`{j}`" for j in factices)
++    return [f"**Avertissement** : qualité non interprétable : Juges factices ({noms}).", ""]
++
++
+ def _kappa(x: float | None) -> str:
+     return "indéfini" if x is None else _nb(x)
+ 
+diff --git a/src/wavelibrarian/runner/execute.py b/src/wavelibrarian/runner/execute.py
+index 9f67c66..4585291 100644
+--- a/src/wavelibrarian/runner/execute.py
++++ b/src/wavelibrarian/runner/execute.py
+@@ -20,7 +20,7 @@ from typing import Any, Literal
+ from wavelibrarian.config.catalog import load_catalog
+ from wavelibrarian.config.defaults import charger_yaml
+ from wavelibrarian.config.experiment import ResolvedConfiguration, ResolvedExperiment
+-from wavelibrarian.config.panel import excluded_judges, form_panel
++from wavelibrarian.config.panel import exclus_des_fiches, form_panel, lire_fiches
+ from wavelibrarian.config.schemas import valider
+ from wavelibrarian.core.bilan import causes_execution
+ from wavelibrarian.core.errors import BudgetExceeded, ConfigError
+@@ -198,12 +198,22 @@ def panels_de(experience: ResolvedExperiment) -> dict[str, tuple[str, ...]]:
+     """Panel admissible de chaque Configuration (AD-14) : les `panel_size` premiers Juges du
+     réservoir d'une autre Famille que les `answer_producers`, hors exclus de la calibration
+     (`judges.excluded_from`) ; ces Juges exclus ne sont jamais appelés. `ConfigError` (code 2)
+-    si moins de deux restent."""
++    si moins de deux restent, ou, avec `panel_size: 1`, si le Juge unique n'est pas calibré au
++    seuil `kappa_threshold` sur chaque Critère jugé (story 9.5)."""
+     j = experience.judges
+     catalogue = load_catalog(Path(experience.catalog) if experience.catalog else None)
+-    exclus = excluded_judges(Path(j.excluded_from)) if j.excluded_from else frozenset[str]()
++    fiches = lire_fiches(Path(j.excluded_from)) if j.excluded_from else None
++    exclus = exclus_des_fiches(fiches or {})
+     return {
+-        c.id: form_panel(j.pool or (), j.panel_size or 0, c.answer_producers, catalogue, exclus)
++        c.id: form_panel(
++            j.pool or (),
++            j.panel_size or 0,
++            c.answer_producers,
++            catalogue,
++            exclus,
++            fiches,
++            j.kappa_threshold,
++        )
+         for c in experience.configurations
+     }
+ 
+diff --git a/tests/e2e/test_experiences_livrees.py b/tests/e2e/test_experiences_livrees.py
+index 566d977..650f98c 100644
+--- a/tests/e2e/test_experiences_livrees.py
++++ b/tests/e2e/test_experiences_livrees.py
+@@ -1,8 +1,11 @@
+ """Expériences livrées dans `experiments/` (story 4.14) : chargées et validées sans réseau."""
+ 
++import json
++from decimal import Decimal
+ from pathlib import Path
+ 
+ import pytest
++import yaml
+ 
+ from wavelibrarian.config.catalog import load_catalog
+ from wavelibrarian.config.validate import ValidationResult, validate_file
+@@ -49,3 +52,31 @@ def test_mini_real_haiku_api_seule(wl_home: Path) -> None:
+     assert _fournisseurs(res) == {"anthropic", "fake"}
+     embedders = {c.params["embedder"]["name"] for c in r.configurations if "embedder" in c.params}
+     assert embedders <= {"fake"}
++
++
++@pytest.mark.parametrize(("nom", "plafond"), [("mini-cpu", "3.00"), ("lazy-seuil-cpu", "2.00")])
++def test_bascule_sur_opus_juge_unique(
++    nom: str, plafond: str, tmp_path: Path, wl_home: Path
++) -> None:
++    """Story 9.5 : la « Bascule » prévue, validée sur une copie avec une calibration factice
++    d'Opus (`opus.json` réel : story 9.9)."""
++    criteres = {c: {"kappa": 0.9} for c in ("correctness", "completeness", "faithfulness")}
++    calibration = tmp_path / "opus.json"
++    fiche = {"excluded": False, "criteria": criteres}
++    calibration.write_text(json.dumps({"judges": {"claude-opus-5-5": fiche}}), encoding="utf-8")
++    donnees = yaml.safe_load((EXPERIENCES / f"{nom}.yaml").read_text(encoding="utf-8"))
++    for champ in ("corpus", "questions"):
++        donnees[champ] = str((EXPERIENCES / donnees[champ]).resolve())
++    donnees["judges"] = {
++        "pool": ["claude-opus-5-5"],
++        "panel_size": 1,
++        "excluded_from": str(calibration),
++    }
++    donnees["budget"] = {"per_run": {"anthropic": {"amount": plafond, "currency": "USD"}}}
++    copie = tmp_path / f"{nom}.yaml"
++    copie.write_text(yaml.safe_dump(donnees, sort_keys=False), encoding="utf-8")
++
++    res = validate_file(copie, wl_home)
++    assert res.panels == {c.id: ("claude-opus-5-5",) for c in res.resolved.configurations}
++    montant = res.resolved.budget.per_run["anthropic"]
++    assert (montant.amount, montant.currency) == (Decimal(plafond), "USD")
+diff --git a/tests/unit/config/test_validate.py b/tests/unit/config/test_validate.py
+index d01d0e6..fb7a1f2 100644
+--- a/tests/unit/config/test_validate.py
++++ b/tests/unit/config/test_validate.py
+@@ -468,3 +468,158 @@ def test_juge_de_calibration_absent_du_catalogue(
+     echec = _echec(chemin, wl_home)
+     assert _chemins(echec) == ["judges.calibration_judge"]
+     assert "ghost-cal" in echec.errors[0].message
++
++
++# --- Story 9.5 : Juge unique calibré (`panel_size: 1`) ---
++
++KAPPAS = {"correctness": 1.0, "completeness": 0.73, "faithfulness": 0.84}
++
++
++def _fiche(exclu: bool = False, **kappas: Any) -> dict[str, Any]:
++    criteres = {c: {"kappa": k} for c, k in {**KAPPAS, **kappas}.items()}
++    return {"excluded": exclu, "criteria": criteres}
++
++
++def _unique(
++    ecrire: Callable[..., Path],
++    tmp_path: Path,
++    juges: dict[str, Any] | None,
++    pool: list[str] | None = None,
++    **champs: Any,
++) -> Path:
++    """Expérience à Juge unique ; `juges` : fiches de calibration, `None` sans fichier."""
++    reglages: dict[str, Any] = {"pool": pool or ["fake-llm-b"], "panel_size": 1, **champs}
++    if juges is not None:
++        (tmp_path / "cal.json").write_text(json.dumps({"judges": juges}), encoding="utf-8")
++        reglages["excluded_from"] = "cal.json"
++    return ecrire({**BASE, "judges": reglages})
++
++
++def _refus_unique(chemin: Path, wl_home: Path) -> str:
++    echec = _echec(chemin, wl_home)
++    assert _chemins(echec) == ["judges.pool"]
++    assert echec.errors[0].message.startswith("Configuration 'a' : ")
++    return echec.errors[0].message
++
++
++def test_juge_unique_calibre(ecrire: Callable[..., Path], tmp_path: Path, wl_home: Path) -> None:
++    res = validate_file(_unique(ecrire, tmp_path, {"fake-llm-b": _fiche()}), wl_home)
++    assert res.panels == {"a": ("fake-llm-b",)}
++
++
++def test_juge_unique_kappa_egal_au_seuil_puis_juste_dessous(
++    ecrire: Callable[..., Path], tmp_path: Path, wl_home: Path
++) -> None:
++    fiches = {"fake-llm-b": _fiche(completeness=0.73)}
++    egal = _unique(ecrire, tmp_path, fiches, kappa_threshold=0.73)
++    assert validate_file(egal, wl_home).panels == {"a": ("fake-llm-b",)}
++    fiches = {"fake-llm-b": _fiche(completeness=0.7299)}
++    message = _refus_unique(_unique(ecrire, tmp_path, fiches, kappa_threshold=0.73), wl_home)
++    assert "'fake-llm-b'" in message
++    assert "completeness : kappa 0.7299 sous le seuil 0.73" in message
++    assert "correctness" not in message and "faithfulness" not in message
++
++
++@pytest.mark.parametrize("kappa", [None, "0.9", True, float("nan"), float("inf"), "absent"])
++def test_juge_unique_kappa_inutilisable(
++    ecrire: Callable[..., Path], tmp_path: Path, wl_home: Path, kappa: Any
++) -> None:
++    fiche = _fiche(faithfulness=kappa)
++    if kappa == "absent":
++        del fiche["criteria"]["faithfulness"]
++    message = _refus_unique(_unique(ecrire, tmp_path, {"fake-llm-b": fiche}), wl_home)
++    assert "'fake-llm-b'" in message
++    assert "faithfulness : kappa absent ou inutilisable" in message
++    assert "correctness" not in message and "completeness" not in message
++
++
++def test_juge_unique_sans_calibration(
++    ecrire: Callable[..., Path], tmp_path: Path, wl_home: Path
++) -> None:
++    message = _refus_unique(_unique(ecrire, tmp_path, None), wl_home)
++    assert "'fake-llm-b'" in message and "judges.excluded_from requis" in message
++
++
++def test_juge_unique_absent_de_la_calibration(
++    ecrire: Callable[..., Path], tmp_path: Path, wl_home: Path
++) -> None:
++    message = _refus_unique(_unique(ecrire, tmp_path, {"fake-llm-c": _fiche()}), wl_home)
++    assert "'fake-llm-b'" in message
++    assert "non calibrés : correctness, completeness, faithfulness" in message
++
++
++def test_seul_juge_exclu(ecrire: Callable[..., Path], tmp_path: Path, wl_home: Path) -> None:
++    fiches = {"fake-llm-b": _fiche(True, correctness=0.2)}
++    message = _refus_unique(_unique(ecrire, tmp_path, fiches), wl_home)
++    assert "'fake-llm-b' exclu par la calibration" in message
++    assert "correctness (kappa 0.2 sous le seuil 0.6)" in message
++    fiches = {"fake-llm-b": {"excluded": True, "reason": "instable"}}
++    message = _refus_unique(_unique(ecrire, tmp_path, fiches), wl_home)
++    assert "'fake-llm-b' exclu par la calibration : instable" in message
++
++
++def test_juge_exclu_en_tete_saute_mais_sans_repli_apres_un_insuffisant(
++    ecrire: Callable[..., Path], tmp_path: Path, wl_home: Path
++) -> None:
++    pool = ["fake-llm-b", "fake-llm-c"]
++    fiches = {"fake-llm-b": _fiche(True), "fake-llm-c": _fiche()}
++    res = validate_file(_unique(ecrire, tmp_path, fiches, pool), wl_home)
++    assert res.panels == {"a": ("fake-llm-c",)}
++    fiches = {"fake-llm-b": _fiche(correctness=0.1), "fake-llm-c": _fiche()}
++    message = _refus_unique(_unique(ecrire, tmp_path, fiches, pool), wl_home)
++    assert "'fake-llm-b'" in message and "correctness : kappa 0.1" in message
++    assert "fake-llm-c" not in message
++
++
++@pytest.mark.parametrize("calibre", [True, False])
++def test_juge_unique_de_la_famille_du_generator(
++    ecrire: Callable[..., Path], tmp_path: Path, wl_home: Path, calibre: bool
++) -> None:
++    fiches = {"claude-opus-5-5": _fiche()} if calibre else None
++    chemin = _unique(ecrire, tmp_path, fiches, ["claude-opus-5-5"])
++    donnees = yaml.safe_load(chemin.read_text(encoding="utf-8"))
++    generator = {"name": "llm_test", "params": {"model": "claude-haiku-5-5"}}
++    donnees["configurations"] = [_conf("a", generator=generator)]
++    message = _refus_unique(ecrire(donnees), wl_home)
++    assert "il faut un Juge d'une autre Famille" in message
++    assert "excluded_from" not in message
++
++
++@pytest.mark.parametrize("contenu", ["{pas du json", None])
++def test_juge_unique_calibration_illisible_une_seule_erreur(
++    ecrire: Callable[..., Path], tmp_path: Path, wl_home: Path, contenu: str | None
++) -> None:
++    if contenu is not None:
++        (tmp_path / "cal.json").write_text(contenu, encoding="utf-8")
++    juges = {"pool": ["fake-llm-b"], "panel_size": 1, "excluded_from": "cal.json"}
++    echec = _echec(ecrire({**BASE, "judges": juges}), wl_home)
++    assert _chemins(echec) == ["judges.excluded_from"]
++    assert "illisible" in echec.errors[0].message
++
++
++def test_deux_juges_exiges_meme_si_le_restant_est_calibre(
++    ecrire: Callable[..., Path], tmp_path: Path, wl_home: Path
++) -> None:
++    fiches = {"fake-llm-b": _fiche(), "fake-llm-c": _fiche(True)}
++    pool = ["fake-llm-b", "fake-llm-c"]
++    message = _refus_unique(_unique(ecrire, tmp_path, fiches, pool, panel_size=2), wl_home)
++    assert "Panel de 1 Juge(s) (minimum 2)" in message
++
++
++def test_cli_juge_unique_refuse_en_code_2_avant_tout_appel(
++    ecrire: Callable[..., Path],
++    tmp_path: Path,
++    wl_home: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    from wavelibrarian import cli
++
++    def interdit(*_a: Any, **_k: Any) -> Any:
++        raise AssertionError("aucune Exécution après un refus")
++
++    monkeypatch.setattr(cli, "run_experiment", interdit)
++    chemin = _unique(ecrire, tmp_path, {"fake-llm-b": _fiche(correctness=0.5)})
++    res = CliRunner().invoke(app, ["run", str(chemin)])
++    assert res.exit_code == 2, res.output
++    assert "judges.pool" in res.output
++    assert not (wl_home / "runs").exists()
+diff --git a/tests/unit/runner/test_story_9_5.py b/tests/unit/runner/test_story_9_5.py
+new file mode 100644
+index 0000000..a545502
+--- /dev/null
++++ b/tests/unit/runner/test_story_9_5.py
+@@ -0,0 +1,169 @@
++"""Story 9.5 : Juge unique calibré, de l'Exécution au Rapport (Faux LLM, profil `test`)."""
++
++import json
++from pathlib import Path
++from types import SimpleNamespace
++from typing import Any
++
++import pytest
++import yaml
++from typer.testing import CliRunner
++
++from wavelibrarian.cli import app
++from wavelibrarian.config.validate import validate_file
++from wavelibrarian.core.errors import ConfigError, ValidationFailed
++from wavelibrarian.llm.providers.fake import FakeProvider
++from wavelibrarian.report import generer
++from wavelibrarian.runner.execute import load_questions, panels_de, run_experiment
++from wavelibrarian.runner.rundir import read_panel
++
++RACINE = Path(__file__).resolve().parents[3] / "corpora" / "minicorpus"
++KAPPAS = {"correctness": 1.0, "completeness": 0.73, "faithfulness": 0.84}
++KAPPAS_TEXTE = "correctness 1,00 ; completeness 0,73 ; faithfulness 0,84"
++
++
++def _bm25(id_: str, generator: str) -> dict[str, Any]:
++    gen = {"name": "llm", "params": {"model": generator}}
++    return {"id": id_, "architecture": "bm25_only", "params": {"generator": gen}}
++
++
++def _calibration(tmp_path: Path, *juges: str, **kappas: Any) -> Path:
++    criteres = {c: {"kappa": k} for c, k in {**KAPPAS, **kappas}.items()}
++    fiches = {j: {"excluded": False, "criteria": criteres} for j in juges}
++    chemin = tmp_path / "cal.json"
++    donnees = {"created_at": "2026-10-26T10:00:00Z", "judges": fiches}
++    chemin.write_text(json.dumps(donnees), encoding="utf-8")
++    return chemin
++
++
++def _experience(
++    tmp_path: Path,
++    judges: dict[str, Any],
++    configurations: list[dict[str, Any]] | None = None,
++) -> Path:
++    donnees = {
++        "experiment_id": "exp-9-5",
++        "seed": 42,
++        "profile": "test",
++        "corpus": str(RACINE / "corpus.yaml"),
++        "questions": str(RACINE / "questions.yaml"),
++        "split": "dev",
++        "max_questions": 2,
++        "configurations": configurations or [_bm25("bm25", "fake-llm-a")],
++        "judges": judges,
++    }
++    chemin = tmp_path / "exp.yaml"
++    chemin.write_text(yaml.safe_dump(donnees, allow_unicode=True), encoding="utf-8")
++    return chemin
++
++
++def _wl(*args: str) -> None:
++    res = CliRunner().invoke(app, list(args))
++    assert res.exit_code == 0, res.output
++
++
++def _executer(chemin: Path, wl_home: Path) -> tuple[Path, str]:
++    _wl("run", str(chemin))
++    (dossier,) = [d for d in (wl_home / "runs").iterdir() if d.is_dir()]
++    return dossier, _rapport(dossier)
++
++
++def _rapport(dossier: Path) -> str:
++    return (dossier / "report" / "report.md").read_text(encoding="utf-8")
++
++
++def test_execution_a_juge_unique_et_rapport(tmp_path: Path, wl_home: Path) -> None:
++    calibration = _calibration(tmp_path, "fake-llm-b")
++    juges = {"pool": ["fake-llm-b"], "panel_size": 1, "excluded_from": str(calibration)}
++    dossier, md = _executer(_experience(tmp_path, juges), wl_home)
++
++    verdicts = read_panel(dossier).values()
++    assert {j for v in verdicts for j in v.judges} == {"fake-llm-b"}
++    ligne = (
++        f"Juge unique calibré : `fake-llm-b` (kappas : {KAPPAS_TEXTE} ; calibration du 2026-10-26)."
++    )
++    assert ligne in md
++    assert "| `bm25` | `fake-llm-b` | n/a |" in md
++    assert "qualité non interprétable : Juges factices (`fake-llm-b`)" in md
++
++    calibration.rename(tmp_path / "ailleurs.json")
++    _wl("rapport", dossier.name)
++    assert "Juge unique calibré : `fake-llm-b` (kappas indisponibles)." in _rapport(dossier)
++
++
++@pytest.mark.parametrize("kappa", ["0.9", True, None, float("nan")])
++def test_kappa_refuse_par_la_validation_indisponible_au_rapport(tmp_path: Path, kappa: Any) -> None:
++    calibration = _calibration(tmp_path, "fake-llm-b", completeness=kappa)
++    assert generer._kappas_de(calibration, "fake-llm-b") == "kappas indisponibles"
++
++
++def test_rejugement_par_un_juge_unique(tmp_path: Path, wl_home: Path) -> None:
++    """`wl rejuger` applique la même règle : refus sous le seuil, sinon Rapport à Juge unique."""
++    deux = {"pool": ["fake-llm-b", "fake-llm-c"], "panel_size": 2}
++    source, _ = _executer(_experience(tmp_path, deux), wl_home)
++    calibration = _calibration(tmp_path, "fake-llm-c", correctness=0.1)
++    seul = {"pool": ["fake-llm-c"], "panel_size": 1, "excluded_from": str(calibration)}
++    exp = _experience(tmp_path, seul)
++    res = CliRunner().invoke(app, ["rejuger", source.name, str(exp)])
++    assert res.exit_code == 2 and "correctness : kappa 0.1" in res.output
++    assert list((wl_home / "runs").iterdir()) == [source]
++
++    _calibration(tmp_path, "fake-llm-c")
++    _wl("rejuger", source.name, str(exp))
++    (cible,) = [d for d in (wl_home / "runs").iterdir() if d.is_dir() and d != source]
++    assert {j for v in read_panel(cible).values() for j in v.judges} == {"fake-llm-c"}
++    assert f"Juge unique calibré : `fake-llm-c` (kappas : {KAPPAS_TEXTE}" in _rapport(cible)
++
++
++def test_rapport_nomme_les_configurations_quand_le_juge_differe(
++    tmp_path: Path, wl_home: Path
++) -> None:
++    calibration = _calibration(tmp_path, "fake-llm-a", "fake-llm-b")
++    juges = {
++        "pool": ["fake-llm-a", "fake-llm-b"],
++        "panel_size": 1,
++        "excluded_from": str(calibration),
++    }
++    confs = [_bm25("un", "fake-llm-a"), _bm25("deux", "fake-llm-b")]
++    _, md = _executer(_experience(tmp_path, juges, confs), wl_home)
++    assert "Juge unique calibré : `fake-llm-a` pour `deux` (kappas" in md
++    assert "Juge unique calibré : `fake-llm-b` pour `un` (kappas" in md
++
++
++def test_rapport_a_deux_juges_garde_les_egalites(tmp_path: Path, wl_home: Path) -> None:
++    juges = {"pool": ["fake-llm-b", "fake-llm-c"], "panel_size": 2}
++    _, md = _executer(_experience(tmp_path, juges), wl_home)
++    assert "| `bm25` | `fake-llm-b`, `fake-llm-c` | 0 |" in md
++    assert "Juge unique" not in md
++    assert "qualité non interprétable : Juges factices (`fake-llm-b`, `fake-llm-c`)" in md
++
++
++def test_juges_factices_ignore_les_juges_reels_et_inconnus() -> None:
++    ex: Any = SimpleNamespace(experience=SimpleNamespace(catalog=None))
++    assert generer._juges_factices(ex, {"claude-opus-5-5", "inconnu"}) == []
++    (ligne, _) = generer._juges_factices(ex, {"claude-opus-5-5", "inconnu", "fake-llm-b"})
++    assert ligne.endswith("qualité non interprétable : Juges factices (`fake-llm-b`).")
++
++
++def test_panels_de_refuse_comme_la_validation_avant_tout_appel(
++    tmp_path: Path, wl_home: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    calibration = _calibration(tmp_path, "fake-llm-b")
++    juges = {"pool": ["fake-llm-b"], "panel_size": 1, "excluded_from": str(calibration)}
++    chemin = _experience(tmp_path, juges)
++    resolue = validate_file(chemin, wl_home).resolved
++    assert panels_de(resolue) == {"bm25": ("fake-llm-b",)}
++    questions = load_questions(resolue)
++
++    _calibration(tmp_path, "fake-llm-b", faithfulness=0.1)  # dégradée après la validation
++    with pytest.raises(ValidationFailed) as validation:
++        validate_file(chemin, wl_home)
++    faux = FakeProvider()
++    appels: list[Any] = []
++    monkeypatch.setattr(faux, "complete", lambda *a, **k: appels.append(a))
++    with pytest.raises(ConfigError) as execution:
++        run_experiment(resolue, questions, wl_home=wl_home, providers={"fake": faux})
++    assert execution.value.path == "judges.pool"
++    assert "faithfulness : kappa 0.1 sous le seuil 0.6" in execution.value.message
++    assert validation.value.errors[0].message.endswith(execution.value.message)
++    assert appels == []

@@ -1,0 +1,1321 @@
+diff --git a/src/wavedevsecops/cli/__init__.py b/src/wavedevsecops/cli/__init__.py
+index f1e78ed..f8c739d 100644
+--- a/src/wavedevsecops/cli/__init__.py
++++ b/src/wavedevsecops/cli/__init__.py
+@@ -234,6 +234,7 @@ def _run_window(url: str) -> bool:
+     except ImportError:
+         return False
+     webview.create_window("WaveDevSecOps", url)
++    webview.settings["ALLOW_DOWNLOADS"] = True  # sinon l'export du rapport est bloqué
+     webview.start()
+     return True
+ 
+diff --git a/src/wavedevsecops/progress/facts.py b/src/wavedevsecops/progress/facts.py
+index f03b7d3..bb73452 100644
+--- a/src/wavedevsecops/progress/facts.py
++++ b/src/wavedevsecops/progress/facts.py
+@@ -4,7 +4,8 @@
+ `(kind, parcours, scenario_id, mode, step_id[, palier])`. Le premier fait d'une identité reste
+ et n'est jamais remplacé : un Recommencer qui refait l'étape, ou une soumission rejouée après
+ un arrêt brutal, est ignoré. La clé d'idempotence `(workspace_id, epoch, op_id)` est consignée
+-dans le fait ; elle désigne l'opération qui l'a produit.
++dans le fait ; elle désigne l'opération qui l'a produit. Seule la remise à zéro
++(`scenario_reset`) met cette clé dans son identité : chaque remise compte.
+ 
+ Le moteur écrit `run.json` d'abord, puis soumet les faits (`ProgressStore.submit`) ; au
+ démarrage il soumet ceux qui manquent. Tout passe par un verrou unique par dossier de données
+@@ -20,10 +21,23 @@ from typing import Any, Literal
+ 
+ from pydantic import BaseModel, ConfigDict, Field
+ 
+-from wavedevsecops.progress import FILENAME, _read_json, ensure_progress, write_json_atomic
++from wavedevsecops.progress import (
++    FILENAME,
++    UnreadableDataError,
++    _read_json,
++    ensure_progress,
++    write_json_atomic,
++)
+ 
++RESTART_KIND = "scenario_reset"
++"""Remise à zéro d'un scénario (émise par la story 4.4)."""
+ FactKind = Literal[
+-    "step_validated", "quiz_first_attempt", "hint_opened", "scenario_completed", "evidence_seen"
++    "step_validated",
++    "quiz_first_attempt",
++    "hint_opened",
++    "scenario_completed",
++    "evidence_seen",
++    "scenario_reset",
+ ]
+ ScenarioState = Literal["todo", "in_progress", "done"]
+ 
+@@ -58,6 +72,8 @@ class Fact(BaseModel):
+     @property
+     def identity(self) -> tuple[Any, ...]:
+         base = (self.kind, self.track, self.scenario_id, self.mode)
++        if self.kind == RESTART_KIND:
++            return (*base, self.workspace_id, self.epoch, self.op_id)
+         if self.kind == "scenario_completed":
+             return base
+         if self.kind == "evidence_seen":
+@@ -78,6 +94,8 @@ class ScenarioProgress(BaseModel):
+     """Pourcentage de premiers essais justes ; `None` sans quiz ni désignation."""
+     hints: int = 0
+     """Nombre d'indices ouverts (un par palier et par étape)."""
++    resets: int = 0
++    """Nombre de remises à zéro ; sans effet sur l'état."""
+ 
+ 
+ def derive(
+@@ -93,13 +111,15 @@ def derive(
+     quizzes = [f for f in mine if f.get("kind") == "quiz_first_attempt"]
+     correct = sum(1 for f in quizzes if f.get("correct") is True)
+     done = any(f.get("kind") == "scenario_completed" for f in mine)
++    resets = sum(1 for f in mine if f.get("kind") == RESTART_KIND)
+     return ScenarioProgress(
+-        state="done" if done else ("in_progress" if mine else "todo"),
++        state="done" if done else ("in_progress" if len(mine) > resets else "todo"),
+         steps_validated=validated,
+         quiz_total=len(quizzes),
+         quiz_correct=correct,
+         first_try_score=round(100 * correct / len(quizzes)) if quizzes else None,
+         hints=sum(1 for f in mine if f.get("kind") == "hint_opened"),
++        resets=resets,
+     )
+ 
+ 
+@@ -138,6 +158,27 @@ class ProgressStore:
+                 return []
+             return list(_read_json(path).get("facts") or [])
+ 
++    def read(self) -> dict[str, Any]:
++        """Contenu complet ; `{}` si le fichier est absent, sans rien créer.
++
++        Un fichier illisible (`UnreadableDataError`) ou d'une version future
++        (`FutureSchemaError`) est refusé sans être modifié.
++        """
++        with self._lock:
++            if not (self.data_dir / FILENAME).exists():
++                return {}
++            data = ensure_progress(self.data_dir, datetime.now().astimezone())
++        facts = data.get("facts")
++        if facts is not None and not (
++            isinstance(facts, list) and all(isinstance(f, dict) for f in facts)
++        ):
++            raise UnreadableDataError(
++                f"Le fichier {FILENAME} n'a pas le format attendu.",
++                f"Vérifiez-le dans le dossier {self.data_dir}, "
++                "ou renommez-le pour repartir de zéro.",
++            )
++        return data
++
+     def submit(self, facts: list[Fact]) -> list[Fact]:
+         """Ajoute les faits nouveaux ; rend ceux qui ont été ajoutés (doublons ignorés).
+ 
+diff --git a/src/wavedevsecops/progress/report.py b/src/wavedevsecops/progress/report.py
+new file mode 100644
+index 0000000..b38a50f
+--- /dev/null
++++ b/src/wavedevsecops/progress/report.py
+@@ -0,0 +1,200 @@
++"""Rapport de progression exporté par l'apprenant (Story 6.5, AD-14).
++
++Calculé à la lecture à partir du contenu de `progress.json` : rien n'est écrit ni envoyé.
++`build_report` rend un dict JSON, lu par l'aperçu, `render_html` (autonome) et `render_csv`.
++"""
++
++from __future__ import annotations
++
++import csv
++import io
++from collections.abc import Mapping, Sequence
++from datetime import datetime
++from typing import Any
++
++from jinja2 import Environment
++
++from wavedevsecops.progress.facts import derive
++from wavedevsecops.progress.summary import build_summary
++
++TITLE = "Rapport de progression WaveDevSecOps"
++EMPTY_TEXT = (
++    "Aucun scénario terminé pour l'instant. Le rapport contiendra seulement les dates "
++    "d'installation et de premier lancement."
++)
++UNKNOWN_DATE_TEXT = "Non renseignée"
++TRACK_COLUMN = "Parcours"
++COLUMNS = ("Scénario", "Mode", "État", "Score", "Indices", "Remises à zéro")
++FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
++"""Débuts de cellule qu'un tableur interpréterait comme une formule."""
++
++
++def resets_text(count: int) -> str:
++    """« 0 remise à zéro », « 1 remise à zéro », « 2 remises à zéro »."""
++    return f"{count} remise à zéro" if count < 2 else f"{count} remises à zéro"
++
++
++def _date_text(value: Any) -> str:
++    """« JJ/MM/AAAA à HH:MM » dans le fuseau enregistré ; texte brut si ce n'est pas de l'ISO."""
++    if value is None or value == "":
++        return UNKNOWN_DATE_TEXT
++    try:
++        return datetime.fromisoformat(value).strftime("%d/%m/%Y à %H:%M")
++    except TypeError, ValueError:
++        return str(value)
++
++
++def build_report(
++    data: Mapping[str, Any],
++    *,
++    tracks: Sequence[Sequence[str]],
++    scenarios: Sequence[Mapping[str, Any]],
++    state_texts: Mapping[str, str],
++) -> dict[str, Any]:
++    """Rapport de tous les parcours : une ligne par `(parcours, scénario, mode)` ayant un fait.
++
++    `tracks` : `(clé, libellé, …)` dans l'ordre d'affichage. `scenarios` : `scenario_id`, `mode`,
++    `title` et `asked` (nombre de questions), dans l'ordre d'affichage. Un parcours ou un scénario
++    absent de ces listes garde ses lignes, sous son identifiant, à la fin.
++    """
++    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
++    for fact in data.get("facts") or []:
++        key = (fact.get("track"), fact.get("scenario_id"), fact.get("mode"))
++        if all(isinstance(part, str) for part in key):
++            groups.setdefault(key, []).append(fact)  # type: ignore[arg-type]
++
++    known = {(s["scenario_id"], s["mode"]): (rank, s) for rank, s in enumerate(scenarios)}
++    labels = {entry[0]: entry[1] for entry in tracks}
++    order = list(labels)
++    order += sorted({track for track, _, _ in groups} - set(order))
++
++    sections = []
++    for track in order:
++        rows = []
++        for _, scenario_id, mode in sorted(
++            (key for key in groups if key[0] == track),
++            key=lambda k: (known.get(k[1:], (len(known), None))[0], k[1], k[2]),
++        ):
++            _, scenario = known.get((scenario_id, mode), (0, {}))
++            group = groups[track, scenario_id, mode]
++            progress = derive(group, track, scenario_id, mode)
++            summary = build_summary(progress, scenario.get("asked", 0))
++            rows.append(
++                {
++                    "scenario_id": scenario_id,
++                    "title": scenario.get("title", scenario_id),
++                    "mode": mode,
++                    "state": progress.state,
++                    "state_text": state_texts[progress.state],
++                    "score_text": summary["score_text"],
++                    "hints": progress.hints,
++                    "hints_text": summary["hints_text"],
++                    "resets": progress.resets,
++                    "resets_text": resets_text(progress.resets),
++                }
++            )
++        if rows:
++            sections.append({"key": track, "label": labels.get(track, track), "rows": rows})
++
++    return {
++        "title": TITLE,
++        "dates": [
++            {"label": "Installation", "text": _date_text(data.get("installed_at"))},
++            {"label": "Premier lancement", "text": _date_text(data.get("first_launch_at"))},
++        ],
++        "columns": list(COLUMNS),
++        "tracks": sections,
++        "empty_text": "" if sections else EMPTY_TEXT,
++    }
++
++
++_TEMPLATE = Environment(autoescape=True, trim_blocks=True, lstrip_blocks=True).from_string(
++    """<!doctype html>
++<html lang="fr">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>{{ report.title }}</title>
++<style>
++{{ font_css|safe }}
++body { margin: 2rem auto; max-width: 960px; padding: 0 1rem; color: #1c1b2e; background: #fff;
++  font: 14px/1.5 "Atkinson Hyperlegible", system-ui, sans-serif; }
++h1, h2 { font-family: Fredoka, system-ui, sans-serif; line-height: 1.2; }
++dt { font-weight: 700; }
++dd { margin: 0 0 0.5rem; }
++table { width: 100%; border-collapse: collapse; }
++th, td { padding: 0.4rem 0.6rem; border: 1px solid #8a8a9e; text-align: left;
++  vertical-align: top; overflow-wrap: anywhere; }
++@media print {
++  @page { margin: 15mm; }
++  body { margin: 0; max-width: none; padding: 0; font-size: 11pt; }
++  h2 { break-after: avoid; }
++  thead { display: table-header-group; }
++  tr { break-inside: avoid; }
++}
++</style>
++</head>
++<body>
++<h1>{{ report.title }}</h1>
++<dl>
++{% for date in report.dates %}
++<dt>{{ date.label }}</dt>
++<dd>{{ date.text }}</dd>
++{% endfor %}
++</dl>
++{% if report.empty_text %}
++<p>{{ report.empty_text }}</p>
++{% endif %}
++{% for track in report.tracks %}
++<h2>{{ track.label }}</h2>
++<table>
++<thead>
++<tr>{% for column in report.columns %}<th scope="col">{{ column }}</th>{% endfor %}</tr>
++</thead>
++<tbody>
++{% for row in track.rows %}
++<tr><td>{{ row.title }}</td><td>{{ row.mode }}</td><td>{{ row.state_text }}</td>
++<td>{{ row.score_text }}</td><td>{{ row.hints_text }}</td><td>{{ row.resets_text }}</td></tr>
++{% endfor %}
++</tbody>
++</table>
++{% endfor %}
++</body>
++</html>
++"""
++)
++
++
++def render_html(report: Mapping[str, Any], font_css: str = "") -> str:
++    """HTML autonome. `font_css` vient du serveur, jamais des données de l'apprenant."""
++    return _TEMPLATE.render(report=report, font_css=font_css)
++
++
++def _cell(value: Any) -> Any:
++    if isinstance(value, str) and value.startswith(FORMULA_STARTS):
++        return f"'{value}"
++    return value
++
++
++def render_csv(report: Mapping[str, Any]) -> bytes:
++    """CSV UTF-8 avec BOM, séparateur `;`, CRLF ; sans ligne, seulement les deux dates."""
++    lines: list[list[Any]] = [[date["label"], date["text"]] for date in report["dates"]]
++    if report["tracks"]:
++        lines += [[], [TRACK_COLUMN, *report["columns"]]]
++        for track in report["tracks"]:
++            lines += [
++                [
++                    track["label"],
++                    row["title"],
++                    row["mode"],
++                    row["state_text"],
++                    row["score_text"],
++                    row["hints"],
++                    row["resets"],
++                ]
++                for row in track["rows"]
++            ]
++    out = io.StringIO()
++    writer = csv.writer(out, delimiter=";", lineterminator="\r\n")
++    writer.writerows([_cell(value) for value in line] for line in lines)
++    return out.getvalue().encode("utf-8-sig", errors="replace")
+diff --git a/src/wavedevsecops/web/catalogue.py b/src/wavedevsecops/web/catalogue.py
+index d64637d..aa58fc4 100644
+--- a/src/wavedevsecops/web/catalogue.py
++++ b/src/wavedevsecops/web/catalogue.py
+@@ -7,16 +7,22 @@
+   `workspace_id` ; refuse un mode indisponible ; le parcours par défaut est le parcours sans IA ;
+ - `GET /api/workspaces/<workspace_id>` : titre et mode du scénario d'un espace.
+ 
++- `GET /api/report` et `GET /api/report/export?format=html|csv` : aperçu et export du rapport de
++  progression (Story 6.5), calculés à la lecture par `progress.report`.
++
+ Contrat du catalogue (Story 6.1) : voir `6-1-choisir-son-parcours-et-parcourir-le-catalogue.md`.
+ """
+ 
+ from __future__ import annotations
+ 
+ import asyncio
++import base64
+ import json
+ import logging
+ import threading
+ from concurrent.futures import Future
++from datetime import datetime
++from pathlib import Path
+ from typing import Any, Literal
+ 
+ import yaml
+@@ -35,6 +41,8 @@ from wavedevsecops.engine import (
+     workspace_id_for,
+ )
+ from wavedevsecops.progress.facts import ProgressStore, ScenarioProgress
++from wavedevsecops.progress.report import build_report, render_csv, render_html
++from wavedevsecops.progress.summary import FIRST_ATTEMPT_STEP_TYPES
+ from wavedevsecops.scenarios import LoadedScenario, ScenarioError, load_scenario, scenario_files
+ from wavedevsecops.scenarios.order import SOCLE_SECTION, catalogue_rank
+ from wavedevsecops.web.shell import TRACKS, track_options
+@@ -54,6 +62,18 @@ UNAVAILABLE_TEXT = "⊘ Indisponible"
+ DIAGNOSTIC_TEXT = "Voir le diagnostic"
+ DIAGNOSTIC_PATH = "/diagnostic"
+ 
++FONTS_DIR = Path(__file__).resolve().parent / "static" / "fonts"
++REPORT_FONTS: tuple[tuple[str, str, str], ...] = (
++    ("Fredoka", "300 700", "fredoka-variable.woff2"),
++    ("Atkinson Hyperlegible", "400", "atkinson-hyperlegible-400.woff2"),
++    ("Atkinson Hyperlegible", "700", "atkinson-hyperlegible-700.woff2"),
++)
++"""Polices jointes au rapport HTML : `(famille, graisses, fichier)`."""
++REPORT_EXPORTS: dict[str, tuple[str, str]] = {
++    "html": ("Exporter en HTML", "text/html; charset=utf-8"),
++    "csv": ("Exporter en CSV", "text/csv; charset=utf-8"),
++}
++
+ 
+ class _ChainModel(BaseModel):
+     model_config = ConfigDict(extra="forbid")
+@@ -326,6 +346,53 @@ def catalogue_body(settings: Settings, track: str | None = None) -> dict[str, An
+     return body
+ 
+ 
++def report_font_css() -> str:
++    """`@font-face` en `data:` des polices du rapport ; une police illisible est omise."""
++    faces = []
++    for family, weight, name in REPORT_FONTS:
++        try:
++            data = (FONTS_DIR / name).read_bytes()
++        except OSError as error:
++            log.warning("Police du rapport illisible (%s) : %s", name, error)
++            continue
++        encoded = base64.b64encode(data).decode("ascii")
++        faces.append(
++            f'@font-face {{ font-family: "{family}"; font-style: normal; font-weight: {weight}; '
++            f'src: url(data:font/woff2;base64,{encoded}) format("woff2"); }}\n'
++        )
++    return "".join(faces)
++
++
++def report_body(settings: Settings) -> dict[str, Any]:
++    """Rapport de progression (tous parcours). Lit le disque : hors de la boucle d'événements."""
++    data = ProgressStore.for_dir(settings.resolved_data_dir()).read()
++    declared = sorted(
++        (item.scenario for item in load_catalogue(settings)),
++        key=lambda s: (catalogue_rank(s.scenario_id), s.mode),
++    )
++    scenarios = [
++        {
++            "scenario_id": s.scenario_id,
++            "mode": s.mode,
++            "title": s.title_text,
++            "asked": sum(1 for step in s.steps if step.type in FIRST_ATTEMPT_STEP_TYPES),
++        }
++        for s in declared
++    ]
++    return build_report(data, tracks=TRACKS, scenarios=scenarios, state_texts=STATE_TEXTS)
++
++
++def report_filename(extension: str) -> str:
++    return f"wavedevsecops-rapport-{datetime.now().astimezone():%Y-%m-%d}.{extension}"
++
++
++def export_report(settings: Settings, extension: str) -> bytes:
++    report = report_body(settings)
++    if extension == "csv":
++        return render_csv(report)
++    return render_html(report, report_font_css()).encode("utf-8", errors="replace")
++
++
+ def install_catalogue_routes(app: FastAPI, manager: WorkspaceManager, settings: Settings) -> None:
+     open_lock = threading.Lock()
+     preparing: dict[str, Future[Any]] = {}  # setup en cours, par espace
+@@ -355,6 +422,34 @@ def install_catalogue_routes(app: FastAPI, manager: WorkspaceManager, settings:
+             return _refusal(500, f"{error.cause_text} {error.action_text}")
+         return JSONResponse(body)
+ 
++    @app.get("/api/report")
++    async def report_preview() -> Response:
++        try:
++            body = await asyncio.to_thread(report_body, settings)
++        except AppError as error:
++            return _refusal(500, f"{error.cause_text} {error.action_text}")
++        body["exports"] = [
++            {"format": key, "label": label, "filename": report_filename(key)}
++            for key, (label, _) in REPORT_EXPORTS.items()
++        ]
++        return JSONResponse(body)
++
++    @app.get("/api/report/export")
++    async def report_export(request: Request) -> Response:
++        extension = request.query_params.get("format", "")
++        if extension not in REPORT_EXPORTS:
++            return _refusal(422, "Ce format d'export n'existe pas. Choisissez HTML ou CSV.")
++        try:
++            content = await asyncio.to_thread(export_report, settings, extension)
++        except AppError as error:
++            return _refusal(500, f"{error.cause_text} {error.action_text}")
++        disposition = f'attachment; filename="{report_filename(extension)}"'
++        return Response(
++            content,
++            media_type=REPORT_EXPORTS[extension][1],
++            headers={"Content-Disposition": disposition},
++        )
++
+     @app.post("/api/open")
+     async def open_workspace(request: Request) -> Response:
+         try:
+diff --git a/src/wavedevsecops/web/static/css/catalogue.css b/src/wavedevsecops/web/static/css/catalogue.css
+index b23046f..d34f75d 100644
+--- a/src/wavedevsecops/web/static/css/catalogue.css
++++ b/src/wavedevsecops/web/static/css/catalogue.css
+@@ -110,3 +110,52 @@
+   color: var(--color-primary-deep);
+   text-decoration: underline;
+ }
++
++/* Pied du catalogue et aperçu du rapport (Story 6.5). */
++.report-foot {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: var(--space-3);
++  margin-top: var(--space-5);
++  padding-top: var(--space-4);
++  border-top: 1px solid var(--color-line);
++}
++
++.report-privacy {
++  margin: 0;
++}
++
++.report-zone {
++  flex-basis: 100%;
++}
++
++.report-preview {
++  max-width: var(--annex-max-width);
++  padding: var(--space-4);
++  overflow-x: auto;
++  font: var(--font-size-body) / 1.5 var(--font-family-body);
++  background: var(--color-surface-raised);
++  border: 2px solid var(--color-muted);
++  border-radius: var(--radius-lg);
++}
++
++.report-table {
++  width: 100%;
++  margin-bottom: var(--space-4);
++  border-collapse: collapse;
++}
++
++.report-table th,
++.report-table td {
++  padding: var(--space-1) var(--space-2);
++  text-align: left;
++  border-bottom: 1px solid var(--color-line);
++}
++
++.report-actions {
++  display: flex;
++  flex-wrap: wrap;
++  gap: var(--space-3);
++  margin: var(--space-3) 0;
++}
+diff --git a/src/wavedevsecops/web/static/js/catalogue.js b/src/wavedevsecops/web/static/js/catalogue.js
+index b484a42..531460a 100644
+--- a/src/wavedevsecops/web/static/js/catalogue.js
++++ b/src/wavedevsecops/web/static/js/catalogue.js
+@@ -5,6 +5,7 @@
+ // que ce que dit le serveur (AD-2) : ordre, états, textes et disponibilité viennent de
+ // `GET /api/catalogue?track=…`.
+ import { el } from "./dom.js";
++import { renderReportFoot } from "./report.js";
+ 
+ export const NO_SCENARIO_TEXT = "Aucun scénario n'est déclaré dans cette installation.";
+ 
+@@ -124,8 +125,9 @@ function card(scenario, onOpen) {
+ /**
+  * Dessine le catalogue dans `container`. Sans parcours choisi (`catalogue.track` nul), seul le
+  * `path-picker` apparaît ; `onPick(track)` reçoit le choix. `onOpen(scenario, mode)` ouvre l'espace.
++ * Le pied « Exporter mon rapport » suit les sections ; `report` injecte ses frontières.
+  */
+-export function renderCatalogue(container, catalogue, onOpen, onPick = () => {}) {
++export function renderCatalogue(container, catalogue, onOpen, onPick = () => {}, report = {}) {
+   container.replaceChildren();
+   if (!catalogue.track) {
+     renderPicker(container, catalogue, onPick);
+@@ -152,6 +154,7 @@ export function renderCatalogue(container, catalogue, onOpen, onPick = () => {})
+     block.append(heading, subtitle, cards);
+     container.append(block);
+   }
++  renderReportFoot(container, report);
+ }
+ 
+ export async function loadCatalogue({ fetchImpl = (...a) => fetch(...a), track = null } = {}) {
+diff --git a/src/wavedevsecops/web/static/js/report.js b/src/wavedevsecops/web/static/js/report.js
+new file mode 100644
+index 0000000..7d57892
+--- /dev/null
++++ b/src/wavedevsecops/web/static/js/report.js
+@@ -0,0 +1,176 @@
++// Export du rapport de progression (Story 6.5). Le pied du catalogue ouvre `report-preview` dans
++// la page, puis enregistre le fichier rendu par le serveur. Textes et valeurs viennent de
++// `GET /api/report` (AD-2) ; rien n'est envoyé hors du serveur local.
++import { el } from "./dom.js";
++
++export const OPEN_TEXT = "Exporter mon rapport";
++export const PRIVACY_TEXT = "Rien n'est envoyé : vous choisissez à qui transmettre le fichier.";
++const RETRY_TEXT = "Réessayer";
++const NO_SERVER = "le serveur local ne répond pas";
++
++/** Enregistre `blob` sous `filename` par un lien `download` (boîte système sous pywebview). */
++export function saveBlob(blob, filename) {
++  const url = URL.createObjectURL(blob);
++  const link = el("a", "", { href: url, download: filename });
++  document.body.append(link);
++  try {
++    link.click();
++  } finally {
++    link.remove();
++    // Différé : la fenêtre lit le Blob après le clic.
++    setTimeout(() => URL.revokeObjectURL(url), 60000);
++  }
++}
++
++async function request(fetchImpl, url) {
++  let response;
++  try {
++    response = await fetchImpl(url, { cache: "no-store", credentials: "same-origin" });
++  } catch (err) {
++    throw new Error(NO_SERVER);
++  }
++  if (response.ok) return response;
++  let reason = "";
++  try {
++    reason = (await response.json()).reason_text || "";
++  } catch (err) {
++    reason = "";
++  }
++  throw new Error(reason || `erreur ${response.status} du serveur local`);
++}
++
++function text(tag, className, content, attributes) {
++  const node = el(tag, className, attributes);
++  node.textContent = content;
++  return node;
++}
++
++function errorCard(prefix, cause, retry) {
++  const card = el("div", "notice-card notice-error", { role: "alert" });
++  const detail = String(cause).replace(/[.\s]+$/, "");
++  const button = text("button", "btn btn-secondary", RETRY_TEXT, { type: "button" });
++  button.addEventListener("click", retry);
++  card.append(text("p", "", `${prefix} : ${detail}.`), button);
++  return card;
++}
++
++function table(report, track) {
++  const node = el("table", "report-table");
++  const head = el("thead");
++  const headRow = el("tr");
++  for (const column of report.columns) headRow.append(text("th", "", column, { scope: "col" }));
++  head.append(headRow);
++  const body = el("tbody");
++  for (const row of track.rows) {
++    const line = el("tr");
++    const cells = [
++      row.title,
++      row.mode,
++      row.state_text,
++      row.score_text,
++      row.hints_text,
++      row.resets_text,
++    ];
++    for (const cell of cells) line.append(text("td", "", cell));
++    body.append(line);
++  }
++  node.append(head, body);
++  return node;
++}
++
++function preview(report, { fetchImpl, saveImpl, onBusy }) {
++  const card = el("section", "report-preview", { "aria-labelledby": "report-preview-title" });
++  card.append(text("h2", "report-preview-title", report.title, { id: "report-preview-title" }));
++  const dates = el("dl", "report-dates");
++  for (const date of report.dates) {
++    dates.append(text("dt", "", date.label), text("dd", "", date.text));
++  }
++  card.append(dates);
++  if (report.empty_text) card.append(text("p", "report-empty", report.empty_text));
++  for (const track of report.tracks) {
++    card.append(text("h3", "report-track", track.label), table(report, track));
++  }
++  const actions = el("div", "report-actions");
++  const failure = el("div", "report-failure");
++  const buttons = [];
++  let busy = false;
++  const setBusy = (value) => {
++    busy = value;
++    onBusy(value);
++    for (const button of buttons) {
++      if (value) button.setAttribute("aria-disabled", "true");
++      else button.removeAttribute("aria-disabled");
++    }
++  };
++  const run = async (option, trigger) => {
++    if (busy) return;
++    setBusy(true);
++    try {
++      const response = await request(fetchImpl, `/api/report/export?format=${option.format}`);
++      let blob;
++      try {
++        blob = await response.blob();
++      } catch (err) {
++        throw new Error(NO_SERVER);
++      }
++      await saveImpl(blob, option.filename);
++      failure.replaceChildren();
++    } catch (err) {
++      failure.replaceChildren(
++        errorCard("Le fichier n'a pas pu être enregistré", err.message || err, () => {
++          trigger.focus(); // le succès retire l'encart, donc le bouton « Réessayer »
++          run(option, trigger);
++        }),
++      );
++    } finally {
++      setBusy(false);
++    }
++  };
++  for (const option of report.exports) {
++    const button = text("button", "btn btn-secondary", option.label, {
++      type: "button",
++      "data-format": option.format,
++    });
++    button.addEventListener("click", () => run(option, button));
++    buttons.push(button);
++    actions.append(button);
++  }
++  card.append(text("p", "report-privacy", PRIVACY_TEXT), actions, failure);
++  return card;
++}
++
++/** Pied du catalogue : bouton, phrase de confidentialité et, au clic, l'aperçu relu. */
++export function renderReportFoot(
++  container,
++  { fetchImpl = (...a) => fetch(...a), saveImpl = saveBlob } = {},
++) {
++  const foot = el("div", "report-foot");
++  const button = text("button", "btn btn-secondary report-open", OPEN_TEXT, { type: "button" });
++  const zone = el("div", "report-zone");
++  let loading = false;
++  let exporting = false;
++  // Pendant un export, l'aperçu reste en place : le remplacer rendrait des boutons actifs et
++  // perdrait l'encart d'échec.
++  const onBusy = (value) => {
++    exporting = value;
++    if (value) button.setAttribute("aria-disabled", "true");
++    else button.removeAttribute("aria-disabled");
++  };
++  const open = async () => {
++    if (loading || exporting) return;
++    loading = true;
++    try {
++      const report = await (await request(fetchImpl, "/api/report")).json();
++      if (!exporting) zone.replaceChildren(preview(report, { fetchImpl, saveImpl, onBusy }));
++    } catch (err) {
++      if (exporting) return;
++      zone.replaceChildren(errorCard("L'aperçu n'a pas pu s'afficher", err.message, open));
++    } finally {
++      loading = false;
++    }
++  };
++  button.addEventListener("click", open);
++  foot.append(button, text("p", "report-privacy", PRIVACY_TEXT), zone);
++  container.append(foot);
++  return foot;
++}
+diff --git a/tests/test_catalogue_dom.py b/tests/test_catalogue_dom.py
+index eccc13b..3388c56 100644
+--- a/tests/test_catalogue_dom.py
++++ b/tests/test_catalogue_dom.py
+@@ -51,6 +51,7 @@ console.log(JSON.stringify({
+   pills: $$(".path-pill").map((p) => [p.textContent, p.getAttribute("role"), p.getAttribute("aria-checked")]),
+   sentences: $$(".path-picker-text").map((p) => p.textContent),
+   sections: $$(".catalogue-section").length,
++  feet: $$(".report-foot").length,
+   picked,
+ }));
+ """,
+@@ -63,6 +64,7 @@ console.log(JSON.stringify({
+     ]
+     assert out["sentences"] == ["Avec assistant.", "À la main."]
+     assert out["sections"] == 0
++    assert out["feet"] == 0  # pas de pied avant le choix du parcours
+     assert out["picked"] == ["no_ai"]
+ 
+ 
+@@ -127,6 +129,7 @@ console.log(JSON.stringify({{
+   }},
+   pressed: $$(".path-pill").map((p) => p.getAttribute("aria-checked")),
+   opened,
++  foot: [$$(".report-foot").length, main.children[main.children.length - 1].className, $(".report-open").textContent],
+ }}));
+ """,
+     )
+@@ -150,6 +153,7 @@ console.log(JSON.stringify({{
+         "cls": "scenario-mode is-unavailable",
+     }
+     assert out["pressed"] == ["true", "false"]
++    assert out["foot"] == [1, "report-foot", "Exporter mon rapport"]
+     assert out["opened"] == [["add-commit", "A"]]
+ 
+ 
+diff --git a/tests/test_local_server.py b/tests/test_local_server.py
+index 823285c..72a5ae6 100644
+--- a/tests/test_local_server.py
++++ b/tests/test_local_server.py
+@@ -9,6 +9,8 @@ from __future__ import annotations
+ import http.client
+ import json
+ import logging
++import sys
++import types
+ from collections.abc import Iterator
+ from pathlib import Path
+ from urllib.parse import parse_qs, urlsplit
+@@ -296,3 +298,18 @@ def test_methodes_non_sures_controlent_l_origine(instance: cli.Instance) -> None
+ 
+ def test_wds_data_dir_vide_vaut_dossier_par_defaut() -> None:
+     assert Settings.from_env({"WDS_DATA_DIR": ""}).data_dir is None
++
++
++def test_fenetre_autorise_les_telechargements(monkeypatch: pytest.MonkeyPatch) -> None:
++    at_start: list[object] = []
++    fake = types.SimpleNamespace(settings={"ALLOW_DOWNLOADS": False})
++    fake.create_window = lambda *args: None
++    fake.start = lambda: at_start.append(fake.settings["ALLOW_DOWNLOADS"])
++    monkeypatch.setitem(sys.modules, "webview", fake)
++    assert cli._run_window("http://127.0.0.1:1/") is True
++    assert at_start == [True]
++
++
++def test_fenetre_sans_extra(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setitem(sys.modules, "webview", None)  # l'import lève ImportError
++    assert cli._run_window("http://127.0.0.1:1/") is False
+diff --git a/tests/test_progress_facts.py b/tests/test_progress_facts.py
+index c8508fb..4e70460 100644
+--- a/tests/test_progress_facts.py
++++ b/tests/test_progress_facts.py
+@@ -10,7 +10,7 @@ from pathlib import Path
+ import pytest
+ 
+ from wavedevsecops.progress import FutureSchemaError, UnreadableDataError, ensure_progress
+-from wavedevsecops.progress.facts import Fact, ProgressStore, derive
++from wavedevsecops.progress.facts import RESTART_KIND, Fact, ProgressStore, derive
+ 
+ TRACK, SCENARIO, MODE = "llm", "etapes", "A"
+ 
+@@ -173,3 +173,23 @@ def test_tous_les_etats_en_un_passage(store: ProgressStore) -> None:
+     assert states[(TRACK, SCENARIO, MODE)].state == "done"
+     assert states[("no_ai", SCENARIO, MODE)] == store.progress("no_ai", SCENARIO, MODE)
+     assert states[("no_ai", SCENARIO, MODE)].state == "in_progress"
++
++
++def test_chaque_remise_compte_et_un_rejeu_est_ignore(store: ProgressStore) -> None:
++    assert RESTART_KIND == "scenario_reset"
++    first = fact(RESTART_KIND, "", "r1")
++    assert len(store.submit([first])) == 1
++    assert store.submit([first]) == []
++    assert len(store.submit([fact(RESTART_KIND, "", "r2")])) == 1
++    progress = store.progress(TRACK, SCENARIO, MODE)
++    assert (progress.resets, progress.state, progress.hints) == (2, "todo", 0)
++    assert progress.first_try_score is None
++
++
++def test_une_remise_ne_change_ni_score_ni_indices_ni_etat(store: ProgressStore) -> None:
++    store.submit([fact("quiz_first_attempt", correct=True), fact("hint_opened", tier=1)])
++    before = store.progress(TRACK, SCENARIO, MODE)
++    store.submit([fact(RESTART_KIND, "", "r1")])
++    after = store.progress(TRACK, SCENARIO, MODE)
++    assert after == before.model_copy(update={"resets": 1})
++    assert after.state == "in_progress"
+diff --git a/tests/test_report.py b/tests/test_report.py
+new file mode 100644
+index 0000000..82ff374
+--- /dev/null
++++ b/tests/test_report.py
+@@ -0,0 +1,280 @@
++# ruff: noqa: E501
++"""Rapport de progression (Story 6.5) : construction, HTML autonome, CSV et routes."""
++
++from __future__ import annotations
++
++import base64
++import csv
++import http.client
++import io
++import json
++import logging
++from collections.abc import Iterator
++from datetime import datetime
++from pathlib import Path
++
++import pytest
++
++from wavedevsecops import cli
++from wavedevsecops.config import Settings
++from wavedevsecops.progress.facts import Fact, ProgressStore
++from wavedevsecops.progress.report import (
++    EMPTY_TEXT,
++    build_report,
++    render_csv,
++    render_html,
++    resets_text,
++)
++from wavedevsecops.web import catalogue
++
++TRACKS = (("llm", "Parcours LLM", "x"), ("no_ai", "Parcours sans IA", "y"))
++STATES = {"todo": "À faire", "in_progress": "En cours", "done": "Terminé"}
++SCENARIOS = [
++    {"scenario_id": "add-commit", "mode": "A", "title": "Add et commit", "asked": 4},
++    {"scenario_id": "branche", "mode": "A", "title": "Branche", "asked": 0},
++]
++
++
++def raw(kind: str, sid: str = "add-commit", track: str = "llm", step: str = "s1", **extra) -> dict:
++    return {"kind": kind, "track": track, "scenario_id": sid, "mode": "A", "step_id": step, **extra}
++
++
++def build(data: dict) -> dict:
++    return build_report(data, tracks=TRACKS, scenarios=SCENARIOS, state_texts=STATES)
++
++
++def parsed(content: bytes) -> list[list[str]]:
++    return list(csv.reader(io.StringIO(content.decode("utf-8-sig"), newline=""), delimiter=";"))
++
++
++def test_accord_des_remises() -> None:
++    assert [resets_text(n) for n in (0, 1, 2)] == [
++        "0 remise à zéro",
++        "1 remise à zéro",
++        "2 remises à zéro",
++    ]
++
++
++def test_lignes_par_parcours_dans_l_ordre_recu() -> None:
++    report = build(
++        {
++            "installed_at": "2026-03-04T05:06:07+02:00",
++            "first_launch_at": "pas une date",
++            "facts": [
++                raw("step_validated", "retire", track="no_ai"),
++                raw("scenario_completed", "branche", track="no_ai"),
++                raw("quiz_first_attempt", correct=True),
++                raw("hint_opened", tier=1),
++                raw("scenario_reset", "add-commit", track="no_ai"),
++            ],
++        }
++    )
++    assert [d["text"] for d in report["dates"]] == ["04/03/2026 à 05:06", "pas une date"]
++    assert report["empty_text"] == ""
++    assert [t["label"] for t in report["tracks"]] == ["Parcours LLM", "Parcours sans IA"]
++    (llm,) = report["tracks"][0]["rows"]
++    assert (llm["title"], llm["state_text"], llm["score_text"]) == (
++        "Add et commit",
++        "En cours",
++        "1 sur 4 du premier coup",
++    )
++    assert (llm["hints"], llm["hints_text"], llm["resets"]) == (1, "1 indice", 0)
++    other = report["tracks"][1]["rows"]
++    assert [(r["title"], r["state_text"], r["resets_text"]) for r in other] == [
++        ("Add et commit", "À faire", "1 remise à zéro"),
++        ("Branche", "Terminé", "0 remise à zéro"),
++        ("retire", "En cours", "0 remise à zéro"),  # retiré du contenu : identifiant pour titre
++    ]
++
++
++@pytest.mark.parametrize("data", [{}, {"facts": [], "installed_at": None}])
++def test_sans_fait_seulement_les_dates(data: dict) -> None:
++    report = build(data)
++    assert report["tracks"] == []
++    assert report["empty_text"] == EMPTY_TEXT == (
++        "Aucun scénario terminé pour l'instant. Le rapport contiendra seulement les dates "
++        "d'installation et de premier lancement."
++    )
++    assert parsed(render_csv(report)) == [
++        ["Installation", "Non renseignée"],
++        ["Premier lancement", "Non renseignée"],
++    ]
++    page = render_html(report)
++    assert "<table" not in page and "Le rapport contiendra seulement" in page
++
++
++def test_html_autonome_et_echappe() -> None:
++    report = build_report(
++        {"facts": [raw("step_validated")]},
++        tracks=TRACKS,
++        scenarios=[{"scenario_id": "add-commit", "mode": "A", "title": "<b>Gras</b> & co", "asked": 0}],
++        state_texts=STATES,
++    )
++    page = render_html(report, catalogue.report_font_css())
++    assert "&lt;b&gt;Gras&lt;/b&gt; &amp; co" in page and "<b>" not in page
++    for banned in ("http://", "https://", "<script", "<link", "@import"):
++        assert banned not in page
++    assert "@media print" in page and 'font-family: "Fredoka"' in page
++
++
++def test_polices_en_data_uri() -> None:
++    css = catalogue.report_font_css()
++    assert css.count("@font-face") == 3
++    assert css.count("url(data:font/woff2;base64,") == 3
++    first = css.split("base64,")[1].split(")")[0]
++    assert base64.b64decode(first) == (catalogue.FONTS_DIR / "fredoka-variable.woff2").read_bytes()
++
++
++def test_police_illisible_omise_et_journalisee(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
++) -> None:
++    monkeypatch.setattr(catalogue, "FONTS_DIR", tmp_path)
++    with caplog.at_level(logging.WARNING, logger="wavedevsecops"):
++        assert catalogue.report_font_css() == ""
++    assert "Police du rapport illisible" in caplog.text
++
++
++def test_csv_bom_separateur_et_cellules_relues() -> None:
++    title = 'Été ; "cité"\nligne'
++    report = build_report(
++        {"facts": [raw("step_validated")]},
++        tracks=TRACKS,
++        scenarios=[{"scenario_id": "add-commit", "mode": "A", "title": title, "asked": 0}],
++        state_texts=STATES,
++    )
++    content = render_csv(report)
++    assert content.startswith(b"\xef\xbb\xbfInstallation;")
++    rows = parsed(content)
++    assert rows[2] == []
++    assert rows[3] == ["Parcours", "Scénario", "Mode", "État", "Score", "Indices", "Remises à zéro"]
++    assert rows[4] == ["Parcours LLM", title, "A", "En cours", "Aucune question dans ce scénario", "0", "0"]
++
++
++@pytest.mark.parametrize("start", ["=", "+", "-", "@", "\t", "\r"])
++def test_csv_neutralise_les_formules_dans_toute_colonne(start: str) -> None:
++    value = f"{start}1+1"
++    report = build_report(
++        {"installed_at": value, "facts": [{**raw("step_validated", value, track=value), "mode": value}]},
++        tracks=TRACKS,
++        scenarios=[],
++        state_texts={**STATES, "in_progress": value},
++    )
++    rows = parsed(render_csv(report))
++    assert rows[0][1] == f"'{value}"
++    assert rows[4][:4] == [f"'{value}"] * 4
++
++
++def test_lecture_sans_fichier_ne_cree_rien(tmp_path: Path) -> None:
++    assert ProgressStore(tmp_path / "data").read() == {}
++    assert not (tmp_path / "data").exists()
++
++
++# --- routes -----------------------------------------------------------------------------
++
++SCENARIO_YAML = """\
++schema_version: 1
++scenario_id: add-commit
++mode: A
++title_text: Add et commit
++station: 1
++tracks: [llm, no_ai]
++tools: [git]
++template: empty
++steps: []
++"""
++
++
++@pytest.fixture
++def instance(tmp_path: Path) -> Iterator[cli.Instance]:
++    content = tmp_path / "content"
++    (content / "scenarios").mkdir(parents=True)
++    (content / "scenarios" / "add-commit.A.yaml").write_text(SCENARIO_YAML, encoding="utf-8")
++    inst = cli.start_instance(Settings(data_dir=tmp_path / "data", content_dir=content))
++    try:
++        yield inst
++    finally:
++        inst.stop()
++
++
++def get(inst: cli.Instance, path: str, cookie: str | None = None) -> tuple[int, dict, bytes]:
++    conn = http.client.HTTPConnection(cli.HOST, inst.port, timeout=10)
++    try:
++        conn.request("GET", path, headers={"Cookie": cookie} if cookie else {})
++        resp = conn.getresponse()
++        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
++    finally:
++        conn.close()
++
++
++def login(inst: cli.Instance) -> str:
++    return get(inst, f"/?t={inst.token}")[1]["set-cookie"].split(";")[0]
++
++
++def progress_file(inst: cli.Instance) -> Path:
++    return inst.data_dir / "progress.json"
++
++
++def test_apercu_et_exports(instance: cli.Instance) -> None:
++    cookie = login(instance)
++    ProgressStore.for_dir(instance.data_dir).submit(
++        [Fact(kind="step_validated", track="llm", scenario_id="add-commit", mode="A", step_id="s1",
++              workspace_id="llm.add-commit.A", epoch=0, op_id="op")]
++    )  # fmt: skip
++    before = progress_file(instance).read_bytes()
++    status, _, body = get(instance, "/api/report", cookie)
++    report = json.loads(body)
++    day = f"{datetime.now().astimezone():%Y-%m-%d}"
++    assert status == 200
++    assert report["tracks"][0]["rows"][0]["title"] == "Add et commit"
++    assert report["exports"] == [
++        {"format": "html", "label": "Exporter en HTML", "filename": f"wavedevsecops-rapport-{day}.html"},
++        {"format": "csv", "label": "Exporter en CSV", "filename": f"wavedevsecops-rapport-{day}.csv"},
++    ]
++    for extension, kind in (("html", "text/html"), ("csv", "text/csv")):
++        status, headers, content = get(instance, f"/api/report/export?format={extension}", cookie)
++        assert status == 200
++        assert headers["content-type"].startswith(kind)
++        assert headers["content-disposition"] == f'attachment; filename="wavedevsecops-rapport-{day}.{extension}"'
++        assert "Add et commit" in content.decode("utf-8-sig")
++    assert progress_file(instance).read_bytes() == before
++
++
++def test_progress_absent_non_recree(instance: cli.Instance) -> None:
++    cookie = login(instance)
++    progress_file(instance).unlink()
++    status, _, body = get(instance, "/api/report", cookie)
++    assert status == 200 and json.loads(body)["empty_text"] == EMPTY_TEXT
++    for extension in ("html", "csv"):
++        assert get(instance, f"/api/report/export?format={extension}", cookie)[0] == 200
++    assert not progress_file(instance).exists()
++
++
++@pytest.mark.parametrize("query", ["", "?format=pdf"])
++def test_format_inconnu(instance: cli.Instance, query: str) -> None:
++    status, _, body = get(instance, f"/api/report/export{query}", login(instance))
++    assert status == 422
++    assert json.loads(body) == {"reason_text": "Ce format d'export n'existe pas. Choisissez HTML ou CSV."}
++
++
++@pytest.mark.parametrize(
++    ("content", "expected"),
++    [
++        ("{pas du json", "est illisible"),
++        ('{"schema_version": 99}', "version plus récente"),
++        ('{"schema_version": 1, "facts": 5}', "pas le format attendu"),
++    ],
++)
++def test_fichier_refuse_sans_etre_modifie(instance: cli.Instance, content: str, expected: str) -> None:
++    cookie = login(instance)
++    progress_file(instance).write_text(content, encoding="utf-8")
++    for path in ("/api/report", "/api/report/export?format=csv"):
++        status, _, body = get(instance, path, cookie)
++        assert status == 500
++        assert expected in json.loads(body)["reason_text"]
++        assert b"Traceback" not in body
++    assert progress_file(instance).read_text(encoding="utf-8") == content
++
++
++def test_sans_cookie(instance: cli.Instance) -> None:
++    for path in ("/api/report", "/api/report/export?format=html"):
++        assert get(instance, path)[0] == 401
+diff --git a/tests/test_report_dom.py b/tests/test_report_dom.py
+new file mode 100644
+index 0000000..9104144
+--- /dev/null
++++ b/tests/test_report_dom.py
+@@ -0,0 +1,189 @@
++# ruff: noqa: E501
++"""Pied du catalogue et `report-preview` (Story 6.5) exécutés sous Node, sur la doublure de DOM."""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++
++import pytest
++from test_shell_js import NODE, _run
++from test_workspace_dom import MINIDOM
++
++pytestmark = pytest.mark.skipif(NODE is None, reason="Node absent : comportement JS non exécuté")
++
++REPORT = {
++    "title": "Rapport",
++    "dates": [{"label": "Installation", "text": "Non renseignée"}, {"label": "Premier lancement", "text": "01/02/2026 à 03:04"}],
++    "columns": ["Scénario", "Mode", "État", "Score", "Indices", "Remises à zéro"],
++    "tracks": [
++        {"key": "llm", "label": "Parcours LLM", "rows": [{"title": "<b>Add</b>", "mode": "A", "state_text": "En cours", "score_text": "1 sur 4", "hints_text": "1 indice", "resets_text": "2 remises à zéro"}]}
++    ],
++    "empty_text": "",
++    "exports": [
++        {"format": "html", "label": "Exporter en HTML", "filename": "r.html"},
++        {"format": "csv", "label": "Exporter en CSV", "filename": "r.csv"},
++    ],
++}
++
++PRELUDE = f"""
++import {{ installDom, makeEvent }} from "{MINIDOM}";
++const {{ document, main }} = installDom();
++const {{ renderReportFoot, saveBlob }} = await import("@JS@/report.js");
++const $ = (s) => document.querySelector(s);
++const $$ = (s) => [...document.querySelectorAll(s)];
++const report = {json.dumps(REPORT)};
++const tick = () => new Promise((r) => setTimeout(r, 0));
++const click = async (node) => {{ node.dispatchEvent(makeEvent("click")); await tick(); await tick(); }};
++const ok = (url) => ({{ ok: true, json: async () => report, blob: async () => "contenu:" + url }});
++"""
++
++
++def _js(tmp_path: Path, body: str):
++    return json.loads(_run(tmp_path, f"{PRELUDE}\n{body}"))
++
++
++def test_pied_puis_apercu_relu_a_chaque_clic(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        """
++const urls = [];
++renderReportFoot(main, { fetchImpl: async (u) => { urls.push(u); return ok(u); }, saveImpl: () => {} });
++const before = { button: $(".report-open").textContent, note: $(".report-privacy").textContent, preview: $$(".report-preview").length };
++await click($(".report-open"));
++await click($(".report-open"));
++console.log(JSON.stringify({
++  before, urls,
++  previews: $$(".report-preview").length,
++  dates: $$("dd").map((d) => d.textContent),
++  track: $(".report-track").textContent,
++  cells: $$("td").map((c) => c.textContent),
++  buttons: $$("button[data-format]").map((b) => b.textContent),
++  empty: $$(".report-empty").length,
++}));
++""",
++    )
++    assert out["before"] == {
++        "button": "Exporter mon rapport",
++        "note": "Rien n'est envoyé : vous choisissez à qui transmettre le fichier.",
++        "preview": 0,
++    }
++    assert out["urls"] == ["/api/report", "/api/report"]
++    assert out["previews"] == 1
++    assert out["dates"] == ["Non renseignée", "01/02/2026 à 03:04"]
++    assert out["track"] == "Parcours LLM"
++    assert out["cells"] == ["<b>Add</b>", "A", "En cours", "1 sur 4", "1 indice", "2 remises à zéro"]
++    assert out["buttons"] == ["Exporter en HTML", "Exporter en CSV"]
++    assert out["empty"] == 0
++
++
++def test_boutons_inactifs_pendant_l_export_puis_enregistrement(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        """
++let release; const saved = []; const urls = [];
++const fetchImpl = async (u) => { urls.push(u); if (u.includes("export")) await new Promise((r) => { release = r; }); return ok(u); };
++renderReportFoot(main, { fetchImpl, saveImpl: (b, n) => saved.push([b, n]) });
++await click($(".report-open"));
++const state = () => $$("button[data-format]").map((b) => b.getAttribute("aria-disabled"));
++await click($$("button[data-format]")[1]);
++const during = state();
++await click($$("button[data-format]")[0]);
++release(); await tick(); await tick();
++console.log(JSON.stringify({ during, after: state(), saved, urls, alerts: $$('[role="alert"]').length }));
++""",
++    )
++    assert out["during"] == ["true", "true"]
++    assert out["after"] == [None, None]
++    assert out["urls"] == ["/api/report", "/api/report/export?format=csv"]
++    assert out["saved"] == [["contenu:/api/report/export?format=csv", "r.csv"]]
++    assert out["alerts"] == 0
++
++
++@pytest.mark.parametrize(
++    ("failure", "cause"),
++    [
++        ('return { ok: false, status: 500, json: async () => ({ reason_text: "Fichier illisible. Vérifiez-le." }) };', "Fichier illisible. Vérifiez-le"),
++        ('return { ok: false, status: 502, json: async () => { throw new Error("html"); } };', "erreur 502 du serveur local"),
++        ('throw new TypeError("Failed to fetch");', "le serveur local ne répond pas"),
++        ('return { ok: true, blob: async () => "x", boom: true };', "disque plein"),
++    ],
++)
++def test_echec_puis_reessayer_le_meme_format(tmp_path: Path, failure: str, cause: str) -> None:
++    out = _js(
++        tmp_path,
++        f"""
++let broken = true; const urls = [];
++const fetchImpl = async (u) => {{ urls.push(u); if (u.includes("export") && broken) {{ {failure} }} return ok(u); }};
++renderReportFoot(main, {{ fetchImpl, saveImpl: () => {{ if (broken) throw new Error("disque plein."); }} }});
++await click($(".report-open"));
++await click($$("button[data-format]")[1]);
++const card = $('[role="alert"]');
++const seen = {{ cls: card.className, text: card.querySelector("p").textContent, retry: card.querySelector("button").textContent, buttons: $$("button[data-format]").map((b) => b.getAttribute("aria-disabled")) }};
++broken = false;
++await click(card.querySelector("button"));
++console.log(JSON.stringify({{ seen, urls: urls.slice(1), alerts: $$('[role="alert"]').length }}));
++""",
++    )
++    assert out["seen"] == {
++        "cls": "notice-card notice-error",
++        "text": f"Le fichier n'a pas pu être enregistré : {cause}.",
++        "retry": "Réessayer",
++        "buttons": [None, None],
++    }
++    assert out["urls"] == ["/api/report/export?format=csv"] * 2
++    assert out["alerts"] == 0
++
++
++@pytest.mark.parametrize("reopen", ["pendant", "avant"])
++def test_rouvrir_l_apercu_ne_perd_pas_l_export_en_cours(tmp_path: Path, reopen: str) -> None:
++    """Relecture demandée pendant l'export, ou déjà partie quand il commence."""
++    out = _js(
++        tmp_path,
++        f"""
++const reopen = {json.dumps(reopen)};
++let failExport; let releaseLoad = () => {{}}; let hold = false;
++const fetchImpl = async (u) => {{
++  if (u.includes("export")) await new Promise((_, reject) => {{ failExport = reject; }});
++  else if (hold) await new Promise((r) => {{ releaseLoad = r; }});
++  return ok(u);
++}};
++renderReportFoot(main, {{ fetchImpl, saveImpl: () => {{}} }});
++await click($(".report-open"));
++hold = reopen === "avant";
++if (hold) await click($(".report-open"));
++await click($$("button[data-format]")[1]);
++if (!hold) await click($(".report-open"));
++releaseLoad(); await tick(); await tick();
++const during = $$("button[data-format]").map((b) => b.getAttribute("aria-disabled"));
++failExport(new Error("arrêt")); await tick(); await tick();
++const alerts = $$('[role="alert"]').map((c) => c.querySelector("p").textContent);
++if (alerts.length) await click($('[role="alert"]').querySelector("button"));
++const focused = document.activeElement.getAttribute("data-format");
++console.log(JSON.stringify({{ during, alerts, focused }}));
++""",
++    )
++    assert out["during"] == ["true", "true"]
++    assert out["alerts"] == ["Le fichier n'a pas pu être enregistré : le serveur local ne répond pas."]
++    assert out["focused"] == "csv"  # « Réessayer » disparaît au succès : focus au bouton du format
++
++
++def test_enregistrement_par_lien_download(tmp_path: Path) -> None:
++    out = _js(
++        tmp_path,
++        """
++const seen = [];
++URL.createObjectURL = (b) => "blob:" + b;
++URL.revokeObjectURL = (u) => seen.push(["revoke", u]);
++globalThis.setTimeout = (fn) => fn();
++const create = document.createElement.bind(document);
++document.createElement = (tag) => {
++  const node = create(tag);
++  if (tag === "a") node.addEventListener("click", () => seen.push(["click", node.getAttribute("href"), node.getAttribute("download"), node.isConnected]));
++  return node;
++};
++saveBlob("x", "r.csv");
++console.log(JSON.stringify({ seen, links: $$("a").length }));
++""",
++    )
++    assert out == {"seen": [["click", "blob:x", "r.csv", True], ["revoke", "blob:x"]], "links": 0}

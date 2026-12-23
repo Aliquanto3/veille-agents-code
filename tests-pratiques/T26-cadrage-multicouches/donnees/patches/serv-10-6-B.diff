@@ -1,0 +1,1502 @@
+diff --git a/.gitignore b/.gitignore
+index a5d73a5..d93e198 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -21,6 +21,7 @@ __pycache__/
+ /data/train/*/train.jsonl
+ /runs/**/checkpoints/
+ /runs/**/adaptateur/
++/runs/**/fusionne/
+ outputs/
+ *.gguf
+ *.safetensors
+diff --git a/pyproject.toml b/pyproject.toml
+index 589e762..1d2be1c 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -34,6 +34,8 @@ train = [
+     "peft==0.21.2",
+     "bitsandbytes==0.50.2",
+     "accelerate==1.15.0",
++    # AD-28 : `gguf-py` du tag llama.cpp épinglé (`[tool.uv.sources]`).
++    "gguf",
+ ]
+ app = ["pywebview==6.2.1", "pyinstaller==6.22.3"]
+ 
+@@ -66,6 +68,7 @@ explicit = true
+ 
+ [tool.uv.sources]
+ torch = { index = "pytorch-cu130" }
++gguf = { path = "vendor/llama.cpp/b11429/src/gguf-py" }
+ 
+ [tool.ruff]
+ line-length = 100
+diff --git a/src/slmsp/cli/eval.py b/src/slmsp/cli/eval.py
+index de9c6c9..e730bf8 100644
+--- a/src/slmsp/cli/eval.py
++++ b/src/slmsp/cli/eval.py
+@@ -8,7 +8,7 @@
+         [--mode-juge batch|direct]
+     slmsp eval run --phase generation --reprendre RUN_ID [--racine DIR]
+     slmsp eval run --phase notation --depuis RUN_ID [--mode-juge batch|direct] [--racine DIR]
+-    slmsp eval sonde-outils --modele base:<slug> [--jeu calibrage] [--items RD-001,RD-002]
++    slmsp eval sonde-outils --modele base:<slug>|ft:<id> [--jeu calibrage] [--items RD-001,RD-002]
+         [--variante cpu|cuda] [--racine DIR]
+ 
+ `--verifier-seulement` n'écrit rien et sort en 0 sans erreur bloquante (les écarts de
+@@ -414,7 +414,7 @@ def executer_sonde(args: argparse.Namespace) -> int:
+     from slmsp.evaluation.sonde_outils import sonder
+ 
+     if args.modele is None:
+-        return _usage_sonde("--modele base:<slug> requis")
++        return _usage_sonde("--modele base:<slug> ou ft:<export_run_id> requis")
+     racine = Path(args.racine) if args.racine is not None else None
+     try:
+         rapport = sonder(
+@@ -510,7 +510,7 @@ def enregistrer(sous_parseurs: argparse._SubParsersAction) -> None:
+             "natif, puis json-generique si natif échoue, et recommande un protocole."
+         ),
+     )
+-    sonde.add_argument("--modele", help="candidat sondé : base:<slug>")
++    sonde.add_argument("--modele", help="modèle sondé : base:<slug> ou ft:<export_run_id>")
+     sonde.add_argument("--jeu", default="calibrage", help="version du jeu (défaut : calibrage)")
+     sonde.add_argument("--items", help="items RD séparés par des virgules (défaut : RD-001,RD-002)")
+     sonde.add_argument(
+diff --git a/src/slmsp/cli/export.py b/src/slmsp/cli/export.py
+new file mode 100644
+index 0000000..14c5968
+--- /dev/null
++++ b/src/slmsp/cli/export.py
+@@ -0,0 +1,68 @@
++"""Sous-commande `slmsp export` (story 10.6).
++
++    slmsp export --depuis <train_run_id> [--racine DIR]
++
++Exporte le Run (`train.export`), résout `ft:<export_run_id>` en `f16` et `q4_k_m`, puis
++sonde l'appel d'outil (RD-001, Q4_K_M, variante `cpu`, protocole du TOML du modèle). Code 0
++si l'export est complet et la sonde valide ; 1 si la sonde échoue (l'export reste complet).
++"""
++
++from __future__ import annotations
++
++import argparse
++import sys
++from pathlib import Path
++
++from slmsp.core.erreurs import CodeSortie
++
++ITEM_SONDE = "RD-001"
++
++
++def executer(args: argparse.Namespace) -> int:
++    from slmsp.evaluation import assemblage
++    from slmsp.evaluation.modele_ref import QUANTIFICATIONS, resoudre
++    from slmsp.evaluation.sonde_outils import sonder
++    from slmsp.train import export
++
++    racine = Path(args.racine) if args.racine is not None else None
++    run = export.executer(args.depuis, racine=racine)
++    reference = f"ft:{run.run_id}"
++    try:
++        modeles = {q: resoudre(reference, q, racine=racine) for q in QUANTIFICATIONS}
++        protocole = modeles["q4_k_m"].config.protocole_outils
++        rapport = sonder(
++            reference,
++            items=[ITEM_SONDE],
++            variante="cpu",
++            protocoles=(protocole,),
++            racine=racine,
++            fabrique=assemblage.ouvrir_harnais,
++        )
++    except Exception as exc:  # l'export est déjà complet : signaler sans le défaire
++        print(
++            f"slmsp : export : {reference} complet, mais sonde d'outil impossible : "
++            f"{type(exc).__name__} : {exc}",
++            file=sys.stderr,
++        )
++        return int(CodeSortie.ERREUR)
++    if not rapport.valide or rapport.statut != "complet":
++        print(
++            f"slmsp : export : {reference} complet, mais sonde d'outil en échec "
++            f"(protocole {protocole}, run {rapport.run.run_id}) : "
++            f"{rapport.motif or rapport.statut}",
++            file=sys.stderr,
++        )
++        return int(CodeSortie.ERREUR)
++    print(f"Sonde d'outil valide ({protocole}, run {rapport.run.run_id}) : {reference}")
++    return int(CodeSortie.SUCCES)
++
++
++def enregistrer(sous_parseurs: argparse._SubParsersAction) -> None:
++    parseur = sous_parseurs.add_parser(
++        "export",
++        help="export GGUF des adaptateurs",
++        description="Fusionne l'adaptateur d'un Run, produit les GGUF F16 et Q4_K_M et les sonde.",
++    )
++    parseur.add_argument("--depuis", required=True, help="run_id du Run d'entraînement complet")
++    parseur.add_argument("--racine", help="racine du dépôt (défaut : racine du projet)")
++    parseur.set_defaults(func=executer)
+diff --git a/src/slmsp/core/artefacts.py b/src/slmsp/core/artefacts.py
+index aec1a94..ba5ae67 100644
+--- a/src/slmsp/core/artefacts.py
++++ b/src/slmsp/core/artefacts.py
+@@ -14,7 +14,8 @@ Un fichier JSONL n'a qu'un seul écrivain à la fois : aucun verrou entre proces
+ Lecteur contrôlé (AD-24, D-nuit-A2-18). `data` et `train` ne lisent des fichiers que par
+ `lire`, `lire_texte` ou `ouvrir_sqlite_lecture`, qui résolvent le chemin (liens et `..`)
+ puis appliquent un refus explicite (`eval/`, `runs/eval/`, `runs/eval-*`, cache des
+-verdicts) et enfin la liste d'accès du lecteur. Les bases de comparaison sont résolues
++verdicts) et enfin la liste d'accès du lecteur (sous `runs/`, `train` ne lit que
++`runs/train/<run_id>/adaptateur/**`). Les bases de comparaison sont résolues
+ elles aussi (jonctions, liens). La comparaison des chemins ignore la casse sous Windows.
+ """
+ 
+@@ -474,6 +475,12 @@ def _premier_niveau_runs(chemin: Path, racine: Path) -> str | None:
+     return _cle(chemin).relative_to(_cle(runs)).parts[0]
+ 
+ 
++def _adaptateur_de_run(chemin: Path, racine: Path) -> bool:
++    """`runs/train/<run_id>/adaptateur/**` : seule partie de `runs/` lisible par `train`."""
++    parties = _cle(chemin).relative_to(_cle((racine / "runs").resolve())).parts
++    return len(parties) >= 3 and parties[2] == os.path.normcase("adaptateur")
++
++
+ def chemin_autorise(chemin: str | Path, lecteur: str, *, racine: str | Path | None = None) -> Path:
+     """Chemin résolu de `chemin` s'il est lisible par `lecteur` (AD-24).
+ 
+@@ -523,6 +530,7 @@ def chemin_autorise(chemin: str | Path, lecteur: str, *, racine: str | Path | No
+             or _sous(resolu, dossier_modeles().resolve())
+             or _egal(resolu, journal)
+             or _egal(resolu, (var / NOM_JOURNAL_LOCAL).resolve())
++            or (niveau_runs == "train" and _adaptateur_de_run(resolu, racine))
+         )
+     if not autorise:
+         raise refuser("hors de la liste d'accès")
+diff --git a/src/slmsp/evaluation/sonde_outils.py b/src/slmsp/evaluation/sonde_outils.py
+index 857f67f..c4f9aa3 100644
+--- a/src/slmsp/evaluation/sonde_outils.py
++++ b/src/slmsp/evaluation/sonde_outils.py
+@@ -1,6 +1,6 @@
+ """Sonde de tool calling par modèle (H-TOOLS, story 8.2) : run `eval-sonde`.
+ 
+-`sonder("base:<slug>")` passe les items RD-001 et RD-002 du calibrage (R-001 et R-002 de
++`sonder("base:<slug>")` (ou `"ft:<id>"`) passe les items RD-001 et RD-002 du calibrage (R-001/002 de
+ H-TOOLS) par le Harnais d'évaluation de la phase génération (`generation.generer_item`,
+ Bac à sable sur les cassettes, `ModeFixe` connecté, profil réseau `aucun`, décodage de la
+ section `[generation]` de `config/evaluation.toml`), d'abord avec le protocole d'outils
+@@ -219,11 +219,12 @@ def _nouveau_run(
+     variante: str,
+     racine: Path,
+     reglages: cfg.ConfigGeneration,
++    protocoles: Sequence[str],
+ ) -> Run:
+     config = {
+         "phase": "sonde-outils",
+         "critere": CRITERE,
+-        "protocoles": list(PROTOCOLES),
++        "protocoles": list(protocoles),
+         "protocole_toml": modele.config.protocole_outils,
+         "options_llm": reglages.options_llm(),
+         "items": [item.id for item in selection],
+@@ -258,20 +259,28 @@ def sonder(
+     fabrique: Fabrique = ouvrir_harnais,
+     rapporter: Rapporteur | None = None,
+     config: cfg.ConfigEvaluation | None = None,
++    protocoles: Sequence[str] = PROTOCOLES,
+ ) -> RapportSonde:
+-    """Sonde le tool calling de `modele_ref` (`base:<slug>`) : voir le module.
++    """Sonde le tool calling de `modele_ref` (`base:<slug>` ou `ft:<id>`) : voir le module.
++
++    `protocoles` : passes à tenter, dans l'ordre (arrêt au premier valide).
+ 
+     `config` : réglages de `config/evaluation.toml` (défaut : lus dans le projet).
+-    Lève `ValueError` (usage : référence, variante, item inconnu ou hors RD) avant tout
++    Lève `ValueError` (usage : référence, variante, protocole, item inconnu ou hors RD) avant tout
+     run, `ManifesteInvalide` (jeu gelé altéré), `ConfigurationInvalide` (modèle,
+     `evaluation.toml`), `RessourceOccupee` (GPU).
+     """
+     base = _racine(racine)
+     if variante not in VARIANTES:
+         raise ValueError(f"variante inconnue : {variante!r} (attendu : {', '.join(VARIANTES)})")
+-    if not isinstance(modele_ref, str) or not modele_ref.startswith("base:"):
++    if not isinstance(modele_ref, str) or not modele_ref.startswith(("base:", "ft:")):
++        raise ValueError(
++            f"référence de modèle invalide : {modele_ref!r} "
++            "(la sonde porte sur base:<slug> ou ft:<export_run_id>)"
++        )
++    if not protocoles or any(p not in PROTOCOLES for p in protocoles):
+         raise ValueError(
+-            f"référence de modèle invalide : {modele_ref!r} (la sonde porte sur base:<slug>)"
++            f"protocole(s) invalide(s) : {list(protocoles)!r} (attendu : {', '.join(PROTOCOLES)})"
+         )
+     _verifier_jeu(jeu, base)
+     reglages = (config if config is not None else cfg.charger_evaluation()).generation
+@@ -284,12 +293,19 @@ def sonder(
+             pile.enter_context(verrou_gpu(commande=f"slmsp eval sonde-outils {modele.ref} (cuda)"))
+         rapport: RapportSonde | None = None
+         try:
+-            for protocole in PROTOCOLES:
++            for protocole in protocoles:
+                 with fabrique(_avec_protocole(modele, protocole), variante, base) as harnais:
+                     if rapport is None:
+                         rapport = RapportSonde(
+                             run=_nouveau_run(
+-                                harnais, jeu_lu, selection, modele, variante, base, reglages
++                                harnais,
++                                jeu_lu,
++                                selection,
++                                modele,
++                                variante,
++                                base,
++                                reglages,
++                                protocoles,
+                             )
+                         )
+                     bilan = BilanProtocole(
+@@ -309,7 +325,7 @@ def sonder(
+                     rapport.connexions_bloquees.extend(bloquees)
+                 if bilan.valide:
+                     break
+-            if rapport is None:  # PROTOCOLES n'est jamais vide
++            if rapport is None:  # `protocoles` n'est jamais vide
+                 raise RuntimeError("sonde sans passe")
+             _conclure(rapport, modele, jeu_lu, selection)
+         except BaseException as exc:
+diff --git a/src/slmsp/fetch/verifications.py b/src/slmsp/fetch/verifications.py
+index 3bd431e..2b8ff5b 100644
+--- a/src/slmsp/fetch/verifications.py
++++ b/src/slmsp/fetch/verifications.py
+@@ -17,7 +17,7 @@ Un modèle sans poids HF (`fichiers = []`) ou d'embedding a les quatre premiers
+ `sans-objet`. Un modèle écarté l'est avec son motif ; rien n'est réécrit dans la
+ configuration versionnée : la vérification signale, la story inscrit.
+ 
+-Les métadonnées GGUF sont lues à la main (`lire_metadonnees_gguf`), sans le paquet `gguf`.
++Les métadonnées GGUF sont lues par `inference.gguf.lire_metadonnees_gguf`, sans le paquet `gguf`.
+ """
+ 
+ from __future__ import annotations
+@@ -25,15 +25,19 @@ from __future__ import annotations
+ import hashlib
+ import json
+ import os
+-import struct
+ from collections import Counter
+ from collections.abc import Callable, Iterable
+ from dataclasses import asdict, dataclass, field
+ from pathlib import Path
+-from typing import Any, BinaryIO, Final, Literal
++from typing import Any, Final, Literal
+ 
+ from slmsp.core.erreurs import SlmspError
+ from slmsp.core.schemas.config_modele import ConfigModele
++from slmsp.inference.gguf import (
++    CLE_TEMPLATE_GGUF,
++    GgufInvalide,
++    lire_metadonnees_gguf,
++)
+ 
+ CANDIDATS: tuple[str, ...] = (
+     "granite-4.0-1b",
+@@ -49,7 +53,6 @@ CONTROLES: Final = ("dense", "fp8", "vision", "chat_template", "serveur")
+ Statut = Literal["ok", "echec", "sans-objet"]
+ 
+ NOM_TEMPLATE: Final = "chat_template.jinja"
+-CLE_TEMPLATE_GGUF: Final = "tokenizer.chat_template"
+ COUCHES_DENSES: Final = frozenset({"attention", "full_attention", "sliding_attention"})
+ """Types de couche admis par le contrôle `dense` (liste fermée : `linear_attention`,
+ `mamba`… désignent une variante hybride)."""
+@@ -81,107 +84,6 @@ def ecartes(controles: Iterable[Controle]) -> dict[str, list[str]]:
+     return motifs
+ 
+ 
+-# --- Lecteur GGUF ----------------------------------------------------------------------------
+-
+-
+-class GgufInvalide(SlmspError):
+-    """En-tête GGUF illisible (magie, version, type de valeur ou longueur hors bornes)."""
+-
+-
+-MAGIE_GGUF: Final = b"GGUF"
+-VERSIONS_GGUF: Final = (2, 3)
+-TAILLE_MAX_CHAINE: Final = 1 << 30
+-
+-_SCALAIRES: Final[dict[int, str]] = {
+-    0: "<B",  # uint8
+-    1: "<b",  # int8
+-    2: "<H",  # uint16
+-    3: "<h",  # int16
+-    4: "<I",  # uint32
+-    5: "<i",  # int32
+-    6: "<f",  # float32
+-    7: "<?",  # bool
+-    10: "<Q",  # uint64
+-    11: "<q",  # int64
+-    12: "<d",  # float64
+-}
+-_CHAINE: Final = 8
+-_TABLEAU: Final = 9
+-
+-
+-def _lire(flux: BinaryIO, n: int) -> bytes:
+-    donnees = flux.read(n)
+-    if len(donnees) != n:
+-        raise GgufInvalide(f"fin de fichier inattendue ({len(donnees)} octets sur {n})")
+-    return donnees
+-
+-
+-def _entier(flux: BinaryIO, format_: str) -> int:
+-    return int(struct.unpack(format_, _lire(flux, struct.calcsize(format_)))[0])
+-
+-
+-def _longueur_chaine(flux: BinaryIO) -> int:
+-    n = _entier(flux, "<Q")
+-    if n > TAILLE_MAX_CHAINE:
+-        raise GgufInvalide(f"chaîne de {n} octets : hors bornes")
+-    return n
+-
+-
+-def _chaine(flux: BinaryIO) -> str:
+-    return _lire(flux, _longueur_chaine(flux)).decode("utf-8", errors="replace")
+-
+-
+-def _valeur(flux: BinaryIO, type_: int, garder: bool) -> Any:
+-    """Lit (ou saute, si `garder` est faux) une valeur de type `type_`."""
+-    if type_ in _SCALAIRES:
+-        format_ = _SCALAIRES[type_]
+-        donnees = _lire(flux, struct.calcsize(format_))
+-        return struct.unpack(format_, donnees)[0] if garder else None
+-    if type_ == _CHAINE:
+-        if garder:
+-            return _chaine(flux)
+-        flux.seek(_longueur_chaine(flux), os.SEEK_CUR)
+-        return None
+-    if type_ == _TABLEAU:
+-        type_elements = _entier(flux, "<I")
+-        n = _entier(flux, "<Q")
+-        if not garder and type_elements in _SCALAIRES:
+-            flux.seek(n * struct.calcsize(_SCALAIRES[type_elements]), os.SEEK_CUR)
+-            return None
+-        elements = [_valeur(flux, type_elements, garder) for _ in range(n)]
+-        return elements if garder else None
+-    raise GgufInvalide(f"type de valeur GGUF inconnu : {type_}")
+-
+-
+-def lire_metadonnees_gguf(chemin: str | os.PathLike[str], cles: Iterable[str]) -> dict[str, Any]:
+-    """Valeurs des clés `cles` de l'en-tête GGUF (v2 ou v3) de `chemin`.
+-
+-    Les autres valeurs, tableaux compris, sont sautées ; la lecture s'arrête dès que toutes
+-    les clés demandées sont lues. Une clé absente du fichier est absente du résultat.
+-    Lève `GgufInvalide` si l'en-tête est illisible.
+-    """
+-    voulues = set(cles)
+-    trouvees: dict[str, Any] = {}
+-    with open(chemin, "rb", buffering=1 << 20) as flux:
+-        if _lire(flux, 4) != MAGIE_GGUF:
+-            raise GgufInvalide(f"{chemin} : magie GGUF absente")
+-        version = _entier(flux, "<I")
+-        if version not in VERSIONS_GGUF:
+-            raise GgufInvalide(f"{chemin} : version GGUF {version} non prise en charge")
+-        _entier(flux, "<Q")  # nombre de tenseurs
+-        n_kv = _entier(flux, "<Q")
+-        for _ in range(n_kv):
+-            if not voulues - trouvees.keys():
+-                break
+-            cle = _chaine(flux)
+-            type_ = _entier(flux, "<I")
+-            garder = cle in voulues
+-            valeur = _valeur(flux, type_, garder)
+-            if garder:
+-                trouvees[cle] = valeur
+-    return trouvees
+-
+-
+ # --- Configuration HF -----------------------------------------------------------------------
+ 
+ 
+diff --git a/src/slmsp/inference/gguf.py b/src/slmsp/inference/gguf.py
+new file mode 100644
+index 0000000..7499321
+--- /dev/null
++++ b/src/slmsp/inference/gguf.py
+@@ -0,0 +1,113 @@
++"""Lecture des métadonnées d'en-tête GGUF, sans le paquet `gguf`.
++
++Partagé par `fetch.verifications` (story 8.1) et `train.export` (story 10.6).
++"""
++
++from __future__ import annotations
++
++import os
++import struct
++from collections.abc import Iterable
++from typing import Any, BinaryIO, Final
++
++from slmsp.core.erreurs import SlmspError
++
++CLE_TEMPLATE_GGUF: Final = "tokenizer.chat_template"
++
++
++class GgufInvalide(SlmspError):
++    """En-tête GGUF illisible (magie, version, type de valeur ou longueur hors bornes)."""
++
++
++MAGIE_GGUF: Final = b"GGUF"
++VERSIONS_GGUF: Final = (2, 3)
++TAILLE_MAX_CHAINE: Final = 1 << 30
++
++_SCALAIRES: Final[dict[int, str]] = {
++    0: "<B",  # uint8
++    1: "<b",  # int8
++    2: "<H",  # uint16
++    3: "<h",  # int16
++    4: "<I",  # uint32
++    5: "<i",  # int32
++    6: "<f",  # float32
++    7: "<?",  # bool
++    10: "<Q",  # uint64
++    11: "<q",  # int64
++    12: "<d",  # float64
++}
++_CHAINE: Final = 8
++_TABLEAU: Final = 9
++
++
++def _lire(flux: BinaryIO, n: int) -> bytes:
++    donnees = flux.read(n)
++    if len(donnees) != n:
++        raise GgufInvalide(f"fin de fichier inattendue ({len(donnees)} octets sur {n})")
++    return donnees
++
++
++def _entier(flux: BinaryIO, format_: str) -> int:
++    return int(struct.unpack(format_, _lire(flux, struct.calcsize(format_)))[0])
++
++
++def _longueur_chaine(flux: BinaryIO) -> int:
++    n = _entier(flux, "<Q")
++    if n > TAILLE_MAX_CHAINE:
++        raise GgufInvalide(f"chaîne de {n} octets : hors bornes")
++    return n
++
++
++def _chaine(flux: BinaryIO) -> str:
++    return _lire(flux, _longueur_chaine(flux)).decode("utf-8", errors="replace")
++
++
++def _valeur(flux: BinaryIO, type_: int, garder: bool) -> Any:
++    """Lit (ou saute, si `garder` est faux) une valeur de type `type_`."""
++    if type_ in _SCALAIRES:
++        format_ = _SCALAIRES[type_]
++        donnees = _lire(flux, struct.calcsize(format_))
++        return struct.unpack(format_, donnees)[0] if garder else None
++    if type_ == _CHAINE:
++        if garder:
++            return _chaine(flux)
++        flux.seek(_longueur_chaine(flux), os.SEEK_CUR)
++        return None
++    if type_ == _TABLEAU:
++        type_elements = _entier(flux, "<I")
++        n = _entier(flux, "<Q")
++        if not garder and type_elements in _SCALAIRES:
++            flux.seek(n * struct.calcsize(_SCALAIRES[type_elements]), os.SEEK_CUR)
++            return None
++        elements = [_valeur(flux, type_elements, garder) for _ in range(n)]
++        return elements if garder else None
++    raise GgufInvalide(f"type de valeur GGUF inconnu : {type_}")
++
++
++def lire_metadonnees_gguf(chemin: str | os.PathLike[str], cles: Iterable[str]) -> dict[str, Any]:
++    """Valeurs des clés `cles` de l'en-tête GGUF (v2 ou v3) de `chemin`.
++
++    Les autres valeurs, tableaux compris, sont sautées ; la lecture s'arrête dès que toutes
++    les clés demandées sont lues. Une clé absente du fichier est absente du résultat.
++    Lève `GgufInvalide` si l'en-tête est illisible.
++    """
++    voulues = set(cles)
++    trouvees: dict[str, Any] = {}
++    with open(chemin, "rb", buffering=1 << 20) as flux:
++        if _lire(flux, 4) != MAGIE_GGUF:
++            raise GgufInvalide(f"{chemin} : magie GGUF absente")
++        version = _entier(flux, "<I")
++        if version not in VERSIONS_GGUF:
++            raise GgufInvalide(f"{chemin} : version GGUF {version} non prise en charge")
++        _entier(flux, "<Q")  # nombre de tenseurs
++        n_kv = _entier(flux, "<Q")
++        for _ in range(n_kv):
++            if not voulues - trouvees.keys():
++                break
++            cle = _chaine(flux)
++            type_ = _entier(flux, "<I")
++            garder = cle in voulues
++            valeur = _valeur(flux, type_, garder)
++            if garder:
++                trouvees[cle] = valeur
++    return trouvees
+diff --git a/src/slmsp/train/export.py b/src/slmsp/train/export.py
+new file mode 100644
+index 0000000..a3a65ab
+--- /dev/null
++++ b/src/slmsp/train/export.py
+@@ -0,0 +1,224 @@
++"""Export d'un Run d'entraînement en GGUF F16 et Q4_K_M (story 10.6, AD-19, AD-27).
++
++`executer(train_run_id)` enchaîne :
++
++1. contrôles sans écriture : run `train` complet, adaptateur, poids de base, révision, chat
++   template, outils llama.cpp du tag, espace disque ;
++2. sous `gpu.lock` : run `runs/export/<run_id>/`, fusion de l'adaptateur dans la base bf16
++   (sur CPU), modèle fusionné et fichiers du tokenizer sous `fusionne/` ;
++3. verrou rendu : GGUF F16 puis Q4_K_M par `inference.serveur`, chat template de chaque GGUF
++   contrôlé.
++
++Un échec termine le run en `partiel-erreur` (Ctrl+C : `interrompu`) et laisse les fichiers en
++place : une relance crée un nouveau run.
++"""
++
++from __future__ import annotations
++
++import gc
++import hashlib
++import math
++from collections.abc import Callable
++from dataclasses import dataclass
++from fnmatch import fnmatchcase
++from pathlib import Path
++from typing import Final
++
++from slmsp.core.artefacts import (
++    Run,
++    chemin_autorise,
++    lire,
++    nouveau_run,
++    ouvrir_run,
++    verifier_espace,
++)
++from slmsp.core.config import appliquer_environnement_impose, racine_projet
++from slmsp.core.erreurs import ConfigurationInvalide, SlmspError
++from slmsp.core.var import verrou_gpu
++from slmsp.inference import serveur
++from slmsp.inference.gguf import CLE_TEMPLATE_GGUF, lire_metadonnees_gguf
++from slmsp.train import chargement, environnement
++from slmsp.train import run as module_run
++
++TYPE_RUN: Final = "export"
++DOSSIER_FUSIONNE: Final = "fusionne"
++NOM_F16: Final = "modele-f16.gguf"
++NOM_Q4: Final = "modele-q4_k_m.gguf"
++TYPE_F16: Final = "f16"
++TYPE_Q4: Final = "Q4_K_M"
++FACTEUR_ESPACE: Final = 2.5
++"""Écriture prévue : ce multiple de la taille des `*.safetensors` de base."""
++FICHIERS_TOKENIZER: Final = (
++    "tokenizer*",
++    "special_tokens_map.json",
++    "added_tokens.json",
++    "vocab.*",
++    "merges.txt",
++    "chat_template.*",
++    "tekken.json",
++    "*.model",
++    "*.tiktoken",
++)
++
++
++class TemplateNonConforme(SlmspError):
++    """Le chat template embarqué dans un GGUF n'est pas celui de l'entraînement."""
++
++
++@dataclass(frozen=True)
++class _Source:
++    """Ce que les contrôles ont établi sur le Run d'entraînement à exporter."""
++
++    slug: str
++    revision: str
++    methode: str
++    adaptateur: Path
++    poids: Path
++    template_sha256: str
++
++
++def _controler(train_run_id: str, racine: Path) -> _Source:
++    run = ouvrir_run(train_run_id, racine=racine)
++    refus = f"export --depuis {train_run_id} :"
++    if run.type != module_run.TYPE_RUN:
++        raise ConfigurationInvalide(f"{refus} run de type {run.type}, pas train")
++    statut = run.statut_courant()
++    if statut != "complet":
++        raise ConfigurationInvalide(f"{refus} run {statut}, pas complet")
++    try:
++        config = run.manifeste.config
++        slug = str(config["modele"]["slug"])
++        revision = config["modele"]["revision"]
++        methode = str(config["toml"]["methode"])
++        template = str(config["invariants"]["chat_template_sha256"])
++    except (KeyError, TypeError) as exc:
++        raise ConfigurationInvalide(f"{refus} configuration du run incomplète ({exc})") from None
++    adaptateur = chemin_autorise(
++        run.dossier / module_run.DOSSIER_ADAPTATEUR, "train", racine=racine
++    )
++    manquants = [n for n in module_run.FICHIERS_ADAPTATEUR if not (adaptateur / n).is_file()]
++    if manquants:
++        raise ConfigurationInvalide(f"{refus} adaptateur incomplet ({', '.join(manquants)})")
++    poids = environnement.dossier_poids(slug, racine=racine)
++    actuelle = serveur.charger_config_modele(slug).revision
++    if actuelle != revision:
++        raise ConfigurationInvalide(
++            f"{refus} révision de {slug} différente ({actuelle!r}, {revision!r} à l'entraînement)"
++        )
++    return _Source(slug, revision, methode, adaptateur, poids, template)
++
++
++def _controler_outils(poids: Path) -> str:
++    """Construit les deux commandes (fichiers et SHA du tag vérifiés) et renvoie le tag."""
++    config = serveur.charger_config_llamacpp()
++    serveur.commande_conversion(poids, NOM_F16, type_sortie=TYPE_F16, config=config)
++    serveur.commande_quantification(NOM_F16, NOM_Q4, TYPE_Q4, config=config)
++    return config.tag
++
++
++def _fusionner(pile: environnement.Pile, source: _Source, run: Run, racine: Path) -> None:
++    """Base bf16 sans quantification, adaptateur fusionné, tokenizer copié octet pour octet.
++
++    Aucun `low_cpu_mem_usage` côté PEFT : pour PiSSA, PEFT refait la SVD et reconstitue
++    le résiduel sur la base d'origine.
++    """
++    base = pile.transformers.AutoModelForCausalLM.from_pretrained(
++        str(source.poids),
++        dtype=pile.torch.bfloat16,
++        low_cpu_mem_usage=True,
++        local_files_only=True,
++    )
++    modele = pile.peft.PeftModel.from_pretrained(base, str(source.adaptateur))
++    fusionne = modele.merge_and_unload(safe_merge=True)
++    fusionne.save_pretrained(str(run.dossier / DOSSIER_FUSIONNE))
++    for fichier in sorted(source.poids.iterdir()):
++        if fichier.is_file() and any(fnmatchcase(fichier.name, m) for m in FICHIERS_TOKENIZER):
++            run.ecrire(f"{DOSSIER_FUSIONNE}/{fichier.name}", lire(fichier, "train", racine=racine))
++
++
++def _controler_template(gguf: Path, attendu: str) -> None:
++    texte = lire_metadonnees_gguf(gguf, [CLE_TEMPLATE_GGUF]).get(CLE_TEMPLATE_GGUF)
++    if not isinstance(texte, str):
++        raise TemplateNonConforme(f"{gguf.name} : chat template absent du GGUF")
++    obtenu = hashlib.sha256(texte.encode("utf-8")).hexdigest()
++    if obtenu != attendu:
++        raise TemplateNonConforme(
++            f"{gguf.name} : chat template différent de celui de l'entraînement "
++            f"({obtenu}, attendu {attendu})"
++        )
++
++
++def executer(
++    train_run_id: str,
++    *,
++    racine: str | Path | None = None,
++    pile: environnement.Pile | None = None,
++    sortie: Callable[[str], None] = print,
++) -> Run:
++    """Exporte le Run `train_run_id` ; renvoie le run `export` complet.
++
++    Refus sans créer de run : `ManifesteInvalide` (run introuvable), `ConfigurationInvalide`,
++    `EspaceInsuffisant`, `RessourceOccupee`. `pile` sert aux tests.
++    """
++    appliquer_environnement_impose()
++    racine = (Path(racine) if racine is not None else racine_projet()).resolve()
++    source = _controler(train_run_id, racine)
++    if pile is None:
++        try:
++            pile = environnement.charger_pile()
++        except (ImportError, OSError) as exc:
++            raise ConfigurationInvalide(
++                f"pile d'entraînement indisponible ({type(exc).__name__} : {exc}) ; "
++                "installer l'extra : uv sync --extra train"
++            ) from None
++    tokenizer = module_run._charger_tokenizer(pile, source.poids)
++    if chargement.sha_chat_template(tokenizer) != source.template_sha256:
++        raise ConfigurationInvalide(
++            f"export --depuis {train_run_id} : le chat template du tokenizer diffère de "
++            "celui de l'entraînement"
++        )
++    tag = _controler_outils(source.poids)
++    taille = sum(f.stat().st_size for f in source.poids.glob("*.safetensors"))
++    verifier_espace(racine / "runs" / TYPE_RUN, math.ceil(FACTEUR_ESPACE * taille))
++
++    run: Run | None = None
++    try:
++        with verrou_gpu(commande=f"slmsp export --depuis {train_run_id}"):
++            run = nouveau_run(
++                TYPE_RUN,
++                source.slug,
++                {
++                    "train_run_id": train_run_id,
++                    "modele": {"slug": source.slug, "revision": source.revision},
++                    "methode": source.methode,
++                    "quantifications": [TYPE_F16, TYPE_Q4],
++                },
++                parents=[train_run_id],
++                racine=racine,
++                modele_ref=f"base:{source.slug}",
++                llamacpp_tag=tag,
++                chat_template_sha256=source.template_sha256,
++            )
++            sortie(f"run {run.run_id} : {run.dossier}")
++            _fusionner(pile, source, run, racine)
++            gc.collect()  # modèle libéré avant de rendre le verrou
++        f16 = serveur.convertir_hf_vers_gguf(
++            run.dossier / DOSSIER_FUSIONNE, run.dossier / NOM_F16, type_sortie=TYPE_F16
++        )
++        _controler_template(f16, source.template_sha256)
++        q4 = serveur.quantifier(f16, run.dossier / NOM_Q4, TYPE_Q4)
++        _controler_template(q4, source.template_sha256)
++    except KeyboardInterrupt:
++        if run is not None:
++            run.terminer("interrompu", "arrêt demandé")
++        raise
++    except BaseException as exc:
++        if run is not None:
++            run.terminer("partiel-erreur", f"{type(exc).__name__} : {exc}")
++        raise
++    run.terminer("complet")
++    sortie(f"export : run {run.run_id} complet")
++    return run
++
++
++__all__ = ["NOM_F16", "NOM_Q4", "TYPE_RUN", "TemplateNonConforme", "executer"]
+diff --git a/src/slmsp/train/run.py b/src/slmsp/train/run.py
+index a8ca99c..e1ec373 100644
+--- a/src/slmsp/train/run.py
++++ b/src/slmsp/train/run.py
+@@ -224,7 +224,7 @@ def executer(
+         chargement.recontroler_rejected(jeu.lignes, racine=racine)
+     adaptateur_sft = None
+     if config.sft_run_id is not None:
+-        # AD-24 : `train` ne lit pas `runs/train/` (amendement à trancher, note 10.6).
++        # AD-24 : sous `runs/`, `train` ne lit que les adaptateurs (décision A1).
+         adaptateur_sft = chemin_autorise(
+             racine / "runs" / TYPE_RUN / config.sft_run_id / DOSSIER_ADAPTATEUR,
+             "train",
+diff --git a/tests/core/test_lecteur.py b/tests/core/test_lecteur.py
+index f333030..15b2b2f 100644
+--- a/tests/core/test_lecteur.py
++++ b/tests/core/test_lecteur.py
+@@ -226,3 +226,34 @@ def test_sqlite_en_lecture_seule(racine: Path) -> None:
+ def test_sqlite_refuse_hors_liste(racine: Path) -> None:
+     with pytest.raises(LectureInterdite):
+         ouvrir_sqlite_lecture("eval/jeu/v1/Q.jsonl", "data", racine=racine)
++
++
++def test_train_lit_l_adaptateur_d_un_run(tmp_path: Path) -> None:
++    fichier = tmp_path / "runs" / "train" / "r1" / "adaptateur" / "adapter_config.json"
++    fichier.parent.mkdir(parents=True)
++    fichier.write_bytes(b"{}")
++    assert lire(fichier, "train", racine=tmp_path) == b"{}"
++    dossier = chemin_autorise("runs/train/r1/adaptateur", "train", racine=tmp_path)
++    assert dossier == fichier.parent.resolve()
++
++
++@pytest.mark.parametrize(
++    "chemin",
++    [
++        "runs/train/r1/run.json",
++        "runs/train/r1/checkpoints/checkpoint-1/optimizer.pt",
++        "runs/train/r1/adaptateur/../run.json",
++        "runs/train/r1/adaptateur/../../../eval-sonde/x/adaptateur/a",
++        "runs/train/adaptateur/a",
++        "runs/export/r1/adaptateur/a",
++        "runs/train/r1",
++    ],
++)
++def test_train_ne_lit_rien_d_autre_sous_runs(chemin: str, tmp_path: Path) -> None:
++    with pytest.raises(LectureInterdite):
++        chemin_autorise(chemin, "train", racine=tmp_path)
++
++
++def test_data_ne_lit_pas_l_adaptateur(tmp_path: Path) -> None:
++    with pytest.raises(LectureInterdite):
++        chemin_autorise("runs/train/r1/adaptateur/a", "data", racine=tmp_path)
+diff --git a/tests/evaluation/test_export_sonde.py b/tests/evaluation/test_export_sonde.py
+new file mode 100644
+index 0000000..d9b588d
+--- /dev/null
++++ b/tests/evaluation/test_export_sonde.py
+@@ -0,0 +1,195 @@
++"""`slmsp export` de bout en bout : export puis sonde d'outil (story 10.6, critère 9).
++
++Harnais factice et jeu de calibrage (comme `test_sonde_outils`), pile d'entraînement et
++outils llama.cpp remplacés à la frontière.
++"""
++
++from __future__ import annotations
++
++import json
++import struct
++from collections.abc import Iterator
++from contextlib import contextmanager
++from pathlib import Path
++from types import SimpleNamespace
++from typing import Any
++
++import pytest
++from evaluation_factices import SLUG, FakeLlmDeterministe, harnais_factice
++from harness_factices import mots
++
++from slmsp.cli import main
++from slmsp.core.artefacts import nouveau_run, ouvrir_run
++from slmsp.core.erreurs import CodeSortie
++from slmsp.core.evenements import AppelNonConforme, Fin
++from slmsp.evaluation import assemblage
++from slmsp.evaluation.sonde_outils import sonder
++from slmsp.inference import serveur
++from slmsp.train import environnement
++
++TEMPLATE = "<gabarit-factice>"
++
++
++class LlmNonConforme(FakeLlmDeterministe):
++    def generer(self, messages, *, tools=None, options=None) -> Iterator[Any]:
++        if not tools:
++            return super().generer(messages, tools=tools, options=options)
++        return iter(
++            [
++                AppelNonConforme(
++                    nom="search_datasets", arguments_bruts=mots(2, "b"), motif=mots(2, "m")
++                ),
++                Fin(raison="terminee"),
++            ]
++        )
++
++
++class Fabrique:
++    def __init__(self, llm: Any) -> None:
++        self.llm = llm
++        self.appels: list[Any] = []
++
++    @contextmanager
++    def __call__(self, modele: Any, variante: str, racine: Path) -> Iterator[Any]:
++        self.appels.append((modele, variante))
++        yield harnais_factice(self.llm)
++
++
++def _gguf() -> bytes:
++    def chaine(texte: str) -> bytes:
++        return struct.pack("<Q", len(texte)) + texte.encode()
++
++    return (
++        b"GGUF"
++        + struct.pack("<IQQ", 3, 0, 1)
++        + chaine("tokenizer.chat_template")
++        + struct.pack("<I", 8)
++        + chaine(TEMPLATE)
++    )
++
++
++@pytest.fixture
++def train_id(
++    depot_eval: Path, modeles: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> str:
++    import hashlib  # noqa: PLC0415
++
++    poids = modeles / SLUG / "hf"
++    poids.mkdir(parents=True, exist_ok=True)
++    (poids / "config.json").write_text("{}", encoding="utf-8")
++
++    config = serveur.charger_config_llamacpp().model_copy(update={"binaires": {}})
++    monkeypatch.setattr(serveur, "charger_config_llamacpp", lambda: config)
++    base = tmp_path / "vendor" / "llama.cpp" / config.tag
++    (base / "src" / "gguf-py").mkdir(parents=True)
++    (base / "src" / "convert_hf_to_gguf.py").write_text("", encoding="utf-8")
++    (base / "bin-cpu").mkdir()
++    for nom in ("llama-quantize", "llama-quantize.exe"):
++        (base / "bin-cpu" / nom).write_bytes(b"")
++    monkeypatch.setenv("SLMSP_VENDOR_DIR", str(tmp_path / "vendor"))
++
++    def executer(arguments, **kw) -> tuple[int, str]:
++        arguments = [str(a) for a in arguments]
++        conversion = "--outfile" in arguments
++        cible = arguments[arguments.index("--outfile") + 1] if conversion else arguments[2]
++        Path(cible).write_bytes(_gguf())
++        return 0, ""
++
++    monkeypatch.setattr(serveur.processus, "executer", executer)
++
++    fusionne = SimpleNamespace(save_pretrained=lambda d: Path(d).mkdir(parents=True))
++    peft_modele = SimpleNamespace(merge_and_unload=lambda **kw: fusionne)
++    tokenizer = SimpleNamespace(chat_template=TEMPLATE, pad_token="x", eos_token="x")
++    pile = environnement.Pile(
++        torch=SimpleNamespace(bfloat16="bf16"),
++        transformers=SimpleNamespace(
++            AutoModelForCausalLM=SimpleNamespace(from_pretrained=lambda *a, **kw: object()),
++            AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: tokenizer),
++        ),
++        peft=SimpleNamespace(PeftModel=SimpleNamespace(from_pretrained=lambda *a: peft_modele)),
++        trl=None,
++        datasets=None,
++    )
++    monkeypatch.setattr(environnement, "charger_pile", lambda: pile)
++
++    sha = hashlib.sha256(TEMPLATE.encode()).hexdigest()
++    run = nouveau_run(
++        "train",
++        "m1",
++        {
++            "modele": {"slug": SLUG, "revision": serveur.charger_config_modele(SLUG).revision},
++            "toml": {"methode": "lora"},
++            "invariants": {"chat_template_sha256": sha},
++        },
++        racine=depot_eval,
++    )
++    (run.dossier / "adaptateur").mkdir()
++    for nom in ("adapter_config.json", "adapter_model.safetensors"):
++        run.ecrire(f"adaptateur/{nom}", "{}")
++    run.terminer("complet")
++    return run.run_id
++
++
++def _export(depot: Path, run_id: str) -> tuple[int, str]:
++    code = main(["export", "--depuis", run_id, "--racine", str(depot)])
++    (dossier,) = (depot / "runs" / "export").iterdir()
++    return code, dossier.name
++
++
++@pytest.mark.parametrize(
++    ("llm", "code"),
++    [
++        (FakeLlmDeterministe(), CodeSortie.SUCCES),
++        (LlmNonConforme(), CodeSortie.ERREUR),
++        (FakeLlmDeterministe(lambda _m: RuntimeError("panne-factice")), CodeSortie.ERREUR),
++    ],
++    ids=["valide", "invalide", "erreur"],
++)
++def test_export_puis_sonde(
++    llm: Any,
++    code: int,
++    depot_eval: Path,
++    train_id: str,
++    monkeypatch: pytest.MonkeyPatch,
++    capsys: pytest.CaptureFixture[str],
++) -> None:
++    fabrique = Fabrique(llm)
++    monkeypatch.setattr(assemblage, "ouvrir_harnais", fabrique)
++    obtenu, export_id = _export(depot_eval, train_id)
++
++    assert obtenu == code
++    assert ouvrir_run(export_id, racine=depot_eval).statut_courant() == "complet"
++    ((modele, variante),) = fabrique.appels  # un seul protocole : celui du TOML
++    assert modele.ref == f"ft:{export_id}" and modele.quantification == "q4_k_m"
++    assert variante == "cpu"
++    assert modele.config.protocole_outils == serveur.charger_config_modele(SLUG).protocole_outils
++    (sonde,) = (depot_eval / "runs" / "eval-sonde").iterdir()
++    lignes = (sonde / "sonde.jsonl").read_text(encoding="utf-8").splitlines()
++    assert [json.loads(ligne)["item_id"] for ligne in lignes] == ["RD-001"]
++    sortie = capsys.readouterr()
++    if code == CodeSortie.SUCCES:
++        assert "Sonde d'outil valide" in sortie.out
++    else:
++        assert f"ft:{export_id} complet, mais sonde d'outil en échec" in sortie.err
++
++
++def test_cli_sonde_ft_inconnu(
++    depot_eval: Path,
++    modeles: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    capsys: pytest.CaptureFixture[str],
++) -> None:
++    fabrique = Fabrique(FakeLlmDeterministe())
++    monkeypatch.setattr(assemblage, "ouvrir_harnais", fabrique)
++    reference = "ft:20261012-000000-granite-4.0-1b-abcd"
++    commande = ["eval", "sonde-outils", "--modele", reference, "--racine", str(depot_eval)]
++    assert main(commande) == CodeSortie.ERREUR
++    assert f"{reference} : run d'export illisible" in capsys.readouterr().err
++    assert fabrique.appels == [] and not (depot_eval / "runs").exists()
++
++
++@pytest.mark.parametrize("protocoles", [(), ("inconnu",)])
++def test_sonde_protocoles_invalides(protocoles, depot_eval: Path, modeles: Path) -> None:
++    with pytest.raises(ValueError, match="protocole"):
++        sonder(f"base:{SLUG}", protocoles=protocoles, racine=depot_eval)
++    assert not (depot_eval / "runs").exists()
+diff --git a/tests/evaluation/test_sonde_outils.py b/tests/evaluation/test_sonde_outils.py
+index 2bbffd5..c3a6558 100644
+--- a/tests/evaluation/test_sonde_outils.py
++++ b/tests/evaluation/test_sonde_outils.py
+@@ -339,7 +339,6 @@ def test_usage_sans_run(
+     [
+         [],
+         ["--modele", "pas-un-ref"],
+-        ["--modele", "ft:20261012-000000-granite-4.0-1b-abcd"],
+         ["--modele", MODELE, "--items", "ZZ-001"],
+         ["--modele", MODELE, "--items", "Q-001,RD-001"],
+     ],
+diff --git a/tests/test_gitignore.py b/tests/test_gitignore.py
+index b314dc4..cb9300a 100644
+--- a/tests/test_gitignore.py
++++ b/tests/test_gitignore.py
+@@ -19,6 +19,7 @@ IGNORES = [
+     "data/train/v1/train.jsonl",
+     "runs/train/x/checkpoints/a",
+     "runs/train/x/adaptateur/a",
++    "runs/export/x/fusionne/config.json",
+     "a.gguf",
+     "a.safetensors",
+     ".env",
+diff --git a/tests/test_pyproject.py b/tests/test_pyproject.py
+index d3dc3af..2607bcb 100644
+--- a/tests/test_pyproject.py
++++ b/tests/test_pyproject.py
+@@ -63,3 +63,11 @@ def test_torch_depuis_index_cuda_explicite(pyproject: dict) -> None:
+     index = {i["name"]: i for i in uv["index"]}[nom_index]
+     assert index["explicit"] is True
+     assert "download.pytorch.org/whl/cu130" in index["url"]
++
++
++def test_gguf_vient_du_tag_llamacpp_dans_train(pyproject: dict) -> None:
++    with (RACINE / "config" / "llamacpp.toml").open("rb") as fichier:
++        tag = tomllib.load(fichier)["tag"]
++    assert "gguf" in {_nom(d) for d in pyproject["project"]["optional-dependencies"]["train"]}
++    source = pyproject["tool"]["uv"]["sources"]["gguf"]
++    assert source == {"path": f"vendor/llama.cpp/{tag}/src/gguf-py"}
+diff --git a/tests/train/conftest.py b/tests/train/conftest.py
+index ec11cf6..4104802 100644
+--- a/tests/train/conftest.py
++++ b/tests/train/conftest.py
+@@ -210,6 +210,9 @@ class PileFactice:
+     trainers: list[Any] = field(default_factory=list)
+     interrompre_apres: int | None = None
+     """Le faux entraîneur lève `KeyboardInterrupt` après ce nombre de pas."""
++    arguments_peft: list[dict[str, Any]] = field(default_factory=list)
++    pendant_fusion: Any = None
++    """Appelé par `merge_and_unload` (observer le verrou, lever une erreur)."""
+     bitsandbytes: Any = field(default_factory=lambda: SimpleNamespace(nom="bnb-factice"))
+ 
+     def __post_init__(self) -> None:
+@@ -222,7 +225,19 @@ class PileFactice:
+             cuda=SimpleNamespace(OutOfMemoryError=OOM, is_available=lambda: False),
+         )
+ 
++        class ModeleFusionne:
++            def save_pretrained(self, dossier: str) -> None:
++                Path(dossier).mkdir(parents=True)
++                (Path(dossier) / "config.json").write_text("{}", encoding="utf-8")
++
+         class Modele:
++            def merge_and_unload(self, **kw: Any) -> Any:
++                pile.ordre.append("fusion")
++                pile.arguments_fusion = kw
++                if pile.pendant_fusion is not None:
++                    pile.pendant_fusion()
++                return ModeleFusionne()
++
+             def __init__(self) -> None:
+                 self.config = SimpleNamespace(use_cache=True)
+ 
+@@ -268,7 +283,9 @@ class PileFactice:
+             prepare_model_for_kbit_training=lambda modele, **kw: modele,
+             PeftModel=SimpleNamespace(
+                 from_pretrained=lambda modele, chemin, **kw: (
+-                    pile.ordre.append(f"sft:{Path(chemin).parent.name}") or modele
++                    pile.arguments_peft.append(kw)
++                    or pile.ordre.append(f"sft:{Path(chemin).parent.name}")
++                    or modele
+                 )
+             ),
+         )
+diff --git a/tests/train/test_export.py b/tests/train/test_export.py
+new file mode 100644
+index 0000000..25eabf5
+--- /dev/null
++++ b/tests/train/test_export.py
+@@ -0,0 +1,358 @@
++"""`slmsp export` (story 10.6) : contrôles, fusion, GGUF, template, verrou et statuts.
++
++Pile simulée (conftest), dossier `vendor/` factice et lancement des outils llama.cpp remplacé
++(frontière sous-processus). La fusion réelle d'un modèle minuscule est marquée `lent`.
++"""
++
++from __future__ import annotations
++
++import json
++import math
++import shutil
++import struct
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from slmsp.cli import main
++from slmsp.compare import chargement as comparatif
++from slmsp.core.artefacts import (
++    SEUIL_ESPACE_LIBRE,
++    EspaceInsuffisant,
++    nouveau_run,
++    ouvrir_run,
++)
++from slmsp.core.erreurs import CodeSortie, ConfigurationInvalide, ManifesteInvalide
++from slmsp.core.var import verrou_gpu
++from slmsp.evaluation.modele_ref import resoudre
++from slmsp.inference import serveur
++from slmsp.train import environnement, export, methodes
++from slmsp.train import run as module_run
++
++SLUG = "granite-4.0-1b"
++TEMPLATE = "{# template-factice #}"
++"""Celui de `TokenizerFactice`."""
++TAILLE_POIDS = 1001
++
++
++def gguf(template: str | None) -> bytes:
++    def chaine(texte: str) -> bytes:
++        brut = texte.encode("utf-8")
++        return struct.pack("<Q", len(brut)) + brut
++
++    entete = b"GGUF" + struct.pack("<IQQ", 3, 0, 0 if template is None else 1)
++    if template is None:
++        return entete
++    return entete + chaine("tokenizer.chat_template") + struct.pack("<I", 8) + chaine(template)
++
++
++class Outils:
++    """Remplace `processus.executer` : écrit un GGUF factice, ou échoue comme demandé."""
++
++    def __init__(self) -> None:
++        self.appels: list[tuple[list[str], dict[str, str]]] = []
++        self.templates: list[str | None] = [TEMPLATE, TEMPLATE]
++        self.codes = [0, 0]
++        self.lever: BaseException | None = None
++        self.verrou_libre: list[bool] = []
++
++    def __call__(self, arguments, *, env=None, **kw) -> tuple[int, str]:
++        rang = len(self.appels) % 2
++        arguments = [str(a) for a in arguments]
++        self.appels.append((arguments, dict(env)))
++        with verrou_gpu(commande="sonde-du-test"):
++            self.verrou_libre.append(True)
++        if self.lever is not None:
++            raise self.lever
++        if self.codes[rang]:
++            return self.codes[rang], "échec factice"
++        conversion = "--outfile" in arguments
++        cible = arguments[arguments.index("--outfile") + 1] if conversion else arguments[2]
++        Path(cible).write_bytes(gguf(self.templates[rang]))
++        return 0, ""
++
++
++@pytest.fixture
++def outils(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Outils:
++    config = serveur.charger_config_llamacpp().model_copy(update={"binaires": {}})
++    monkeypatch.setattr(serveur, "charger_config_llamacpp", lambda: config)
++    vendor = tmp_path / "vendor"
++    base = vendor / "llama.cpp" / config.tag
++    (base / "src" / "gguf-py").mkdir(parents=True)
++    (base / "src" / "convert_hf_to_gguf.py").write_text("", encoding="utf-8")
++    (base / "bin-cpu").mkdir()
++    for nom in ("llama-quantize", "llama-quantize.exe"):
++        (base / "bin-cpu" / nom).write_bytes(b"")
++    monkeypatch.setenv("SLMSP_VENDOR_DIR", str(vendor))
++    faux = Outils()
++    monkeypatch.setattr(serveur.processus, "executer", faux)
++    return faux
++
++
++@pytest.fixture
++def entraine(projet, pile) -> str:
++    """Run d'entraînement complet, poids de base avec tokenizer."""
++    poids = projet.modeles / SLUG / "hf"
++    (poids / "model.safetensors").write_bytes(b"x" * TAILLE_POIDS)
++    (poids / "tokenizer.json").write_bytes(b'{"a":\r\n1}')
++    (poids / "chat_template.jinja").write_bytes(TEMPLATE.encode())
++    projet.ecrire_jeu()
++    sorties: list[str] = []
++    toml = projet.ecrire_toml("m1-qlora")
++    assert module_run.executer(toml, racine=projet.racine, pile=pile, sortie=sorties.append) == 0
++    pile.ordre.clear()
++    pile.arguments_peft.clear()
++    return sorties[0].split()[1]
++
++
++def _exporter(projet, pile, run_id: str):
++    return export.executer(run_id, racine=projet.racine, pile=pile, sortie=lambda _m: None)
++
++
++def _exports(projet) -> list[Path]:
++    dossier = projet.racine / "runs" / "export"
++    return sorted(dossier.iterdir()) if dossier.is_dir() else []
++
++
++def _etat(dossier: Path) -> dict:
++    return json.loads((dossier / "etat.jsonl").read_text(encoding="utf-8").splitlines()[-1])
++
++
++def _verrou_libre() -> bool:
++    with verrou_gpu(commande="verification"):
++        return True
++
++
++def test_export_complet(projet, pile, outils, entraine, monkeypatch) -> None:
++    for secret in ("ANTHROPIC_API_KEY", "MISTRAL_API_KEY", "HF_TOKEN"):
++        monkeypatch.setenv(secret, "valeur-factice")
++
++    def verrou_tenu() -> None:
++        with pytest.raises(Exception, match="GPU occupé"), verrou_gpu(commande="autre"):
++            pass
++
++    pile.pendant_fusion = verrou_tenu
++    run = _exporter(projet, pile, entraine)
++
++    assert run.type == "export" and run.statut_courant() == "complet"
++    manifeste = run.manifeste
++    assert manifeste.parents == [entraine] and manifeste.modele_ref == f"base:{SLUG}"
++    assert manifeste.llamacpp_tag == serveur.charger_config_llamacpp().tag
++    assert (
++        manifeste.chat_template_sha256
++        == ouvrir_run(entraine, racine=projet.racine).manifeste.chat_template_sha256
++    )
++    fusionne = run.dossier / "fusionne"
++    assert sorted(f.name for f in fusionne.iterdir()) == [
++        "chat_template.jinja",
++        "config.json",
++        "tokenizer.json",
++    ]
++    assert (fusionne / "tokenizer.json").read_bytes() == b'{"a":\r\n1}'
++    assert pile.ordre == ["modele", f"sft:{entraine}", "fusion"]
++    assert pile.arguments_fusion == {"safe_merge": True} and pile.arguments_peft == [{}]
++
++    (conversion, env1), (quantification, env2) = outils.appels
++    assert conversion[1].endswith("convert_hf_to_gguf.py") and conversion[2] == str(fusionne)
++    assert conversion[-2:] == ["--outtype", "f16"]
++    assert Path(quantification[0]).stem == "llama-quantize"
++    assert quantification[1] == str(run.dossier / "modele-f16.gguf")
++    assert quantification[3] == "Q4_K_M"
++    assert outils.verrou_libre == [True, True]
++    for env in (env1, env2):
++        assert not {"ANTHROPIC_API_KEY", "MISTRAL_API_KEY", "HF_TOKEN"} & env.keys()
++
++    for quantification_, nom in (("f16", "modele-f16.gguf"), ("q4_k_m", "modele-q4_k_m.gguf")):
++        resolu = resoudre(f"ft:{run.run_id}", quantification_, racine=projet.racine)
++        assert resolu.gguf == run.dossier / nom and resolu.slug == SLUG
++    train = ouvrir_run(entraine, racine=projet.racine)
++    table = comparatif._resolution({entraine: train}, [run])
++    assert table[run.run_id] == entraine
++
++
++@pytest.mark.parametrize("methode", sorted(methodes.PLANS))
++def test_base_bf16_sans_quantification(projet, pile, outils, entraine, methode: str) -> None:
++    source = ouvrir_run(entraine, racine=projet.racine)
++    config = dict(source.manifeste.config)
++    config["toml"] = config["toml"] | {"methode": methode}
++    autre = nouveau_run("train", "autre", config, racine=projet.racine)
++    (autre.dossier / "adaptateur").mkdir()
++    for nom in module_run.FICHIERS_ADAPTATEUR:
++        autre.ecrire(f"adaptateur/{nom}", "{}")
++    autre.terminer("complet")
++    _exporter(projet, pile, autre.run_id)
++    assert pile.arguments_modele == {
++        "dtype": "bf16",
++        "low_cpu_mem_usage": True,
++        "local_files_only": True,
++    }
++
++
++@pytest.mark.parametrize("rang", [0, 1])
++@pytest.mark.parametrize(
++    ("template", "motif"), [(None, "absent du GGUF"), ("{# autre #}", "différent")]
++)
++def test_template_non_conforme(
++    projet, pile, outils, entraine, rang: int, template: str | None, motif: str
++) -> None:
++    outils.templates[rang] = template
++    with pytest.raises(export.TemplateNonConforme, match=motif) as exc:
++        _exporter(projet, pile, entraine)
++    assert exc.value.code_sortie == CodeSortie.ERREUR
++    (dossier,) = _exports(projet)
++    assert _etat(dossier)["statut"] == "partiel-erreur"
++    assert (dossier / "modele-f16.gguf").is_file()
++    assert (dossier / "modele-q4_k_m.gguf").is_file() is (rang == 1)
++
++
++@pytest.mark.parametrize("rang", [0, 1])
++def test_echec_d_outil_puis_relance(projet, pile, outils, entraine, rang: int) -> None:
++    outils.codes[rang] = 1
++    with pytest.raises(Exception, match="échec factice"):
++        _exporter(projet, pile, entraine)
++    (rate,) = _exports(projet)
++    assert _etat(rate)["statut"] == "partiel-erreur" and _verrou_libre()
++    avant = {f: f.read_bytes() for f in rate.rglob("*") if f.is_file()}
++    outils.codes[rang] = 0
++    outils.appels.clear()
++    relance = _exporter(projet, pile, entraine)
++    assert relance.dossier != rate and len(_exports(projet)) == 2
++    assert {f: f.read_bytes() for f in rate.rglob("*") if f.is_file()} == avant
++
++
++def test_echec_de_fusion_rend_le_verrou(projet, pile, outils, entraine) -> None:
++    def panne() -> None:
++        raise RuntimeError("panne-factice")
++
++    pile.pendant_fusion = panne
++    with pytest.raises(RuntimeError, match="panne-factice"):
++        _exporter(projet, pile, entraine)
++    (dossier,) = _exports(projet)
++    assert _etat(dossier)["statut"] == "partiel-erreur"
++    assert "panne-factice" in _etat(dossier)["motif"]
++    assert outils.appels == [] and _verrou_libre()
++
++
++def test_ctrl_c(projet, pile, outils, entraine) -> None:
++    outils.lever = KeyboardInterrupt()
++    with pytest.raises(KeyboardInterrupt):
++        _exporter(projet, pile, entraine)
++    (dossier,) = _exports(projet)
++    assert _etat(dossier)["statut"] == "interrompu" and _verrou_libre()
++
++
++def test_espace(projet, pile, outils, entraine, monkeypatch) -> None:
++    requis = math.ceil(2.5 * TAILLE_POIDS) + SEUIL_ESPACE_LIBRE
++    monkeypatch.setattr(shutil, "disk_usage", lambda _c: SimpleNamespace(free=requis - 1))
++    with pytest.raises(EspaceInsuffisant, match="2503 octets demandés"):
++        _exporter(projet, pile, entraine)
++    assert _exports(projet) == []
++    monkeypatch.setattr(shutil, "disk_usage", lambda _c: SimpleNamespace(free=requis))
++    assert _exporter(projet, pile, entraine).statut_courant() == "complet"
++
++
++def _cli(projet, run_id: str) -> int:
++    return main(["export", "--depuis", run_id, "--racine", str(projet.racine)])
++
++
++def test_refus_usage_et_introuvable(projet, outils) -> None:
++    assert main(["export"]) == CodeSortie.USAGE
++    assert _cli(projet, "20260101-000000-absent-abcd") == CodeSortie.MANIFESTE_INVALIDE
++    with pytest.raises(ManifesteInvalide):
++        export.executer("../x", racine=projet.racine)
++    assert _exports(projet) == []
++
++
++@pytest.mark.parametrize(
++    ("cas", "motif"),
++    [
++        ("type", "pas train"),
++        ("statut", "pas complet"),
++        ("adaptateur", "adaptateur incomplet"),
++        ("revision", "révision"),
++        ("template", "chat template"),
++        ("outils", "fichier llama.cpp absent"),
++    ],
++)
++def test_refus_sans_run(projet, pile, outils, entraine, cas: str, motif: str, monkeypatch) -> None:
++    source = ouvrir_run(entraine, racine=projet.racine)
++    run_id = entraine
++    if cas == "type":
++        run_id = nouveau_run("data-build", "x", {}, racine=projet.racine).run_id
++    elif cas == "statut":
++        source.terminer("partiel-erreur")
++    elif cas == "adaptateur":
++        (source.dossier / "adaptateur" / "adapter_model.safetensors").unlink()
++    elif cas == "revision":
++        config = serveur.charger_config_modele(SLUG).model_copy(update={"revision": "f" * 40})
++        monkeypatch.setattr(serveur, "charger_config_modele", lambda _s: config)
++    elif cas == "template":
++        monkeypatch.setattr(
++            type(pile.transformers.AutoTokenizer.from_pretrained("x")),
++            "chat_template",
++            "{# modifié #}",
++        )
++    else:
++        monkeypatch.setenv("SLMSP_VENDOR_DIR", str(projet.racine / "sans-vendor"))
++    with pytest.raises(ConfigurationInvalide, match=motif):
++        _exporter(projet, pile, run_id)
++    assert _exports(projet) == [] and outils.appels == []
++
++
++def test_gpu_occupe(projet, pile, outils, entraine, monkeypatch) -> None:
++    monkeypatch.setattr(environnement, "charger_pile", lambda: pile)
++    with verrou_gpu(commande="autre"):
++        assert _cli(projet, entraine) == CodeSortie.RESSOURCE_OCCUPEE
++    assert _exports(projet) == []
++
++
++# --- Réel : modèle minuscule à poids aléatoires ------------------------------------------------
++
++
++@pytest.mark.lent
++@pytest.mark.parametrize("init", [True, "pissa"], ids=["lora", "pissa"])
++def test_fusion_reelle(projet, tmp_path: Path, init) -> None:
++    for nom in ("torch", "transformers", "peft", "trl", "datasets"):  # `charger_pile`
++        pytest.importorskip(nom)
++    import peft  # noqa: PLC0415
++    import torch  # noqa: PLC0415
++    import transformers  # noqa: PLC0415
++
++    torch.manual_seed(7)
++    poids = projet.modeles / SLUG / "hf"
++    config = transformers.LlamaConfig(
++        vocab_size=64,
++        hidden_size=16,
++        intermediate_size=32,
++        num_hidden_layers=1,
++        num_attention_heads=2,
++        num_key_value_heads=2,
++    )
++    base = transformers.LlamaForCausalLM(config)
++    base.save_pretrained(str(poids))
++    modele = peft.get_peft_model(
++        base,
++        peft.LoraConfig(
++            r=4, target_modules="all-linear", init_lora_weights=init, task_type="CAUSAL_LM"
++        ),
++    )
++    with torch.no_grad():
++        for nom, parametre in modele.named_parameters():
++            if "lora_" in nom:
++                parametre.add_(torch.randn_like(parametre) * 0.05)
++    modele.eval()
++    jetons = torch.arange(8).unsqueeze(0)
++    with torch.no_grad():
++        attendu = modele(jetons).logits
++    adaptateur = tmp_path / "adaptateur"
++    modele.save_pretrained(str(adaptateur))
++    run = nouveau_run("export", SLUG, {}, racine=projet.racine)
++    source = export._Source(SLUG, "r", "lora", adaptateur, poids, "s")
++    export._fusionner(environnement.charger_pile(), source, run, projet.racine)
++    fusionne = transformers.AutoModelForCausalLM.from_pretrained(
++        str(run.dossier / "fusionne"), dtype=torch.float32
++    ).eval()
++    with torch.no_grad():
++        obtenu = fusionne(jetons).logits
++    torch.testing.assert_close(obtenu, attendu, atol=5e-2, rtol=5e-2)
+diff --git a/tests/train/test_run.py b/tests/train/test_run.py
+index a495500..e15a43d 100644
+--- a/tests/train/test_run.py
++++ b/tests/train/test_run.py
+@@ -15,7 +15,7 @@ import pytest
+ 
+ from slmsp.cli import main
+ from slmsp.core.artefacts import ouvrir_run
+-from slmsp.core.erreurs import CodeSortie, ConfigurationInvalide, LectureInterdite, RessourceOccupee
++from slmsp.core.erreurs import CodeSortie, ConfigurationInvalide, RessourceOccupee
+ from slmsp.core.var import verrou_gpu
+ from slmsp.train import run as module_run
+ 
+@@ -134,11 +134,12 @@ def test_gpu_occupe(projet, pile) -> None:
+     assert not (projet.racine / "runs" / "train").exists()
+ 
+ 
+-def test_orpo_lecture_de_l_adaptateur_sft_interdite(projet, pile, factices) -> None:
++def test_orpo_lecture_de_l_adaptateur_sft_autorisee(projet, pile, factices, monkeypatch) -> None:
+     projet.ecrire_jeu(lignes=[factices.paire(i) for i in range(1, 3)], fichier="preferences.jsonl")
+     toml = projet.ecrire_toml("m4-orpo", methode="orpo", sft_run_id="20261016-120000-m1-qlora-abcd")
+-    with pytest.raises(LectureInterdite, match="adaptateur"):
+-        module_run.executer(toml, racine=projet.racine, pile=pile)
++    monkeypatch.setitem(sys.modules, "trl.experimental.orpo", pile.orpo)
++    _executer(projet, pile, toml)
++    assert "sft:20261016-120000-m1-qlora-abcd" in pile.ordre
+ 
+ 
+ def test_cli_jeu_absent(projet, capsys: pytest.CaptureFixture[str]) -> None:
+@@ -197,7 +198,6 @@ def test_orpo_meme_campagne_que_sft(projet, pile, factices, monkeypatch) -> None
+         fichier="preferences.jsonl",
+         manifeste={"sha256_train": sha_train},
+     )
+-    monkeypatch.setattr(module_run, "chemin_autorise", lambda chemin, *a, **kw: chemin)
+     monkeypatch.setitem(sys.modules, "trl.experimental.orpo", pile.orpo)
+     toml = projet.ecrire_toml("m4-orpo", methode="orpo", sft_run_id=m1)
+     m4 = _executer(projet, pile, toml)

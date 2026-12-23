@@ -1,0 +1,1742 @@
+diff --git a/scripts/importer_verdicts.py b/scripts/importer_verdicts.py
+deleted file mode 100644
+index 05220e4..0000000
+--- a/scripts/importer_verdicts.py
++++ /dev/null
+@@ -1,32 +0,0 @@
+-"""Reporte les verdicts exportés par la page d'annotation dans le paquet YAML.
+-
+-Édition ligne à ligne : le reste du paquet est conservé tel quel.
+-
+-Usage :
+-`uv run python scripts/importer_verdicts.py corpora/minicorpus/annotations/anael.yaml verdicts.json`
+-"""
+-
+-import json
+-import sys
+-
+-src_yaml, src_json = sys.argv[1], sys.argv[2]
+-verdicts = json.load(open(src_json, encoding="utf-8"))["verdicts"]
+-lines = open(src_yaml, encoding="utf-8").read().split("\n")
+-aid = crit = None
+-n = 0
+-for i, line in enumerate(lines):
+-    if line.startswith("- answer_id: "):
+-        aid = line[len("- answer_id: ") :].strip()
+-    elif line.startswith("  criterion: "):
+-        crit = line[len("  criterion: ") :].strip()
+-    elif line == "  verdict: ''":
+-        v = verdicts.get(f"{aid}|{crit}", {}).get("verdict")
+-        if v in ("yes", "no"):
+-            lines[i] = f"  verdict: {v}"
+-            n += 1
+-    elif line == "  note: ''":
+-        note = verdicts.get(f"{aid}|{crit}", {}).get("note", "").strip()
+-        if note:
+-            lines[i] = "  note: " + json.dumps(note, ensure_ascii=False)
+-open(src_yaml, "w", encoding="utf-8", newline="\n").write("\n".join(lines))
+-print(n, "verdicts reportés")
+diff --git a/src/wavelibrarian/cli.py b/src/wavelibrarian/cli.py
+index b2afc11..bdd0102 100644
+--- a/src/wavelibrarian/cli.py
++++ b/src/wavelibrarian/cli.py
+@@ -32,7 +32,9 @@ from wavelibrarian.llm.preflight import preflight
+ from wavelibrarian.measure.tokenizers import make_tokenizer
+ from wavelibrarian.report.export import exporter_front as exporter_front_vers
+ from wavelibrarian.report.generer import generer_rapport
+-from wavelibrarian.report.paquet import exporter_paquet
++from wavelibrarian.report.importer import importer_verdicts
++from wavelibrarian.report.page_annotation import generer_page
++from wavelibrarian.report.paquet import exporter_depuis, exporter_paquet, verifier_run_source
+ from wavelibrarian.runner import installer as installation
+ from wavelibrarian.runner.calibrer import calibrer as calibration
+ from wavelibrarian.runner.context import Context
+@@ -864,21 +866,30 @@ app.add_typer(annotations_app, name="annotations")
+ 
+ @annotations_app.command("exporter")
+ def annotations_exporter(
+-    run_id: Annotated[str, typer.Argument(help="Identifiant de l'Exécution terminée.")],
+     vers: Annotated[
+         Path, typer.Option("--vers", help="Dossier du paquet (un YAML par annotateur).")
+     ],
++    run_id: Annotated[
++        str | None,
++        typer.Argument(help="Identifiant de l'Exécution terminée (facultatif avec --depuis)."),
++    ] = None,
++    depuis: Annotated[
++        Path | None,
++        typer.Option("--depuis", help="Paquet annoté dont tirer des lignes (double annotation)."),
++    ] = None,
+     annotateurs: Annotated[
+         str, typer.Option("--annotateurs", help="Annotateurs, séparés par des virgules.")
+     ] = "anael",
+-    nombre: Annotated[int, typer.Option("--nombre", help="Nombre de Réponses à tirer.")] = 30,
++    nombre: Annotated[
++        int, typer.Option("--nombre", help="Réponses à tirer (lignes avec --depuis).")
++    ] = 30,
+     graine: Annotated[
+         int | None,
+-        typer.Option("--graine", help="Graine du tirage (défaut : celle de l'Expérience)."),
++        typer.Option("--graine", help="Graine (défaut : l'Expérience ; 42 avec --depuis)."),
+     ] = None,
+     part_double: Annotated[
+         float,
+-        typer.Option("--part-double", help="Part des Réponses annotées par tous, dans [0, 1]."),
++        typer.Option("--part-double", help="Part annotée par tous, [0, 1] ; sans --depuis."),
+     ] = 0.2,
+     ecraser: Annotated[
+         bool,
+@@ -887,31 +898,43 @@ def annotations_exporter(
+ ) -> None:
+     """Écrit un paquet d'annotation prérempli (format de `contracts.md` §4.6), verdicts vides.
+ 
+-    Chaque ligne porte la Question, la réponse de référence, la Réponse et les Ancrages cités ;
+-    la première ligne de chaque Réponse donne aussi le texte des Ancrages de référence et les
+-    Passages fournis au Generator (ce que reçoivent les Juges). Seules les Réponses `ok`
+-    sont tirées, y compris d'une Exécution `completed_with_errors`. Le tirage est stable à graine
+-    égale. Avec un seul annotateur, aucune Réponse n'est doublement annotée. Un dossier qui
+-    contient déjà un YAML est refusé sans `--ecraser`. Remplir les verdicts (`yes` ou `no`), puis
+-    lancer `wl calibrer`. Codes de sortie : 0 succès, 1 erreur, 2 Exécution introuvable ou non
+-    terminée, réglage invalide, dossier déjà rempli.
++    Avec une Exécution : des Réponses `ok` (même d'une Exécution `completed_with_errors`), tirées
++    par strates (Configuration, Type de question). Avec `--depuis` : des lignes déjà annotées d'un
++    paquet, tirées par strates de Critère, les mêmes pour chaque annotateur, verdicts et notes
++    vidés. La Question, la Réponse, la référence et les extraits sont sur la première ligne de
++    chaque Réponse. Le tirage est stable à graine égale et la répartition est affichée. Un dossier
++    qui contient déjà un YAML est refusé sans `--ecraser`. Remplir les verdicts (`yes`, `no` ou
++    `na`), à la main ou avec `wl annotations page` puis `importer`, avant `wl calibrer`. Codes de
++    sortie : 0 succès, 1 erreur, 2 Exécution introuvable ou non terminée, source ou réglage
++    invalide, dossier déjà rempli.
+     """
++    if run_id is None and depuis is None:
++        typer.echo("Configuration invalide : donner une Exécution ou --depuis.", err=True)
++        raise typer.Exit(2)
+     wl_home = Path(os.environ.get("WL_HOME") or ".wl")
+-    dossier = wl_home / "runs" / run_id
+-    if not RUN_ID.fullmatch(run_id) or not dossier.is_dir():
++    dossier = wl_home / "runs" / (run_id or "")
++    if depuis is None and (not RUN_ID.fullmatch(run_id or "") or not dossier.is_dir()):
+         typer.echo(f"Exécution {run_id} introuvable dans {wl_home / 'runs'}.", err=True)
+         raise typer.Exit(2)
++    noms = [a.strip() for a in annotateurs.split(",")]
+     try:
+-        paquet = exporter_paquet(
+-            dossier,
+-            vers,
+-            annotateurs=[a.strip() for a in annotateurs.split(",")],
+-            nombre=nombre,
+-            graine=graine,
+-            part_double=part_double,
+-            ecraser=ecraser,
+-            wl_home=wl_home,
+-        )
++        if depuis is not None:
++            if run_id is not None:
++                verifier_run_source(depuis, run_id)
++            paquet = exporter_depuis(
++                depuis, vers, annotateurs=noms, nombre=nombre, graine=graine, ecraser=ecraser
++            )
++        else:
++            paquet = exporter_paquet(
++                dossier,
++                vers,
++                annotateurs=noms,
++                nombre=nombre,
++                graine=graine,
++                part_double=part_double,
++                ecraser=ecraser,
++                wl_home=wl_home,
++            )
+     except ConfigError as erreur:
+         typer.echo(f"Configuration invalide : {erreur}", err=True)
+         raise typer.Exit(2) from erreur
+@@ -927,13 +950,64 @@ def annotations_exporter(
+             "`wl calibrer`.",
+             err=True,
+         )
+-    if paquet.n_reponses < nombre:
++    n_tires = sum(tires for tires, _ in paquet.repartition.values())
++    if n_tires < nombre:
++        quoi = "Réponse(s) `ok`" if depuis is None else "ligne(s) annotée(s)"
+         typer.echo(
+-            f"Avertissement : {paquet.n_eligibles} Réponse(s) `ok` seulement, "
+-            f"{nombre} demandée(s).",
++            f"Avertissement : {paquet.n_eligibles} {quoi} seulement, {nombre} demandée(s).",
+             err=True,
+         )
+-    typer.echo(
+-        f"Paquet de {paquet.n_reponses} Réponse(s) dont {paquet.n_doubles} doublement "
+-        f"annotée(s), {len(paquet.fichiers)} fichier(s) dans {vers}"
+-    )
++    typer.echo("Répartition par strate (tirées / éligibles) :")
++    for strate, (tires, eligibles) in paquet.repartition.items():
++        typer.echo(f"  {' × '.join(strate)} : {tires} / {eligibles}")
++    if depuis is None:
++        resume = f"{paquet.n_reponses} Réponse(s) dont {paquet.n_doubles} doublement annotée(s)"
++    else:
++        resume = f"{n_tires} ligne(s) de {paquet.n_reponses} Réponse(s)"
++    typer.echo(f"Paquet de {resume}, {len(paquet.fichiers)} fichier(s) dans {vers}")
++
++
++@annotations_app.command("page")
++def annotations_page(
++    paquet: Annotated[Path, typer.Argument(help="Paquet d'annotation (YAML).")],
++    vers: Annotated[Path, typer.Option("--vers", help="Page HTML à écrire (remplacée).")],
++) -> None:
++    """Écrit la page d'annotation d'un paquet : autonome, hors ligne, sans verdict.
++
++    La saisie reste dans le navigateur ; la page exporte un JSON pour `wl annotations importer`.
++    Codes de sortie : 0 succès, 1 erreur d'écriture, 2 paquet invalide ou sortie égale au paquet.
++    """
++    try:
++        generer_page(paquet, vers)
++    except ConfigError as erreur:
++        typer.echo(f"Configuration invalide : {erreur}", err=True)
++        raise typer.Exit(2) from erreur
++    except OSError as erreur:
++        typer.echo(f"Page non écrite : {erreur}", err=True)
++        raise typer.Exit(1) from erreur
++    typer.echo(f"Page écrite dans {vers}")
++
++
++@annotations_app.command("importer")
++def annotations_importer(
++    paquet: Annotated[Path, typer.Argument(help="Paquet d'annotation (YAML) à compléter.")],
++    verdicts: Annotated[Path, typer.Argument(help="JSON exporté par la page d'annotation.")],
++    ecraser: Annotated[
++        bool, typer.Option("--ecraser", help="Remplacer les verdicts et notes déjà saisis.")
++    ] = False,
++) -> None:
++    """Reporte les verdicts (`yes`, `no`, `na`) et les notes de la page dans le paquet.
++
++    Seules ces valeurs changent. Un JSON partiel est importé ; un verdict vide n'efface rien.
++    Codes de sortie : 0 succès, 1 erreur d'écriture, 2 paquet ou JSON invalide, annotateur ou clé
++    différents, saisie différente déjà présente sans `--ecraser` (paquet intact).
++    """
++    try:
++        bilan = importer_verdicts(paquet, verdicts, ecraser=ecraser)
++    except ConfigError as erreur:
++        typer.echo(f"Configuration invalide : {erreur}", err=True)
++        raise typer.Exit(2) from erreur
++    except OSError as erreur:
++        typer.echo(f"Paquet non modifié : {erreur}", err=True)
++        raise typer.Exit(1) from erreur
++    typer.echo(f"{bilan.reportes} verdict(s) reporté(s), {bilan.restants} restant(s) dans {paquet}")
+diff --git a/src/wavelibrarian/report/importer.py b/src/wavelibrarian/report/importer.py
+new file mode 100644
+index 0000000..2e34b6f
+--- /dev/null
++++ b/src/wavelibrarian/report/importer.py
+@@ -0,0 +1,187 @@
++"""Report des verdicts exportés par la page d'annotation dans le paquet (FR-38, §4.6).
++
++Seules les valeurs `verdict` et `note` sont réécrites, repérées par les marques de `yaml.compose` :
++le reste du paquet est conservé à l'octet, fins de ligne comprises.
++"""
++
++import json
++import re
++import shutil
++import tempfile
++from pathlib import Path
++from typing import Any, NamedTuple
++
++import yaml
++
++from wavelibrarian.core.errors import ConfigError
++from wavelibrarian.report.paquet import lire_paquet
++from wavelibrarian.scoring.calibration import VERDICTS, charger_fichier
++
++CHAMPS = ("verdict", "note")
++# Caractères que YAML refuse ou replie dans un texte cité : `json.dumps` les laisse tels quels.
++A_ECHAPPER = re.compile("[\x7f-\x9f\u2028\u2029\ufeff\ud800-\udfff\ufffe\uffff]")
++
++
++Noeuds = dict[str, tuple[yaml.Node, yaml.Node]]
++
++
++class Bilan(NamedTuple):
++    reportes: int  # verdicts écrits dans le paquet
++    restants: int  # lignes encore sans verdict
++
++
++def _lire_verdicts(chemin: Path, annotateur: str) -> dict[str, dict[str, str]]:
++    """`answer_id|criterion` -> {verdict, note}, chaînes vides si absents."""
++    try:
++        doc = json.loads(chemin.read_text(encoding="utf-8-sig"))
++    except (OSError, ValueError) as exc:
++        raise ConfigError("verdicts", f"{chemin.name} : JSON illisible : {exc}") from exc
++    if not isinstance(doc, dict) or not isinstance(doc.get("verdicts"), dict):
++        raise ConfigError("verdicts", f"{chemin.name} : `annotator` et `verdicts` attendus")
++    if doc.get("annotator") != annotateur:
++        raise ConfigError(
++            "annotator",
++            f"{chemin.name} : annotateur {doc.get('annotator')!r}, paquet de {annotateur!r}",
++        )
++    sortie: dict[str, dict[str, str]] = {}
++    for cle, saisie in doc["verdicts"].items():
++        if not isinstance(saisie, dict):
++            raise ConfigError("verdicts", f"{cle} : un objet est attendu")
++        verdict = saisie.get("verdict", "")
++        if verdict != "" and verdict not in VERDICTS:
++            raise ConfigError("verdict", f"{cle} : verdict inconnu {verdict!r}")
++        note = saisie.get("note", "")
++        if not isinstance(note, str):
++            raise ConfigError("note", f"{cle} : la note doit être un texte")
++        sortie[cle] = {"verdict": str(verdict), "note": note.strip()}
++    return sortie
++
++
++def _cite(valeur: str) -> str:
++    return A_ECHAPPER.sub(
++        lambda m: f"\\u{ord(m.group()):04x}", json.dumps(valeur, ensure_ascii=False)
++    )
++
++
++def _lignes_composees(texte: str) -> list[tuple[bool, Noeuds]]:
++    """Pour chaque ligne d'annotation : (écrite `{…}` ?, clé -> nœuds de la clé et de la valeur)."""
++    racine = yaml.compose(texte, Loader=yaml.SafeLoader)
++    assert isinstance(racine, yaml.MappingNode)  # vérifié par `lire_paquet`
++    (liste,) = [v for k, v in racine.value if k.value == "annotations"]
++    return [
++        (bool(ligne.flow_style), {k.value: (k, v) for k, v in ligne.value}) for ligne in liste.value
++    ]
++
++
++def _remplacement(
++    texte: str, en_accolades: bool, noeuds: Noeuds, champ: str, ecrit: str
++) -> tuple[int, int, str]:
++    """(début, fin, nouveau texte) pour écrire `champ` d'une ligne d'annotation."""
++    if champ in noeuds:
++        cle, valeur = noeuds[champ]
++        debut, fin = valeur.start_mark.index, valeur.end_mark.index
++        if debut < cle.end_mark.index:
++            raise ConfigError(champ, "valeur reprise par un alias YAML : la saisir en clair")
++        if debut == fin:  # valeur absente après les deux-points
++            return debut, fin, ecrit if texte[debut - 1].isspace() else f" {ecrit}"
++        ancien = texte[debut:fin]
++        # Un bloc `|` ou `>` inclut ses sauts de ligne finaux : ils restent.
++        return debut, fin, ecrit + ancien[len(ancien.rstrip()) :]
++    # Clé absente : ajoutée après la valeur de `criterion`.
++    cle, valeur = noeuds["criterion"]
++    position = valeur.end_mark.index
++    if en_accolades:
++        return position, position, f", {champ}: {ecrit}"
++    nl = "\r\n" if "\r\n" in texte else "\n"
++    fin_de_ligne = texte.find("\n", position)
++    if fin_de_ligne < 0:
++        position = len(texte)
++    else:
++        position = fin_de_ligne - 1 if texte[fin_de_ligne - 1] == "\r" else fin_de_ligne
++    return position, position, f"{nl}{' ' * cle.start_mark.column}{champ}: {ecrit}"
++
++
++def importer_verdicts(paquet: Path, verdicts: Path, *, ecraser: bool = False) -> Bilan:
++    """Reporte les verdicts et notes du JSON de la page dans `paquet`. Un verdict ou une note vide
++    du JSON n'efface rien.
++
++    `ConfigError`, paquet intact : JSON invalide, autre annotateur, clé absente du paquet, verdict
++    hors `VERDICTS`, note non textuelle, saisie différente déjà présente sans `ecraser`, ou paquet
++    complet refusé par le chargeur de `wl calibrer`. `OSError` si l'écriture échoue."""
++    annotateur, lignes = lire_paquet(paquet)
++    saisies = _lire_verdicts(verdicts, annotateur)
++    cles = [f"{ligne['answer_id']}|{ligne['criterion']}" for ligne in lignes]
++    if len(set(cles)) != len(cles):
++        raise ConfigError("annotations", f"{paquet.name} : lignes en doublon")
++    inconnues = sorted(set(saisies) - set(cles))
++    if inconnues:
++        raise ConfigError("verdicts", f"clé absente du paquet : {inconnues[0]}")
++    texte = paquet.read_bytes().decode("utf-8")
++    composees = _lignes_composees(texte)
++
++    remplacements: list[tuple[int, int, str]] = []
++    attendues: list[dict[str, Any]] = [dict(ligne) for ligne in lignes]
++    reportes = restants = 0
++    for cle, (en_accolades, noeuds), ligne in zip(cles, composees, attendues, strict=True):
++        saisie = saisies.get(cle, {})
++        ajouts: dict[int, str] = {}  # clés absentes : insérées au même endroit, verdict d'abord
++        for champ in CHAMPS:
++            nouveau = saisie.get(champ, "")
++            if not nouveau:
++                continue
++            ancien = str(noeuds[champ][1].value) if champ in noeuds else ""
++            if champ in noeuds and noeuds[champ][1].tag == "tag:yaml.org,2002:null":
++                ancien = ""
++            if ancien.strip() == nouveau:
++                continue
++            if ancien.strip() and not ecraser:
++                raise ConfigError(
++                    champ, f"{cle} : déjà saisi autrement ({ancien!r}) : --ecraser pour remplacer"
++                )
++            ecrit = nouveau if champ == "verdict" else _cite(nouveau)
++            debut, fin, neuf = _remplacement(texte, en_accolades, noeuds, champ, ecrit)
++            if champ in noeuds:
++                remplacements.append((debut, fin, neuf))
++            else:
++                ajouts[debut] = ajouts.get(debut, "") + neuf
++            ligne[champ] = nouveau
++            reportes += champ == "verdict"
++        remplacements += [(p, p, neuf) for p, neuf in ajouts.items()]
++        restants += ligne.get("verdict") not in VERDICTS
++    if not remplacements:
++        return Bilan(reportes, restants)
++    for debut, fin, neuf in sorted(remplacements, reverse=True):
++        texte = texte[:debut] + neuf + texte[fin:]
++    _remplacer(paquet, texte, annotateur, attendues, complet=restants == 0)
++    return Bilan(reportes, restants)
++
++
++def _remplacer(
++    paquet: Path,
++    texte: str,
++    annotateur: str,
++    attendues: list[dict[str, Any]],
++    *,
++    complet: bool,
++) -> None:
++    """Fichier temporaire, contrôle, puis `replace` : la saisie n'est jamais à moitié écrite."""
++    cible = paquet.resolve()
++    # Sans suffixe `.yaml` : un résidu ne serait pas chargé par `wl calibrer`.
++    with tempfile.NamedTemporaryFile(
++        dir=cible.parent, prefix=f"{cible.name}.", suffix=".tmp", delete=False
++    ) as flux:
++        temporaire = Path(flux.name)
++    try:
++        temporaire.write_bytes(texte.encode("utf-8"))
++        # Garde-fou : la relecture ne doit différer que par les verdicts et notes reportés.
++        if lire_paquet(temporaire) != (annotateur, attendues):
++            raise ConfigError(
++                "annotations",
++                f"{paquet.name} : mise en forme non prise en charge, rien n'est écrit",
++            )
++        if complet:
++            charger_fichier(temporaire)
++        shutil.copymode(cible, temporaire)
++        temporaire.replace(cible)
++    finally:
++        temporaire.unlink(missing_ok=True)
+diff --git a/scripts/page_annotation.py b/src/wavelibrarian/report/page_annotation.py
+similarity index 50%
+rename from scripts/page_annotation.py
+rename to src/wavelibrarian/report/page_annotation.py
+index a385117..f324522 100644
+--- a/scripts/page_annotation.py
++++ b/src/wavelibrarian/report/page_annotation.py
+@@ -1,38 +1,36 @@
+-"""Génère une page HTML d'annotation lisible (autonome, hors ligne) à partir d'un paquet YAML.
++"""Page HTML d'annotation, autonome et hors ligne, à partir d'un paquet (FR-38).
+ 
+-Usage :
+-`uv run python scripts/page_annotation.py corpora/minicorpus/annotations/anael.yaml page.html`
+-
+-La page garde la progression dans le navigateur et exporte `verdicts-<annotateur>.json`,
+-à reporter dans le paquet avec `scripts/importer_verdicts.py`.
++La page est à l'aveugle (aucun verdict), sans surlignage ; elle garde la saisie dans le navigateur
++et exporte `verdicts-<annotateur>.json`, que `wl annotations importer` reporte dans le paquet.
+ """
+ 
+ # ruff: noqa: E501 (page HTML embarquée)
+ import json
+-import sys
++import re
++from pathlib import Path
++from typing import Any
+ 
+-import yaml
++from wavelibrarian.core.errors import ConfigError
++from wavelibrarian.core.ids import sha16
++from wavelibrarian.report.paquet import donnees_par_reponse, lire_paquet
+ 
+-src, out = sys.argv[1], sys.argv[2]
+-data = yaml.safe_load(open(src, encoding="utf-8"))
+-groups: dict[str, dict] = {}
+-for r in data["annotations"]:
+-    g = groups.setdefault(r["answer_id"], {"id": r["answer_id"], "criteria": []})
+-    for k in ("question", "reference_answer", "answer", "reference_passages", "context_passages"):
+-        if r.get(k) and not g.get(k):
+-            g[k] = r[k]
+-    g["criteria"].append(r["criterion"])
+-items = sorted(groups.values(), key=lambda g: (g["id"].rsplit("/", 1)[1], g["id"]))
+-payload = json.dumps({"annotator": data["annotator"], "items": items}, ensure_ascii=False)
+-payload = payload.replace("</", "<\\/")
++# Ordre des blocs à l'écran : la fidélité d'abord, avant que la réponse de référence soit lue.
++ORDRE = ("faithfulness", "correctness", "completeness")
++# Liste blanche des clés du paquet qui entrent dans la page, les autres selon les Critères.
++CLES = ("question", "answer")
++CLES_PAR_CRITERE = {
++    "faithfulness": ("context_passages",),
++    "correctness": ("reference_answer", "reference_passages"),
++    "completeness": ("reference_answer", "reference_passages"),
++}
+ 
+ HTML = r"""<!doctype html>
+ <html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>Annotation des Juges</title>
+ <style>
+-:root{--bg:#f6f5f2;--card:#fff;--ink:#1d1d1b;--mute:#6b6a66;--line:#e2e0da;--acc:#2f5d8a;--yes:#2e7d4f;--no:#b23b3b;--mark:#ffe58a;--soft:#eef2f6}
+-@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#17181a;--card:#212225;--ink:#ecebe7;--mute:#a19f99;--line:#34353a;--acc:#7fb0e0;--yes:#5cc28a;--no:#e27272;--mark:#6b5a12;--soft:#2a2d33}}
+-:root[data-theme="dark"]{--bg:#17181a;--card:#212225;--ink:#ecebe7;--mute:#a19f99;--line:#34353a;--acc:#7fb0e0;--yes:#5cc28a;--no:#e27272;--mark:#6b5a12;--soft:#2a2d33}
++:root{--bg:#f6f5f2;--card:#fff;--ink:#1d1d1b;--mute:#6b6a66;--line:#e2e0da;--acc:#2f5d8a;--yes:#2e7d4f;--no:#b23b3b;--na:#6b6a66;--soft:#eef2f6}
++@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#17181a;--card:#212225;--ink:#ecebe7;--mute:#a19f99;--line:#34353a;--acc:#7fb0e0;--yes:#5cc28a;--no:#e27272;--na:#8a8883;--soft:#2a2d33}}
++:root[data-theme="dark"]{--bg:#17181a;--card:#212225;--ink:#ecebe7;--mute:#a19f99;--line:#34353a;--acc:#7fb0e0;--yes:#5cc28a;--no:#e27272;--na:#8a8883;--soft:#2a2d33}
+ *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,Segoe UI,sans-serif}
+ main{max-width:860px;margin:0 auto;padding:16px}
+ header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+@@ -41,18 +39,18 @@ h1{font-size:20px;margin:0;flex:1}
+ .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px;margin-bottom:14px}
+ .lbl{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--mute);margin:0 0 2px}
+ .q{font-size:18px;font-weight:600;margin:0 0 14px}
+-.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:600px){.pair{grid-template-columns:1fr}}
+-.box{background:var(--soft);border-radius:8px;padding:10px 12px}.box p{margin:0;font-size:17px}
++.box{background:var(--soft);border-radius:8px;padding:10px 12px;margin-bottom:12px}.box p{margin:0;font-size:17px;white-space:pre-wrap}
+ .crit{border-top:1px solid var(--line);padding:12px 0 4px}
+ .crit h3{margin:0;font-size:16px}.crit .help{color:var(--mute);font-size:14px;margin:2px 0 8px}
+ .btns{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+ button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:8px;padding:6px 14px;cursor:pointer}
+ button.y[aria-pressed=true]{background:var(--yes);color:#fff;border-color:var(--yes)}
+ button.n[aria-pressed=true]{background:var(--no);color:#fff;border-color:var(--no)}
++button.x[aria-pressed=true]{background:var(--na);color:#fff;border-color:var(--na)}
+ input.note{flex:1;min-width:180px;font:inherit;font-size:14px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+-details{margin-top:12px}summary{cursor:pointer;color:var(--acc)}
++details{margin:8px 0 12px}summary{cursor:pointer;color:var(--acc)}
+ .ctx{font-size:14px;white-space:pre-wrap;background:var(--soft);border-radius:8px;padding:8px 10px;margin:8px 0}
+-mark{background:var(--mark);color:inherit}
++.empty{color:var(--mute);font-style:italic}
+ nav{display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap}
+ .guide{font-size:14px}.guide li{margin:2px 0}
+ .done{color:var(--yes);font-weight:600}
+@@ -62,52 +60,47 @@ nav{display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap}
+ <details class="card guide" id="guide"><summary>Comment annoter (2 min de lecture)</summary>
+ <p>Le corpus est <b>fictif</b> (l'archipel de Vaelmor) : personne ne connaît les réponses, et ce n'est pas nécessaire. Chaque verdict est une <b>comparaison de textes</b> :</p>
+ <ul>
+-<li><b>Exacte</b> : la réponse du système dit-elle la même chose que la réponse attendue ? Une autre formulation compte comme exacte.</li>
+-<li><b>Complète</b> : contient-elle <i>tous</i> les éléments de la réponse attendue ? Il en manque un : Non.</li>
+-<li><b>Fidèle aux extraits</b> : tout ce qu'elle affirme se lit-il dans les extraits que le système a reçus (déroulez-les, les mots de la réponse y sont surlignés) ? On ne juge pas si c'est juste, seulement si rien n'est inventé.</li>
+-<li>Réponse « je ne sais pas » : Exacte Non, Complète Non, Fidèle Oui (elle n'affirme rien).</li>
++<li><b>Fidèle aux extraits</b> : <i>tout</i> ce que la Réponse affirme doit être étayé par les extraits que le système a reçus. Une Réponse qui n'affirme rien est <b>Sans objet</b>. Une Réponse fidèle à un extrait faux reste <b>fidèle</b>.</li>
++<li><b>Exacte</b> : la Réponse dit-elle la même chose que la réponse de référence ? Une autre formulation compte comme exacte.</li>
++<li><b>Complète</b> : contient-elle <i>tous</i> les éléments de la réponse de référence ? Il en manque un : Non.</li>
++<li><b>Sans objet</b> : le Critère ne s'applique pas.</li>
+ </ul>
+-<p>Les Réponses sont triées par Question : la même Question revient pour plusieurs systèmes. Raccourcis : <b>←/→</b> pour naviguer. Votre progression est gardée dans ce navigateur. À la fin, « Télécharger mes verdicts » et prévenez Claude.</p></details>
++<p>Les Réponses sont triées par Question : la même Question revient pour plusieurs systèmes. Raccourcis : <b>←/→</b> pour naviguer. Votre progression est gardée dans ce navigateur. À la fin, « Télécharger mes verdicts », puis <code>wl annotations importer</code>.</p></details>
+ <div id="view"></div>
+ <nav><button id="prev">← Précédente</button><button id="next">Suivante →</button></nav>
+ </main>
+ <script>
+ const DATA=__DATA__;
+-const KEY="wl-annot-"+DATA.annotator;
+-const LABELS={correctness:["Exacte ?","Dit-elle la même chose que la réponse attendue ?"],
+-completeness:["Complète ?","Contient-elle tous les éléments de la réponse attendue ?"],
+-faithfulness:["Fidèle aux extraits ?","Tout ce qu'elle affirme se lit-il dans les extraits reçus par le système (ci-dessous) ? On ne juge pas si c'est juste."]};
++const KEY=__KEY__;
++const LABELS={faithfulness:["Fidèle aux extraits ?","Tout ce que la Réponse affirme doit être étayé par les extraits ci-dessous. Une Réponse qui n'affirme rien : Sans objet. Une Réponse fidèle à un extrait faux : fidèle (Oui)."],
++correctness:["Exacte ?","Dit-elle la même chose que la réponse de référence ?"],
++completeness:["Complète ?","Contient-elle tous les éléments de la réponse de référence ?"]};
+ let st={};try{st=JSON.parse(localStorage.getItem(KEY)||"{}")}catch(e){}
+ let pos=0;try{pos=+localStorage.getItem(KEY+"-pos")||0}catch(e){}
+ const total=DATA.items.reduce((s,i)=>s+i.criteria.length,0);
+ const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(st));localStorage.setItem(KEY+"-pos",pos)}catch(e){}};
+ const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+-const norm=s=>s.normalize("NFD").replace(/[̀-ͯ]/g,"").toLowerCase();
+-function hl(text,answer){
+-  const words=[...new Set(norm(answer).match(/[a-z0-9]{4,}/g)||[])];
+-  let t=esc(text); if(!words.length) return t;
+-  const n=norm(t); let out="",i=0; const re=new RegExp("\\b("+words.join("|")+")","g"); let m;
+-  while((m=re.exec(n))){ // norm() garde les longueurs pour le latin courant
+-    let j=m.index; while(j<n.length&&/[a-z0-9]/.test(n[j]))j++;
+-    out+=t.slice(i,m.index)+"<mark>"+t.slice(m.index,j)+"</mark>"; i=j; re.lastIndex=j;}
+-  return out+t.slice(i);}
++const passages=(l,label)=>(l||[]).map((p,i)=>`<div class="ctx">${label?`<b>${label}${i+1}</b> `:""}${esc(p)}</div>`).join("");
+ function render(){
+   const it=DATA.items[pos]; const done=Object.values(st).filter(v=>v.verdict).length;
+   document.getElementById("count").innerHTML=(done===total?'<span class="done">Terminé ✓ </span>':"")+`Réponse ${pos+1}/${DATA.items.length} · ${done}/${total} verdicts`;
+   document.getElementById("prog").style.width=(100*done/total)+"%";
+   const qid=it.id.split("/").pop();
++  const empty=!String(it.answer??"").trim();
+   let h=`<div class="card"><p class="lbl">Question ${esc(qid)}</p><p class="q">${esc(it.question)}</p>
+-  <div class="pair"><div><p class="lbl">Réponse attendue</p><div class="box"><p>${esc(it.reference_answer)}</p></div></div>
+-  <div><p class="lbl">Réponse du système</p><div class="box"><p>${esc(it.answer)}</p></div></div></div>`;
++  <p class="lbl">Réponse du système</p><div class="box">${empty?'<p class="empty">Réponse vide : le système n’a rien répondu.</p>':`<p>${esc(it.answer)}</p>`}</div>`;
+   for(const c of it.criteria){const k=it.id+"|"+c, v=st[k]||{};
+-    h+=`<div class="crit"><h3>${LABELS[c][0]}</h3><p class="help">${LABELS[c][1]}</p><div class="btns">
++    h+=`<div class="crit"><h3>${LABELS[c][0]}</h3><p class="help">${LABELS[c][1]}</p>`;
++    if(c==="faithfulness"){const ctx=it.context_passages||[];
++      h+=`<details open><summary>Extraits reçus par le système (${ctx.length})</summary>${passages(ctx,"S")||"<p>Aucun extrait.</p>"}</details>`;}
++    else{const ref=it.reference_passages||[];
++      h+=`<p class="lbl">Réponse de référence</p><div class="box"><p>${esc(it.reference_answer)}</p></div>`;
++      if(ref.length) h+=`<details><summary>D'où vient la réponse de référence</summary>${passages(ref,"")}</details>`;}
++    h+=`<div class="btns">
+     <button class="y" data-k="${esc(k)}" data-v="yes" aria-pressed="${v.verdict==="yes"}">Oui</button>
+     <button class="n" data-k="${esc(k)}" data-v="no" aria-pressed="${v.verdict==="no"}">Non</button>
++    <button class="x" data-k="${esc(k)}" data-v="na" aria-pressed="${v.verdict==="na"}">Sans objet</button>
+     <input class="note" data-k="${esc(k)}" placeholder="Note (facultative)" value="${esc(v.note||"")}"></div></div>`;}
+-  const ctx=it.context_passages||[];
+-  h+=`<details ${it.criteria.includes("faithfulness")?"open":""}><summary>Extraits reçus par le système (${ctx.length})</summary>${ctx.map(p=>`<div class="ctx">${hl(p,it.answer||"")}</div>`).join("")||"<p>Aucun extrait.</p>"}</details>`;
+-  const ref=it.reference_passages||[];
+-  if(ref.length) h+=`<details><summary>D'où vient la réponse attendue</summary>${ref.map(p=>`<div class="ctx">${esc(p)}</div>`).join("")}</details>`;
+   document.getElementById("view").innerHTML=h+"</div>";
+   document.getElementById("prev").disabled=pos===0; document.getElementById("next").disabled=pos===DATA.items.length-1;}
+ document.addEventListener("click",e=>{const b=e.target.closest("button[data-v]");if(!b)return;
+@@ -120,6 +113,46 @@ document.getElementById("exp").onclick=()=>{const blob=new Blob([JSON.stringify(
+   const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download="verdicts-"+DATA.annotator+".json"; a.click();};
+ if(!Object.keys(st).length) document.getElementById("guide").open=true;
+ render();
+-</script></body></html>"""
+-open(out, "w", encoding="utf-8").write(HTML.replace("__DATA__", payload))
+-print(out, len(items), "réponses")
++</script></body></html>
++"""
++
++
++def donnees_de_page(paquet: Path) -> dict[str, Any]:
++    """Données embarquées : `annotator` et `items` (un par Réponse, triés par Question), limités à
++    la liste blanche. Ni verdict ni note. `ConfigError` si le paquet est illisible ou vide."""
++    annotateur, lignes = lire_paquet(paquet)
++    if not lignes:
++        raise ConfigError("annotations", f"{paquet.name} : aucune ligne à annoter")
++    donnees = donnees_par_reponse(lignes)
++    criteres: dict[str, set[str]] = {}
++    for ligne in lignes:
++        criteres.setdefault(ligne["answer_id"], set()).add(ligne["criterion"])
++    items: list[dict[str, Any]] = []
++    for aid in sorted(criteres, key=lambda a: (a.rsplit("/", 1)[-1], a)):
++        presents = [c for c in ORDRE if c in criteres[aid]]
++        permises = set(CLES).union(*(CLES_PAR_CRITERE[c] for c in presents))
++        item: dict[str, Any] = {"id": aid, "criteria": presents}
++        item.update({k: v for k, v in donnees[aid].items() if k in permises})
++        items.append(item)
++    return {"annotator": annotateur, "items": items}
++
++
++def _pour_script(valeur: Any) -> str:
++    """JSON sûr dans un élément `<script>` : sans `<`, ni `</script>` ni `<!--` ne le coupent."""
++    return json.dumps(valeur, ensure_ascii=False, default=str).replace("<", "\\u003c")
++
++
++def generer_page(paquet: Path, vers: Path) -> None:
++    """Écrit la page dans `vers` (remplacée si elle existe). `ConfigError` si le paquet est
++    invalide ou si `vers` est le paquet ; `OSError` si l'écriture échoue."""
++    donnees = donnees_de_page(paquet)
++    if vers.resolve() == paquet.resolve() or (vers.exists() and vers.samefile(paquet)):
++        raise ConfigError("vers", f"{vers} est le paquet lui-même")
++    charge = _pour_script(donnees)
++    # La saisie du navigateur est propre à l'annotateur et au contenu : deux paquets ne se mêlent pas.
++    cle = _pour_script(f"wl-annot-{donnees['annotator']}-{sha16('page', charge)}")
++    # En une passe : `__KEY__` ou `__DATA__` dans un texte ou un nom du paquet reste intact.
++    valeurs = {"__KEY__": cle, "__DATA__": charge}
++    page = re.sub("__KEY__|__DATA__", lambda m: valeurs[m.group()], HTML)
++    vers.parent.mkdir(parents=True, exist_ok=True)
++    vers.write_text(page, encoding="utf-8", newline="\n")
+diff --git a/src/wavelibrarian/report/paquet.py b/src/wavelibrarian/report/paquet.py
+index 031dfc9..59b5d84 100644
+--- a/src/wavelibrarian/report/paquet.py
++++ b/src/wavelibrarian/report/paquet.py
+@@ -1,19 +1,24 @@
+-"""Paquet d'annotation : export d'une Exécution terminée, un fichier par annotateur (FR-38, §4.6).
++"""Paquets d'annotation : export d'une Exécution terminée, double annotation (FR-38, §4.6).
+ 
+ Le paquet reprend le format de `contracts.md` §4.6 (`annotator`, `annotations` de `answer_id`,
+ `criterion`, `verdict`, `note`) et y ajoute des clés de contexte en lecture seule, que le chargeur
+-de la story 5.1 ignore : `question`, `reference_answer`, `answer` et `cited_anchors` sur chaque
+-ligne ; sur la première ligne de chaque Réponse, `reference_passages` (texte des Ancrages de
+-référence) et `context_passages` (Passages fournis au Generator). C'est ce que reçoivent les Juges
+-(`JudgeInput`), rien de plus. `verdict` est vide (`""`) ; l'annotateur y met `yes` ou `no`. Le
+-tirage est stable à graine égale (AD-20) : la graine de l'Expérience (ou celle donnée) est dérivée
+-par `sha16("annotation", graine)`.
++de la story 5.1 ignore. Les données propres à une Réponse (`DONNEES_DE_REPONSE`) ne figurent que
++sur sa première ligne ; `cited_anchors` (identifiants) est sur chaque ligne. Les listes identiques
++et les textes longs sont écrits une fois puis repris par alias YAML. L'en-tête `[Sn] (identifiants)`
++d'un extrait est retiré quand `n` est son rang ; à cela près, le paquet donne ce que reçoivent les
++Juges (`JudgeInput`), rien de plus. `verdict` est vide (`""`) ; l'annotateur y met `yes`, `no` ou
++`na`.
++
++`exporter_paquet` tire des Réponses par strates (Configuration, Type de question) ;
++`exporter_depuis` tire des lignes annotées d'un paquet, par strates de Critère. Le tirage est stable
++à graine égale (AD-20) : la graine est dérivée par `sha16("annotation", graine)`.
+ """
+ 
+ import math
++import os
+ import random
+ import re
+-from collections.abc import Callable
++from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+ from dataclasses import dataclass, field
+ from pathlib import Path
+ from typing import Any
+@@ -25,6 +30,7 @@ from wavelibrarian.core.ids import sha16
+ from wavelibrarian.core.types import Answer, Question
+ from wavelibrarian.report.ancrages import ResolveurCorpus, resolveur_de
+ from wavelibrarian.report.lecture import charger
++from wavelibrarian.scoring.calibration import CRITERES, VERDICTS, lire_yaml
+ from wavelibrarian.scoring.panel import criteres_juges
+ 
+ TERMINEES = ("completed", "completed_with_errors")
+@@ -36,14 +42,33 @@ RESERVES = frozenset(
+ ENTETE = (
+     "# Paquet d'annotation (contracts.md §4.6) : remplacer chaque verdict '' par yes, no ou\n"
+     "# na (sans objet : le Critère ne s'applique pas, p. ex. fidélité d'une Réponse vide).\n"
+-    "# Les clés question, reference_answer, answer, cited_anchors, reference_passages et\n"
+-    "# context_passages aident à annoter (ce que reçoivent les Juges) ; elles sont ignorées au\n"
+-    "# chargement. Les Passages ne figurent que sur la première ligne de chaque Réponse.\n"
++    "# Les clés question, answer, reference_answer, context_passages et reference_passages ne\n"
++    "# figurent que sur la première ligne de chaque Réponse ; elles et cited_anchors aident à\n"
++    "# annoter et sont ignorées au chargement. `&id001` nomme un texte ou une liste que\n"
++    "# `*id001` reprend plus loin. `wl annotations page` en fait une page plus lisible.\n"
++)
++DONNEES_DE_REPONSE = (
++    "question",
++    "answer",
++    "reference_answer",
++    "context_passages",
++    "reference_passages",
+ )
++GRAINE_PAR_DEFAUT = 42  # `--depuis` sans `--graine` : pas d'Expérience à lire
++# Au-delà de cette longueur, un texte répété est écrit une fois puis repris par alias.
++TEXTE_LONG = 100
++EN_TETE_EXTRAIT = re.compile(r"\[S(\d+)\] \([^()]*#[^()]*\)[ \n]")
+ 
+ 
+ class _Dumper(yaml.SafeDumper):
+-    """Textes sur plusieurs lignes (Passages) en bloc littéral `|`, lisibles à l'annotation."""
++    """Textes sur plusieurs lignes (Passages) en bloc littéral `|`, alias pour les répétitions."""
++
++    def ignore_aliases(self, data: Any) -> bool:
++        if isinstance(data, str):
++            return len(data) <= TEXTE_LONG
++        if isinstance(data, list) and not data:
++            return True
++        return bool(super().ignore_aliases(data))
+ 
+ 
+ def _texte(dumper: yaml.SafeDumper, valeur: str) -> yaml.ScalarNode:
+@@ -61,9 +86,151 @@ class Paquet:
+     fichiers: dict[str, Path]  # annotateur -> fichier écrit
+     n_reponses: int  # Réponses retenues
+     n_doubles: int  # dont annotées par tous les annotateurs
+-    n_eligibles: int  # Réponses `ok` dont on a tiré
++    n_eligibles: int  # Réponses `ok` dont on a tiré (lignes annotées avec `--depuis`)
+     autres: list[Path] = field(default_factory=list)  # YAML laissés dans le dossier (écrasement)
+     alertes: list[str] = field(default_factory=list)  # Corpus relu : Ancrages non résolus, etc.
++    # strate -> (tirées, éligibles) : (Configuration, Type) ou (Critère,) avec `--depuis`
++    repartition: dict[tuple[str, ...], tuple[int, int]] = field(default_factory=dict)
++
++
++def sans_en_tete(extrait: str, rang: int) -> str:
++    """L'extrait sans son en-tête `[Sn] (identifiants)`, seulement si `n` est son rang (1, 2…)."""
++    m = EN_TETE_EXTRAIT.match(extrait)
++    return extrait[m.end() :] if m and int(m.group(1)) == rang else extrait
++
++
++def donnees_par_reponse(lignes: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
++    """Données de chaque Réponse, réunies depuis toutes ses lignes (ancien format compris), les
++    extraits débarrassés de leur en-tête."""
++    sortie: dict[str, dict[str, Any]] = {}
++    for ligne in lignes:
++        donnees = sortie.setdefault(ligne["answer_id"], {})
++        for cle in DONNEES_DE_REPONSE:
++            if cle in ligne and donnees.get(cle) in (None, "", []):
++                donnees[cle] = ligne[cle]
++    for donnees in sortie.values():
++        extraits = donnees.get("context_passages")
++        if isinstance(extraits, list):
++            donnees["context_passages"] = [
++                sans_en_tete(e, i) if isinstance(e, str) else e for i, e in enumerate(extraits, 1)
++            ]
++    return sortie
++
++
++def rendre_paquet(
++    annotateur: str,
++    lignes: Sequence[Mapping[str, Any]],
++    source: Iterable[Mapping[str, Any]] | None = None,
++) -> str:
++    """Rendu YAML commun aux deux exports : une entrée par ligne de `lignes`, dans leur ordre,
++    verdict et note repris tels quels ; les données des Réponses viennent de `source` (défaut :
++    `lignes`). Seules les clés connues sont écrites."""
++    donnees = donnees_par_reponse(lignes if source is None else source)
++    partages: dict[str | tuple[str, ...], Any] = {}
++
++    def partage(valeur: Any) -> Any:
++        """Rend le même objet Python pour deux valeurs égales : PyYAML en fait un alias."""
++        if isinstance(valeur, str):
++            return partages.setdefault(valeur, valeur)
++        if isinstance(valeur, list):
++            elements = [partage(v) for v in valeur]
++            if all(isinstance(v, str) for v in elements):
++                return partages.setdefault(tuple(elements), elements)
++            return elements
++        return valeur
++
++    entrees: list[dict[str, Any]] = []
++    vues: set[str] = set()
++    for ligne in lignes:
++        aid = ligne["answer_id"]
++        entree: dict[str, Any] = {
++            cle: ligne.get(cle, "") for cle in ("answer_id", "criterion", "verdict", "note")
++        }
++        if aid not in vues:
++            vues.add(aid)
++            for cle in DONNEES_DE_REPONSE:
++                if cle in donnees[aid]:
++                    entree[cle] = partage(donnees[aid][cle])
++        if "cited_anchors" in ligne:
++            entree["cited_anchors"] = partage(ligne["cited_anchors"])
++        entrees.append(entree)
++    corps = yaml.dump(
++        {"annotator": annotateur, "annotations": entrees},
++        Dumper=_Dumper,
++        allow_unicode=True,
++        sort_keys=False,
++        width=100,
++    )
++    return ENTETE + corps
++
++
++def lire_paquet(chemin: Path) -> tuple[str, list[dict[str, Any]]]:
++    """(annotateur, lignes) d'un paquet, verdicts vides permis. `ConfigError` s'il est illisible
++    ou mal formé."""
++    doc = lire_yaml(chemin)
++    if not isinstance(doc, dict):
++        raise ConfigError("annotations", f"{chemin.name} : un mapping est attendu à la racine")
++    annotateur = doc.get("annotator")
++    if not isinstance(annotateur, str) or not annotateur.strip():
++        raise ConfigError("annotator", f"{chemin.name} : annotateur manquant ou vide")
++    liste = doc.get("annotations")
++    if not isinstance(liste, list):
++        raise ConfigError("annotations", f"{chemin.name} : une liste est attendue")
++    for i, ligne in enumerate(liste):
++        base = f"annotations[{i}]"
++        if not isinstance(ligne, dict):
++            raise ConfigError(base, f"{chemin.name} : un mapping est attendu")
++        aid = ligne.get("answer_id")
++        if not isinstance(aid, str) or not aid:
++            raise ConfigError(
++                f"{base}.answer_id", f"{chemin.name} : identifiant de Réponse manquant"
++            )
++        if ligne.get("criterion") not in CRITERES:
++            raise ConfigError(
++                f"{base}.criterion",
++                f"{chemin.name} : Critère inconnu {ligne.get('criterion')!r}",
++            )
++    return annotateur, liste
++
++
++def repartir[K: Hashable](effectifs: Mapping[K, int], nombre: int) -> dict[K, int]:
++    """Répartit `min(nombre, total)` tirages entre les strates, au prorata de leurs effectifs
++    (plus forts restes, ex æquo dans l'ordre du mapping). Si `nombre` atteint le nombre de strates
++    non vides, chacune en reçoit au moins un, pris à la strate la plus au-dessus de son prorata."""
++    total = sum(effectifs.values())
++    n = max(0, min(nombre, total))
++    if n == 0:
++        return dict.fromkeys(effectifs, 0)
++    parts = {k: n * e // total for k, e in effectifs.items()}
++    restes = sorted(effectifs, key=lambda k: -(n * effectifs[k] % total))  # tri stable
++    for k in restes[: n - sum(parts.values())]:
++        parts[k] += 1
++    non_vides = [k for k, e in effectifs.items() if e > 0]
++    if n >= len(non_vides):
++        for k in non_vides:
++            if parts[k] == 0:
++                donneur = max(
++                    (d for d in non_vides if parts[d] > 1),
++                    key=lambda d: parts[d] * total - n * effectifs[d],
++                )
++                parts[donneur] -= 1
++                parts[k] = 1
++    return parts
++
++
++def _tirer_par_strates[E](
++    strates: Mapping[tuple[str, ...], list[E]], nombre: int, rng: random.Random
++) -> tuple[list[E], dict[tuple[str, ...], tuple[int, int]]]:
++    """(retenus, mélangés ; strate -> (tirés, éligibles)). Les strates sont triées puis mélangées :
++    sinon, à petit `nombre`, toutes les graines tireraient les mêmes."""
++    cles = sorted(strates)
++    rng.shuffle(cles)
++    parts = repartir({k: len(strates[k]) for k in cles}, nombre)
++    retenus: list[E] = []
++    for k in cles:
++        retenus += rng.sample(strates[k], parts[k])
++    rng.shuffle(retenus)
++    return retenus, {k: (parts[k], len(strates[k])) for k in sorted(strates)}
+ 
+ 
+ def graine_de_tirage(graine: int) -> int:
+@@ -90,6 +257,40 @@ def _yaml_du_dossier(vers: Path) -> list[Path]:
+     return sorted(f for f in vers.iterdir() if f.is_file() and f.suffix in (".yaml", ".yml"))
+ 
+ 
++def _refuser_dossier_rempli(vers: Path, ecraser: bool) -> list[Path]:
++    """YAML déjà dans `vers` ; `ConfigError` s'il y en a et que `ecraser` est faux."""
++    presents = _yaml_du_dossier(vers)
++    if presents and not ecraser:
++        noms = ", ".join(f.name for f in presents)
++        raise ConfigError(
++            "vers", f"{vers} contient déjà des annotations ({noms}) : --ecraser pour les remplacer"
++        )
++    return presents
++
++
++def _ecrire(vers: Path, textes: Mapping[str, str]) -> dict[str, Path]:
++    """Écrit tous les fichiers temporaires, puis les renomme : avec `--ecraser`, un paquet déjà
++    annoté n'est jamais tronqué par une écriture interrompue."""
++    vers.mkdir(parents=True, exist_ok=True)
++    fichiers = {nom: vers / f"{nom}.yaml" for nom in textes}
++    # Sans suffixe `.yaml` : un résidu ne serait pas chargé par `wl calibrer`.
++    temporaires = {nom: vers / f"{nom}.yaml.{os.getpid()}.tmp" for nom in textes}
++    try:
++        for nom, texte in textes.items():
++            temporaires[nom].write_text(texte, encoding="utf-8", newline="\n")
++        for nom, temporaire in temporaires.items():
++            temporaire.replace(fichiers[nom])
++    finally:
++        for temporaire in temporaires.values():
++            temporaire.unlink(missing_ok=True)
++    return fichiers
++
++
++def _autres(presents: list[Path], fichiers: Mapping[str, Path]) -> list[Path]:
++    ecrits = {p.name.casefold() for p in fichiers.values()}
++    return [f for f in presents if f.name.casefold() not in ecrits]
++
++
+ def exporter_paquet(
+     run_dir: Path,
+     vers: Path,
+@@ -102,9 +303,10 @@ def exporter_paquet(
+     textes_reference: TextesReference | None = None,
+     wl_home: Path | None = None,
+ ) -> Paquet:
+-    """Écrit `vers/<annotateur>.yaml` pour chaque annotateur. `ConfigError` si un réglage est
+-    invalide, si l'Exécution n'est pas terminée ou n'a aucune Réponse `ok`, ou si `vers` contient
+-    déjà un YAML (verdicts saisis, chargés aussi par `wl calibrer`) et que `ecraser` est faux.
++    """Écrit `vers/<annotateur>.yaml` pour chaque annotateur : `nombre` Réponses tirées par strates
++    (Configuration, Type de question). `ConfigError` si un réglage est invalide, si l'Exécution
++    n'est pas terminée ou n'a aucune Réponse `ok`, ou si `vers` contient déjà un YAML (verdicts
++    saisis, chargés aussi par `wl calibrer`) et que `ecraser` est faux.
+ 
+     `textes_reference` : texte des Ancrages de référence d'une Réponse (injecté par les tests) ;
+     sinon, avec `wl_home`, le Corpus est relu comme pour le Rapport (empreinte du manifeste
+@@ -114,12 +316,7 @@ def exporter_paquet(
+     if not 0.0 <= part_double <= 1.0:
+         raise ConfigError("part_double", f"{part_double} hors de [0, 1]")
+     _valider_annotateurs(annotateurs)
+-    presents = _yaml_du_dossier(vers)
+-    if presents and not ecraser:
+-        noms = ", ".join(f.name for f in presents)
+-        raise ConfigError(
+-            "vers", f"{vers} contient déjà des annotations ({noms}) : --ecraser pour les remplacer"
+-        )
++    presents = _refuser_dossier_rempli(vers, ecraser)
+     ex = charger(run_dir)
+     statut = ex.manifeste.get("status")
+     if statut not in TERMINEES:
+@@ -131,7 +328,12 @@ def exporter_paquet(
+         raise ConfigError("run", "aucune Réponse `ok` à annoter")
+     base = ex.experience.seed if graine is None else graine
+     rng = random.Random(graine_de_tirage(base))
+-    retenues = rng.sample(eligibles, min(nombre, len(eligibles)))
++    strates: dict[tuple[str, ...], list[str]] = {}
++    for aid in eligibles:
++        rep = ex.reponses[aid]
++        cle = (rep.config_id, str(ex.jeu[rep.question_id].type))
++        strates.setdefault(cle, []).append(aid)
++    retenues, repartition = _tirer_par_strates(strates, nombre, rng)
+     n_doubles = math.floor(len(retenues) * part_double + 0.5) if len(annotateurs) > 1 else 0
+     lignes: dict[str, list[str]] = {nom: [] for nom in annotateurs}
+     for i, aid in enumerate(retenues):
+@@ -155,39 +357,116 @@ def exporter_paquet(
+         rep = ex.reponses[aid]
+         q = ex.jeu[rep.question_id]
+         references[aid] = texte_de(rep, q) if texte_de is not None else []
+-    vers.mkdir(parents=True, exist_ok=True)
+-    fichiers: dict[str, Path] = {}
++    textes: dict[str, str] = {}
+     for nom, ids in lignes.items():
+         entrees: list[dict[str, Any]] = []
+         for aid in sorted(ids):
+             rep = ex.reponses[aid]
+             question = ex.jeu[rep.question_id]
+-            for n, critere in enumerate(criteres_juges(question)):
+-                entree: dict[str, Any] = {
+-                    "answer_id": aid,
+-                    "criterion": critere,
+-                    "verdict": "",
+-                    "note": "",
+-                    "question": question.text,
+-                    "reference_answer": question.reference_answer,
+-                    "answer": rep.text,
+-                    "cited_anchors": [c.anchor_id for c in rep.citations],
+-                }
+-                if n == 0:
+-                    entree["reference_passages"] = list(references[aid])
+-                    entree["context_passages"] = list(rep.context_texts)
+-                entrees.append(entree)
+-        chemin = vers / f"{nom}.yaml"
+-        corps = yaml.dump(
+-            {"annotator": nom, "annotations": entrees},
+-            Dumper=_Dumper,
+-            allow_unicode=True,
+-            sort_keys=False,
+-            width=100,
+-        )
+-        chemin.write_text(ENTETE + corps, encoding="utf-8", newline="\n")
+-        fichiers[nom] = chemin
+-    ecrits = {p.name.casefold() for p in fichiers.values()}
+-    autres = [f for f in presents if f.name.casefold() not in ecrits]
++            for critere in criteres_juges(question):
++                entrees.append(
++                    {
++                        "answer_id": aid,
++                        "criterion": critere,
++                        "verdict": "",
++                        "note": "",
++                        "question": question.text,
++                        "answer": rep.text,
++                        "reference_answer": question.reference_answer,
++                        "context_passages": list(rep.context_texts),
++                        "reference_passages": list(references[aid]),
++                        "cited_anchors": [c.anchor_id for c in rep.citations],
++                    }
++                )
++        textes[nom] = rendre_paquet(nom, entrees)
++    fichiers = _ecrire(vers, textes)
+     alertes = resolveur.alertes() if resolveur is not None else []
+-    return Paquet(fichiers, len(retenues), n_doubles, len(eligibles), autres, alertes)
++    return Paquet(
++        fichiers,
++        len(retenues),
++        n_doubles,
++        len(eligibles),
++        _autres(presents, fichiers),
++        alertes,
++        repartition,
++    )
++
++
++def verifier_run_source(source: Path, run_id: str) -> None:
++    """`ConfigError` si une ligne du paquet source n'est pas de l'Exécution `run_id`."""
++    _, lignes = lire_paquet(source)
++    for ligne in lignes:
++        if not ligne["answer_id"].startswith(f"{run_id}/"):
++            raise ConfigError(
++                "depuis", f"{ligne['answer_id']} n'appartient pas à l'Exécution {run_id}"
++            )
++
++
++def exporter_depuis(
++    source: Path,
++    vers: Path,
++    *,
++    annotateurs: list[str],
++    nombre: int = 30,
++    graine: int | None = None,
++    ecraser: bool = False,
++) -> Paquet:
++    """Paquet de double annotation : `nombre` lignes annotées de `source`, tirées par strates de
++    Critère, verdicts et notes vidés ; chaque annotateur reçoit les mêmes. `ConfigError`, sans rien
++    écrire, si la source est illisible ou sans ligne annotée, si un annotateur est celui de la
++    source, si `vers` contient un YAML sans `ecraser` ou si une sortie viserait la source."""
++    if nombre < 1:
++        raise ConfigError("nombre", "au moins une ligne à annoter")
++    _valider_annotateurs(annotateurs)
++    auteur, lignes = lire_paquet(source)
++    if auteur.strip().casefold() in {n.casefold() for n in annotateurs}:
++        raise ConfigError("annotateurs", f"{auteur} a déjà annoté la source")
++    annotees: dict[tuple[str, str], dict[str, Any]] = {}
++    for ligne in lignes:
++        if ligne.get("verdict") in VERDICTS:
++            paire = (ligne["answer_id"], ligne["criterion"])
++            if paire in annotees:
++                raise ConfigError("depuis", f"ligne en doublon : {paire[0]} pour {paire[1]}")
++            annotees[paire] = ligne
++    if not annotees:
++        raise ConfigError("depuis", f"{source.name} : aucune ligne annotée")
++    for nom in annotateurs:
++        cible = vers / f"{nom}.yaml"
++        if cible.resolve() == source.resolve() or (cible.exists() and cible.samefile(source)):
++            raise ConfigError("vers", f"{cible} est le paquet source")
++    if vers.resolve() == source.resolve():
++        raise ConfigError("vers", f"{vers} est le paquet source")
++    presents = _refuser_dossier_rempli(vers, ecraser)
++
++    base = GRAINE_PAR_DEFAUT if graine is None else graine
++    strates: dict[tuple[str, ...], list[tuple[str, str]]] = {}
++    for paire in sorted(annotees):
++        strates.setdefault((paire[1],), []).append(paire)
++    retenues, repartition = _tirer_par_strates(
++        strates, nombre, random.Random(graine_de_tirage(base))
++    )
++    # L'ordre de la source n'est pas repris : tri par Réponse, puis par Critère.
++    retenues.sort(key=lambda c: (c[0], CRITERES.index(c[1])))
++    entrees: list[dict[str, Any]] = []
++    for aid, critere in retenues:
++        entree: dict[str, Any] = {
++            "answer_id": aid,
++            "criterion": critere,
++            "verdict": "",
++            "note": "",
++        }
++        if "cited_anchors" in annotees[(aid, critere)]:
++            entree["cited_anchors"] = annotees[(aid, critere)]["cited_anchors"]
++        entrees.append(entree)
++    fichiers = _ecrire(
++        vers, {nom: rendre_paquet(nom, entrees, source=lignes) for nom in annotateurs}
++    )
++    n_reponses = len({aid for aid, _ in retenues})
++    return Paquet(
++        fichiers,
++        n_reponses,
++        n_reponses if len(annotateurs) > 1 else 0,
++        len(annotees),
++        _autres(presents, fichiers),
++        repartition=repartition,
++    )
+diff --git a/src/wavelibrarian/scoring/calibration.py b/src/wavelibrarian/scoring/calibration.py
+index a68c692..ceebecc 100644
+--- a/src/wavelibrarian/scoring/calibration.py
++++ b/src/wavelibrarian/scoring/calibration.py
+@@ -67,7 +67,8 @@ def _lire_texte(chemin: Path) -> str:
+         raise ConfigError(str(chemin), f"lecture impossible : {exc}") from exc
+ 
+ 
+-def _lire_yaml(chemin: Path) -> Any:
++def lire_yaml(chemin: Path) -> Any:
++    """YAML lu sans booléens implicites (`yes`, `no` restent des chaînes), clés uniques."""
+     texte = _lire_texte(chemin)
+     try:
+         return yaml.load(texte, Loader=_Chargeur)  # noqa: S506 (dérivé de SafeLoader)
+@@ -79,7 +80,7 @@ def charger_fichier(
+     chemin: Path, deja: dict[Cle, VerdictValue] | None = None
+ ) -> dict[Cle, VerdictValue]:
+     """Lit un fichier d'annotateur. Chemins d'erreur : `annotations[3].criterion`."""
+-    doc = _lire_yaml(chemin)
++    doc = lire_yaml(chemin)
+     if not isinstance(doc, dict):
+         raise ConfigError("annotations", f"{chemin.name} : un mapping est attendu à la racine")
+     annotateur = doc.get("annotator")
+diff --git a/tests/unit/report/test_story_8_9.py b/tests/unit/report/test_story_8_9.py
+index ae05558..a9c0254 100644
+--- a/tests/unit/report/test_story_8_9.py
++++ b/tests/unit/report/test_story_8_9.py
+@@ -84,7 +84,11 @@ def test_export_prerempli_format_4_6(run_dir: Path, tmp_path: Path) -> None:
+     lignes = doc["annotations"]
+     criteres = {"correctness", "completeness", "faithfulness"}
+     assert lignes and {a["criterion"] for a in lignes} <= criteres
+-    assert all(a["verdict"] == "" and a["question"] and "answer" in a for a in lignes)
++    assert all(a["verdict"] == "" for a in lignes)
++    premieres = {a["answer_id"]: a for a in reversed(lignes)}
++    assert all(a["question"] and "answer" in a for a in premieres.values())
++    autres = [a for a in lignes if premieres[a["answer_id"]] is not a]
++    assert autres and all("question" not in a and "answer" not in a for a in autres)
+     assert all("cited_anchors" in a for a in lignes)
+     assert all(a["answer_id"].startswith(run_dir.name + "/") for a in lignes)
+     assert len({a["answer_id"] for a in lignes}) == 3
+@@ -250,16 +254,17 @@ def test_contexte_des_juges_dans_le_paquet(run_dir: Path, tmp_path: Path) -> Non
+     d = tmp_path / "p"
+     exporter_paquet(run_dir, d, annotateurs=["a"], nombre=500, textes_reference=references)
+     lignes = _lignes(d / "a.yaml")
+-    assert all("reference_answer" in a for a in lignes)
+     premieres: dict[str, dict[str, Any]] = {}
+     for a in lignes:
+         premieres.setdefault(a["answer_id"], a)
+     for aid, a in premieres.items():
+         qid = aid.rsplit("/", 1)[1]
+         assert a["reference_passages"] == [f"passage de référence de {qid}"]
+-        assert "context_passages" in a
++        assert "context_passages" in a and "reference_answer" in a
+     autres = [a for a in lignes if premieres[a["answer_id"]] is not a]
+-    assert autres and all("context_passages" not in a for a in autres)
++    assert autres and all(
++        "context_passages" not in a and "reference_answer" not in a for a in autres
++    )
+     # bm25_only fournit des Passages au Generator, no_context aucun.
+     assert any(a["context_passages"] for aid, a in premieres.items() if "/bm25/" in aid)
+     assert all(
+diff --git a/tests/unit/report/test_story_9_4.py b/tests/unit/report/test_story_9_4.py
+new file mode 100644
+index 0000000..d6cfa29
+--- /dev/null
++++ b/tests/unit/report/test_story_9_4.py
+@@ -0,0 +1,579 @@
++"""Story 9.4 : paquet raccourci et tiré par strates, double annotation, page et import."""
++
++import json
++import re
++from pathlib import Path
++from typing import Any
++
++import pytest
++import yaml
++from typer.testing import CliRunner
++
++from wavelibrarian.cli import app
++from wavelibrarian.core.errors import ConfigError
++from wavelibrarian.report.importer import importer_verdicts
++from wavelibrarian.report.page_annotation import donnees_de_page, generer_page
++from wavelibrarian.report.paquet import (
++    DONNEES_DE_REPONSE,
++    donnees_par_reponse,
++    exporter_depuis,
++    exporter_paquet,
++    rendre_paquet,
++    repartir,
++    sans_en_tete,
++)
++from wavelibrarian.scoring.calibration import charger_dossier, lire_yaml
++
++DEPOT = Path(__file__).resolve().parents[3]
++RACINE = DEPOT / "corpora" / "minicorpus"
++EXPERIENCE: dict[str, Any] = {
++    "experiment_id": "exp-9-4",
++    "seed": 42,
++    "profile": "test",
++    "corpus": str(RACINE / "corpus.yaml"),
++    "questions": str(RACINE / "questions.yaml"),
++    "split": "dev",
++    "max_questions": 4,
++    "tier": "all",
++    "conditions": ["standard"],
++    "retries": {"max_attempts": 1, "backoff_s": 0.0, "max_backoff_s": 0.0},
++    "configurations": [
++        {"id": "sans-contexte", "architecture": "no_context"},
++        {"id": "bm25", "architecture": "bm25_only"},
++    ],
++}
++LONG = "Un passage de référence assez long pour être repris par alias. " * 4
++
++
++@pytest.fixture(scope="module")
++def run_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
++    base = tmp_path_factory.mktemp("run-9-4")
++    home = base / "wl_home"
++    home.mkdir()
++    chemin = base / "exp.yaml"
++    chemin.write_text(yaml.safe_dump(EXPERIENCE, allow_unicode=True), encoding="utf-8")
++    mp = pytest.MonkeyPatch()
++    mp.setenv("WL_HOME", str(home))
++    try:
++        res = CliRunner().invoke(app, ["run", str(chemin)])
++        assert res.exit_code == 0, res.output
++        (dossier,) = [d for d in (home / "runs").iterdir() if d.is_dir()]
++    finally:
++        mp.undo()
++    return dossier
++
++
++def _ligne(aid: str, critere: str, verdict: str = "", **plus: Any) -> dict[str, Any]:
++    return {"answer_id": aid, "criterion": critere, "verdict": verdict, "note": "", **plus}
++
++
++def _source(chemin: Path, lignes: list[dict[str, Any]], annotateur: str = "anael") -> Path:
++    doc = {"annotator": annotateur, "annotations": lignes}
++    chemin.write_text(yaml.safe_dump(doc, allow_unicode=True, sort_keys=False), encoding="utf-8")
++    return chemin
++
++
++def _ancien(tmp_path: Path) -> Path:
++    """Ancien format : données répétées, contexte sur la seule première ligne (non annotée)."""
++    lignes = []
++    for i in range(3):
++        aid = f"run/bm25/q-00{i}"
++        commun = {
++            "question": f"Question {i} ?",
++            "answer": f"Réponse {i}",
++            "reference_answer": f"Attendu {i}",
++            "cited_anchors": ["d#p1", "d#p2"],
++        }
++        lignes.append(
++            _ligne(
++                aid,
++                "correctness",
++                "",
++                **commun,
++                context_passages=[f"[S1] (d#p1, d#p2) {LONG}{i}"],
++                reference_passages=[LONG],
++            )
++        )
++        lignes.append(_ligne(aid, "completeness", "no", **commun))
++        lignes.append(_ligne(aid, "faithfulness", "na", **commun))
++    lignes[1]["note"] = "indice secret"
++    lignes[1]["secret"] = "indice secret"
++    return _source(tmp_path / "source.yaml", lignes)
++
++
++# --- Rendu du paquet ------------------------------------------------------------------------------
++
++
++def test_donnees_de_reponse_sur_la_premiere_ligne_seule(run_dir: Path, tmp_path: Path) -> None:
++    assert DONNEES_DE_REPONSE == (
++        "question",
++        "answer",
++        "reference_answer",
++        "context_passages",
++        "reference_passages",
++    )
++    exporter_paquet(run_dir, tmp_path / "p", annotateurs=["a"], nombre=500)
++    doc = lire_yaml(tmp_path / "p" / "a.yaml")
++    vues: set[str] = set()
++    for ligne in doc["annotations"]:
++        presentes = set(DONNEES_DE_REPONSE) & set(ligne)
++        attendues = set() if ligne["answer_id"] in vues else set(DONNEES_DE_REPONSE)
++        assert presentes == attendues
++        assert all(isinstance(x, str) for x in ligne["cited_anchors"])
++        vues.add(ligne["answer_id"])
++    for ligne in doc["annotations"]:
++        ligne["verdict"] = "yes"
++    (tmp_path / "p" / "a.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
++    assert len(charger_dossier(tmp_path / "p").verdicts) == len(doc["annotations"])
++
++
++def test_listes_identiques_ecrites_une_fois(tmp_path: Path) -> None:
++    ancres = ["d#p1", "d#p2"]
++    lignes = [
++        _ligne("r/a", "correctness", cited_anchors=list(ancres), context_passages=[LONG]),
++        _ligne("r/a", "completeness", cited_anchors=list(ancres)),
++        _ligne("r/b", "correctness", cited_anchors=list(ancres), context_passages=[LONG]),
++        _ligne("r/c", "correctness", cited_anchors=[], context_passages=[]),
++    ]
++    texte = rendre_paquet("a", lignes)
++    assert texte.count("d#p1") == 1
++    assert re.search(r"context_passages: \*id\d+", texte)
++    assert re.search(r"cited_anchors: \*id\d+", texte) and "cited_anchors: []" in texte
++    relu = yaml.safe_load(texte)["annotations"]
++    assert [x["cited_anchors"] for x in relu] == [ancres, ancres, ancres, []]
++    assert relu[2]["context_passages"] == [LONG]
++
++
++@pytest.mark.parametrize(
++    ("extrait", "rang", "attendu"),
++    [
++        ("[S1] (d#p1) texte", 1, "texte"),
++        ("[S2] (d#p1, d#h/a/b) texte", 2, "texte"),
++        ("[S3] (d#p1) texte", 1, "[S3] (d#p1) texte"),  # contexte tronqué : rang différent
++        ("[S1] (sans identifiant) texte", 1, "[S1] (sans identifiant) texte"),
++        ("texte [S1] (d#p1) ", 1, "texte [S1] (d#p1) "),
++    ],
++)
++def test_en_tete_d_extrait(extrait: str, rang: int, attendu: str) -> None:
++    assert sans_en_tete(extrait, rang) == attendu
++
++
++def test_mesure_anael_au_moins_moitie_moins() -> None:
++    origine = (RACINE / "annotations" / "anael.yaml").read_text(encoding="utf-8")
++    lignes = lire_yaml(RACINE / "annotations" / "anael.yaml")["annotations"]
++    rendu = rendre_paquet("anael", lignes)
++    assert len({x["answer_id"] for x in lignes}) == 40
++    assert len(rendu) <= 0.5 * len(origine), (len(origine), len(rendu))
++    relu = yaml.safe_load(rendu)["annotations"]
++    assert [(x["answer_id"], x["criterion"]) for x in relu] == [
++        (x["answer_id"], x["criterion"]) for x in lignes
++    ]
++    assert donnees_par_reponse(relu) == donnees_par_reponse(lignes)
++
++
++# --- Tirage ---------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    ("effectifs", "nombre", "attendu"),
++    [
++        ({"a": 5, "b": 5, "c": 5}, 2, {"a": 1, "b": 1, "c": 0}),  # N < strates, ex æquo
++        ({"a": 1, "b": 3}, 10, {"a": 1, "b": 3}),  # N > total
++        ({"a": 97, "b": 2, "c": 1}, 10, {"a": 8, "b": 1, "c": 1}),  # strate dominante
++        ({"a": 6, "b": 3, "c": 1}, 5, {"a": 3, "b": 1, "c": 1}),
++        ({"a": 0, "b": 4}, 2, {"a": 0, "b": 2}),
++        ({"a": 2}, 0, {"a": 0}),
++        ({}, 3, {}),
++    ],
++)
++def test_repartir(effectifs: dict[str, int], nombre: int, attendu: dict[str, int]) -> None:
++    assert repartir(effectifs, nombre) == attendu
++
++
++def test_repartir_invariants() -> None:
++    for effectifs in ({1: 9, 2: 1, 3: 1, 4: 1}, {1: 50, 2: 7, 3: 3}, {1: 1, 2: 1, 3: 8}):
++        total = sum(effectifs.values())
++        for n in range(total + 3):
++            parts = repartir(effectifs, n)
++            assert sum(parts.values()) == min(n, total)
++            assert all(0 <= parts[k] <= effectifs[k] for k in effectifs)
++            if n >= len(effectifs):
++                assert min(parts.values()) >= 1
++
++
++def test_export_stratifie_et_stable(run_dir: Path, tmp_path: Path) -> None:
++    p = exporter_paquet(run_dir, tmp_path / "a", annotateurs=["x"], nombre=6, graine=3)
++    exporter_paquet(run_dir, tmp_path / "b", annotateurs=["x"], nombre=6, graine=3)
++    assert (tmp_path / "a" / "x.yaml").read_bytes() == (tmp_path / "b" / "x.yaml").read_bytes()
++    assert {c for c, _ in p.repartition} == {"bm25", "sans-contexte"}
++    assert sum(t for t, _ in p.repartition.values()) == 6
++    assert sum(e for _, e in p.repartition.values()) == p.n_eligibles
++    if len(p.repartition) <= 6:
++        assert all(t >= 1 for t, _ in p.repartition.values())
++
++
++# --- Double annotation ----------------------------------------------------------------------------
++
++
++def test_depuis_lignes_annotees_videes(tmp_path: Path) -> None:
++    source = _ancien(tmp_path)
++    p = exporter_depuis(source, tmp_path / "p", annotateurs=["bob", "eve"], nombre=4)
++    assert p.repartition == {("completeness",): (2, 3), ("faithfulness",): (2, 3)}
++    assert (p.n_eligibles, p.n_doubles) == (6, p.n_reponses)
++    texte = (tmp_path / "p" / "bob.yaml").read_text(encoding="utf-8")
++    assert "secret" not in texte
++    lignes = lire_yaml(tmp_path / "p" / "bob.yaml")["annotations"]
++    assert len(lignes) == 4
++    assert all(x["verdict"] == "" and x["note"] == "" for x in lignes)
++    assert {x["criterion"] for x in lignes} == {"completeness", "faithfulness"}
++    eve = lire_yaml(tmp_path / "p" / "eve.yaml")["annotations"]
++    assert eve == lignes
++    premieres = {x["answer_id"]: x for x in reversed(lignes)}
++    for aid, x in premieres.items():
++        # Le contexte était sur la ligne `correctness`, jamais tirée.
++        assert x["context_passages"] == [f"{LONG}{aid[-1]}"]
++        assert x["reference_passages"] == [LONG]
++    autres = [x for x in lignes if premieres[x["answer_id"]] is not x]
++    assert all(not set(DONNEES_DE_REPONSE) & set(x) for x in autres)
++
++
++def test_depuis_graine_42_par_defaut(tmp_path: Path) -> None:
++    source = _ancien(tmp_path)
++    for dossier, graine in (("a", None), ("b", 42)):
++        exporter_depuis(source, tmp_path / dossier, annotateurs=["b"], nombre=3, graine=graine)
++    assert (tmp_path / "a" / "b.yaml").read_bytes() == (tmp_path / "b" / "b.yaml").read_bytes()
++
++
++@pytest.mark.parametrize(
++    ("contenu", "noms", "message"),
++    [
++        (None, ["bob"], "lecture impossible"),
++        ("annotator: [", ["bob"], "YAML invalide"),
++        ("annotator: anael\nannotations: []\n", ["bob"], "aucune ligne annotée"),
++        ("ancien", ["ANAEL"], "a déjà annoté"),
++    ],
++)
++def test_depuis_refus_sans_ecriture(
++    tmp_path: Path, contenu: str | None, noms: list[str], message: str
++) -> None:
++    source = tmp_path / "source.yaml"
++    if contenu == "ancien":
++        _ancien(tmp_path)
++    elif contenu is not None:
++        source.write_text(contenu, encoding="utf-8")
++    args = ["annotations", "exporter", "--depuis", str(source), "--vers", str(tmp_path / "p")]
++    r = CliRunner().invoke(app, [*args, "--annotateurs", ",".join(noms)])
++    assert r.exit_code == 2, r.output
++    with pytest.raises(ConfigError, match=message):
++        exporter_depuis(source, tmp_path / "p", annotateurs=noms)
++    assert not (tmp_path / "p").exists()
++
++
++def test_depuis_ne_vise_pas_la_source_ni_un_dossier_rempli(tmp_path: Path) -> None:
++    source = _ancien(tmp_path).rename(tmp_path / "bob.yaml")
++    avant = source.read_bytes()
++    with pytest.raises(ConfigError, match="paquet source"):
++        exporter_depuis(source, tmp_path, annotateurs=["bob"], ecraser=True)
++    with pytest.raises(ConfigError, match="--ecraser"):
++        exporter_depuis(source, tmp_path, annotateurs=["eve"])
++    assert source.read_bytes() == avant and not (tmp_path / "eve.yaml").exists()
++
++
++def test_ecraser_interrompu_garde_la_saisie(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    source = _ancien(tmp_path)
++    d = tmp_path / "p"
++    d.mkdir()
++    saisie = _source(d / "bob.yaml", [_ligne("r/a", "correctness", "yes")], annotateur="bob")
++    avant = saisie.read_bytes()
++
++    def refuser(self: Path, cible: Path) -> Path:
++        raise PermissionError("fichier verrouillé")
++
++    monkeypatch.setattr(Path, "replace", refuser)
++    args = ["annotations", "exporter", "--depuis", str(source), "--vers", str(d), "--ecraser"]
++    r = CliRunner().invoke(app, [*args, "--annotateurs", "bob,eve"])
++    assert r.exit_code == 1 and "Paquet non écrit" in r.output
++    assert saisie.read_bytes() == avant
++    assert [f.name for f in d.iterdir()] == ["bob.yaml"]
++
++
++def test_depuis_cli_avertit_et_verifie_le_run(tmp_path: Path) -> None:
++    source = str(_ancien(tmp_path))
++    args = ["annotations", "exporter", "--depuis", source, "--annotateurs", "bob"]
++    r = CliRunner().invoke(app, [*args, "--vers", str(tmp_path / "p"), "--nombre", "50"])
++    assert r.exit_code == 0, r.output
++    assert "6 ligne(s) annotée(s) seulement, 50 demandée(s)" in r.output
++    assert "completeness : 3 / 3" in r.output
++    r = CliRunner().invoke(app, [*args, "run", "--vers", str(tmp_path / "q")])
++    assert r.exit_code == 0, r.output
++    r = CliRunner().invoke(app, [*args, "autre", "--vers", str(tmp_path / "z")])
++    assert r.exit_code == 2 and "n'appartient pas" in r.output
++    assert not (tmp_path / "z").exists()
++
++
++def test_exporter_codes_et_repartition(
++    run_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("WL_HOME", str(run_dir.parents[1]))
++    args = ["annotations", "exporter", run_dir.name, "--nombre", "4"]
++    r = CliRunner().invoke(app, [*args, "--vers", str(tmp_path / "p")])
++    assert r.exit_code == 0, r.output
++    assert "Répartition par strate (tirées / éligibles) :" in r.output
++    assert re.search(r"bm25 × \S+ : \d+ / \d+", r.output)
++    (tmp_path / "fichier").write_text("x", encoding="utf-8")
++    r = CliRunner().invoke(app, [*args, "--vers", str(tmp_path / "fichier")])
++    assert r.exit_code == 1 and "Paquet non écrit" in r.output
++    r = CliRunner().invoke(app, ["annotations", "exporter", "--vers", str(tmp_path / "q")])
++    assert r.exit_code == 2 and "--depuis" in r.output
++
++
++# --- Page -----------------------------------------------------------------------------------------
++
++
++def _pour_page(tmp_path: Path) -> Path:
++    return _source(
++        tmp_path / "paquet.yaml",
++        [
++            _ligne(
++                "r/bm25/q-002",
++                "correctness",
++                "yes",
++                question="</script><!-- Q",
++                answer="",
++                reference_answer="ATTENDU",
++                context_passages=["[S1] (d#p1) extrait"],
++                reference_passages=["REF"],
++                juge="VERDICT-JUGE",
++            ),
++            _ligne("r/bm25/q-002", "faithfulness", "no"),
++            _ligne(
++                "r/bm25/q-001",
++                "faithfulness",
++                question="Q1",
++                answer="A1",
++                reference_answer="CACHE-1",
++                reference_passages=["CACHE-2"],
++            ),
++        ],
++    )
++
++
++def test_donnees_de_page_liste_blanche(tmp_path: Path) -> None:
++    assert donnees_de_page(_pour_page(tmp_path)) == {
++        "annotator": "anael",
++        "items": [
++            {"id": "r/bm25/q-001", "criteria": ["faithfulness"], "question": "Q1", "answer": "A1"},
++            {
++                "id": "r/bm25/q-002",
++                "criteria": ["faithfulness", "correctness"],
++                "question": "</script><!-- Q",
++                "answer": "",
++                "reference_answer": "ATTENDU",
++                "context_passages": ["extrait"],
++                "reference_passages": ["REF"],
++            },
++        ],
++    }
++
++
++def test_page_autonome_et_sure(tmp_path: Path) -> None:
++    paquet = _pour_page(tmp_path)
++    vers = tmp_path / "page.html"
++    generer_page(paquet, vers)
++    page = vers.read_text(encoding="utf-8")
++    assert page.count("</script>") == 1 and "<!-- Q" not in page
++    for interdit in ("<mark", "mark{", "http://", "https://", "src=", "VERDICT-JUGE", "CACHE-"):
++        assert interdit not in page
++    assert "je ne sais pas" not in page
++    for valeur, libelle in (("yes", "Oui"), ("no", "Non"), ("na", "Sans objet")):
++        assert f'data-v="{valeur}"' in page and f">{libelle}</button>" in page
++    assert "Réponse vide" in page
++    assert "Tout ce que la Réponse affirme doit être étayé" in page
++    donnees = json.loads(page.split("const DATA=", 1)[1].split(";\nconst KEY=", 1)[0])
++    assert donnees == donnees_de_page(paquet)
++
++
++def _cle(paquet: Path, vers: Path) -> str:
++    generer_page(paquet, vers)
++    return vers.read_text(encoding="utf-8").split("const KEY=", 1)[1].split(";", 1)[0]
++
++
++def test_cle_locale_selon_annotateur_et_contenu(tmp_path: Path) -> None:
++    ligne = _ligne("r/q-001", "correctness", question="Q")
++    a = _source(tmp_path / "a.yaml", [ligne])
++    rempli = _source(tmp_path / "r.yaml", [{**ligne, "verdict": "yes"}])
++    autre = _source(tmp_path / "b.yaml", [{**ligne, "question": "Q2"}])
++    bob = _source(tmp_path / "c.yaml", [ligne], annotateur="bob")
++    cles = [_cle(p, tmp_path / "page.html") for p in (a, rempli, autre, bob)]
++    assert cles[0] == cles[1] and len(set(cles)) == 3
++    assert cles[0].startswith('"wl-annot-anael-')
++
++
++def test_reperes_du_gabarit_dans_le_paquet(tmp_path: Path) -> None:
++    lignes = [_ligne("r/q-001", "correctness", question="__KEY__ __DATA__")]
++    paquet = _source(tmp_path / "a.yaml", lignes, annotateur="a__DATA__")
++    assert _cle(paquet, tmp_path / "page.html").startswith('"wl-annot-a__DATA__-')
++    assert '"question": "__KEY__ __DATA__"' in (tmp_path / "page.html").read_text(encoding="utf-8")
++
++
++def test_page_codes_de_sortie(tmp_path: Path) -> None:
++    paquet = _pour_page(tmp_path)
++    avant = paquet.read_bytes()
++    base = ["annotations", "page", str(paquet), "--vers"]
++    assert CliRunner().invoke(app, [*base, str(tmp_path / "p.html")]).exit_code == 0
++    assert CliRunner().invoke(app, [*base, str(tmp_path / "p.html")]).exit_code == 0
++    assert CliRunner().invoke(app, [*base, str(tmp_path)]).exit_code == 1
++    assert CliRunner().invoke(app, [*base, str(paquet)]).exit_code == 2
++    assert paquet.read_bytes() == avant
++    absent = ["annotations", "page", str(tmp_path / "x.yaml"), "--vers", str(tmp_path / "x.html")]
++    assert CliRunner().invoke(app, absent).exit_code == 2
++    assert not (tmp_path / "x.html").exists()
++
++
++# --- Import ---------------------------------------------------------------------------------------
++
++PAQUET = (
++    "# commentaire conservé\n"
++    "annotator: anael\n"
++    "annotations:\n"
++    "- answer_id: r/q-001\n"
++    "  criterion: correctness\n"
++    "  verdict: ''\n"
++    "  note: ''\n"
++    "  question: 'Une {question 🌊 : été ?'\n"
++    "- answer_id: r/q-001\n"
++    "  criterion: completeness\n"
++    '  verdict: ""   # à saisir\n'
++    "  note:\n"
++    "- answer_id: r/q-001\n"
++    "  criterion: faithfulness\n"
++    "  answer: fin\n"
++)
++NOTE = 'il dit "non" : voilà\nseconde ligne 🌊\u2028fin\x85'
++
++
++def _json(chemin: Path, verdicts: dict[str, Any], annotateur: str = "anael") -> Path:
++    chemin.write_text(json.dumps({"annotator": annotateur, "verdicts": verdicts}), encoding="utf-8")
++    return chemin
++
++
++@pytest.mark.parametrize("nl", ["\n", "\r\n"])
++def test_import_ne_change_que_les_valeurs(tmp_path: Path, nl: str) -> None:
++    paquet = tmp_path / "anael.yaml"
++    paquet.write_bytes(PAQUET.replace("\n", nl).encode("utf-8"))
++    saisie = {
++        "r/q-001|correctness": {"verdict": "yes", "note": NOTE},
++        "r/q-001|completeness": {"verdict": "na", "note": "vu"},
++        "r/q-001|faithfulness": {"verdict": "no"},
++    }
++    assert importer_verdicts(paquet, _json(tmp_path / "v.json", saisie)) == (3, 0)
++    note = '"il dit \\"non\\" : voilà\\nseconde ligne 🌊\\u2028fin"'
++    attendu = (
++        PAQUET.replace("verdict: ''\n  note: ''", f"verdict: yes\n  note: {note}")
++        .replace('verdict: ""   #', "verdict: na   #")
++        .replace("  note:\n", '  note: "vu"\n')
++        .replace("faithfulness\n", "faithfulness\n  verdict: no\n")
++    )
++    assert paquet.read_bytes() == attendu.replace("\n", nl).encode("utf-8")
++    assert lire_yaml(paquet)["annotations"][0]["note"] == NOTE.strip()
++    assert len(charger_dossier(tmp_path).verdicts) == 3
++    assert sorted(f.name for f in tmp_path.iterdir()) == ["anael.yaml", "v.json"]
++
++
++def test_import_partiel_puis_ecraser(tmp_path: Path) -> None:
++    paquet = tmp_path / "anael.yaml"
++    paquet.write_text(PAQUET, encoding="utf-8", newline="\n")
++    v = _json(tmp_path / "v.json", {"r/q-001|correctness": {"verdict": "yes", "note": "n"}})
++    assert importer_verdicts(paquet, v) == (1, 2)
++    apres = paquet.read_bytes()
++    assert importer_verdicts(paquet, v) == (0, 2) and paquet.read_bytes() == apres
++    vide = _json(tmp_path / "w.json", {"r/q-001|correctness": {"verdict": "", "note": ""}})
++    assert importer_verdicts(paquet, vide) == (0, 2) and paquet.read_bytes() == apres
++    autre = _json(tmp_path / "x.json", {"r/q-001|correctness": {"verdict": "no", "note": "m"}})
++    with pytest.raises(ConfigError, match="--ecraser"):
++        importer_verdicts(paquet, autre)
++    assert paquet.read_bytes() == apres
++    r = CliRunner().invoke(app, ["annotations", "importer", str(paquet), str(autre), "--ecraser"])
++    assert r.exit_code == 0, r.output
++    assert "1 verdict(s) reporté(s), 2 restant(s)" in r.output
++    ligne = lire_yaml(paquet)["annotations"][0]
++    assert (ligne["verdict"], ligne["note"]) == ("no", "m")
++
++
++def test_import_remplace_un_bloc_replie(tmp_path: Path) -> None:
++    paquet = tmp_path / "anael.yaml"
++    bloc = PAQUET.replace("  note: ''\n", "  note: >-\n    ancienne\n    note\n")
++    paquet.write_text(bloc, encoding="utf-8", newline="\n")
++    v = _json(tmp_path / "v.json", {"r/q-001|correctness": {"note": "neuve"}})
++    importer_verdicts(paquet, v, ecraser=True)
++    attendu = bloc.replace(">-\n    ancienne\n    note", '"neuve"')
++    assert paquet.read_text(encoding="utf-8") == attendu
++
++
++def test_import_ligne_en_accolades_et_paquet_incomplet_au_sens_5_1(tmp_path: Path) -> None:
++    paquet = tmp_path / "anael.yaml"
++    texte = "annotator: anael\nannotations:\n- {answer_id: r/q-001, criterion: correctness}\n"
++    paquet.write_text(texte, encoding="utf-8", newline="\n")
++    v = _json(tmp_path / "v.json", {"r/q-001|correctness": {"verdict": "yes", "note": "n"}})
++    assert importer_verdicts(paquet, v) == (1, 0)
++    assert paquet.read_text(encoding="utf-8") == texte.replace(
++        "correctness}", 'correctness, verdict: yes, note: "n"}'
++    )
++    # Deux lignes identiques : refusé avant toute écriture.
++    paquet.write_text(texte + texte.splitlines()[-1] + "\n", encoding="utf-8", newline="\n")
++    avant = paquet.read_bytes()
++    with pytest.raises(ConfigError, match="doublon"):
++        importer_verdicts(paquet, v)
++    assert paquet.read_bytes() == avant
++
++
++@pytest.mark.parametrize(
++    ("charge", "message"),
++    [
++        ("{pas du json", "JSON illisible"),
++        ({"annotator": "bob", "verdicts": {}}, "annotateur 'bob'"),
++        ({"annotator": "anael", "verdicts": {"r/q-9|correctness": {}}}, "clé absente"),
++        (
++            {"annotator": "anael", "verdicts": {"r/q-001|correctness": {"verdict": "oui"}}},
++            "verdict inconnu",
++        ),
++        (
++            {"annotator": "anael", "verdicts": {"r/q-001|correctness": {"note": 3}}},
++            "doit être un texte",
++        ),
++    ],
++)
++def test_import_refus_paquet_intact(tmp_path: Path, charge: Any, message: str) -> None:
++    paquet = tmp_path / "anael.yaml"
++    paquet.write_text(PAQUET, encoding="utf-8", newline="\n")
++    avant = paquet.read_bytes()
++    v = tmp_path / "v.json"
++    v.write_text(charge if isinstance(charge, str) else json.dumps(charge), encoding="utf-8")
++    r = CliRunner().invoke(app, ["annotations", "importer", str(paquet), str(v)])
++    assert r.exit_code == 2, r.output
++    with pytest.raises(ConfigError, match=message):
++        importer_verdicts(paquet, v)
++    assert paquet.read_bytes() == avant
++
++
++def test_import_erreur_d_ecriture_code_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    paquet = tmp_path / "anael.yaml"
++    paquet.write_text(PAQUET, encoding="utf-8", newline="\n")
++    avant = paquet.read_bytes()
++    v = _json(tmp_path / "v.json", {"r/q-001|correctness": {"verdict": "yes"}})
++
++    def refuser(self: Path, cible: Path) -> Path:
++        raise PermissionError("fichier verrouillé")
++
++    monkeypatch.setattr(Path, "replace", refuser)
++    r = CliRunner().invoke(app, ["annotations", "importer", str(paquet), str(v)])
++    assert r.exit_code == 1 and "Paquet non modifié" in r.output
++    assert paquet.read_bytes() == avant
++    assert sorted(f.name for f in tmp_path.iterdir()) == ["anael.yaml", "v.json"]
++
++
++def test_scripts_retires() -> None:
++    for nom in ("page_annotation.py", "importer_verdicts.py"):
++        assert not (DEPOT / "scripts" / nom).exists()

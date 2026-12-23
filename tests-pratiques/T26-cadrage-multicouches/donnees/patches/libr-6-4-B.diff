@@ -1,0 +1,721 @@
+diff --git a/src/wavelibrarian/architectures/corrective_rag.py b/src/wavelibrarian/architectures/corrective_rag.py
+new file mode 100644
+index 0000000..5f4f3e6
+--- /dev/null
++++ b/src/wavelibrarian/architectures/corrective_rag.py
+@@ -0,0 +1,103 @@
++"""Architecture `corrective_rag` : noter, filtrer, reformuler ou s'abstenir (FR-21)."""
++
++import logging
++from typing import Any, ClassVar
++
++from pydantic import Field
++
++from wavelibrarian.architectures.naive_rag import NaiveRag
++from wavelibrarian.components.context import build_arch_answer
++from wavelibrarian.core.errors import ConfigError
++from wavelibrarian.core.types import ArchAnswer, QuestionInput, ScoredPassage
++from wavelibrarian.ports.components import ComponentSpec, Decider, GenerationResult, QueryRewriter
++from wavelibrarian.registry import register
++
++_log = logging.getLogger(__name__)
++
++_ABSTENTION = "Information introuvable dans les sources."
++
++
++@register("architecture", "corrective_rag")
++class CorrectiveRag(NaiveRag):
++    """Même index que `naive_rag` ; seuls les Passages notés au seuil ou plus entrent dans le
++    Contexte. Aucun : la requête est reformulée et rejouée au plus `max_loops` fois, puis
++    l'Architecture s'abstient sans appel `generate`."""
++
++    name = "corrective_rag"
++    query_params: ClassVar[frozenset[str]] = frozenset(
++        {"k", "threshold", "max_loops", "decider", "query_rewriter"}
++    )
++
++    class Params(NaiveRag.Params):
++        # Sans effet sur l'index : change de seuil ou de Composant sans réindexer.
++        decider: ComponentSpec = Field(default_factory=lambda: ComponentSpec(name="llm"))
++        query_rewriter: ComponentSpec = Field(default_factory=lambda: ComponentSpec(name="llm"))
++        threshold: float = Field(default=0.5, ge=0.0, le=1.0)
++        max_loops: int = Field(default=2, ge=0)
++
++    def __init__(self, params: Any, ctx: Any) -> None:
++        if params.retriever.name != "dense":
++            raise ConfigError(
++                "retriever",
++                "`corrective_rag` cherche dans l'index dense de `naive_rag` : retriever `dense` "
++                f"seul, pas `{params.retriever.name}`",
++            )
++        super().__init__(params, ctx)
++        self.decider: Decider = ctx.build("decider", params.decider)
++        self.query_rewriter: QueryRewriter = ctx.build("query_rewriter", params.query_rewriter)
++
++    def _chercher(self, requete: str) -> list[ScoredPassage]:
++        assert self._index is not None
++        k: int = self.params.k  # type: ignore[attr-defined]
++        classes: list[ScoredPassage] = self.retriever.retrieve(requete, k, self._index)
++        return classes
++
++    def _retenir(
++        self, question: QuestionInput, classes: list[ScoredPassage], boucle: int
++    ) -> list[ScoredPassage]:
++        """Passages notés au seuil ou plus, dans l'ordre du Retriever."""
++        scores = self.decider.grade(
++            question, [s.passage for s in classes], step=f"crag.grade.loop{boucle}"
++        )
++        seuil: float = self.params.threshold  # type: ignore[attr-defined]
++        return [s for s, score in zip(classes, scores, strict=True) if score >= seuil]
++
++    def answer(self, question: QuestionInput) -> ArchAnswer:
++        if self._index is None:
++            raise RuntimeError("`load` doit précéder `answer`")
++        max_loops: int = self.params.max_loops  # type: ignore[attr-defined]
++        requete = question.text
++        classes = self._chercher(requete)
++        retenus = self._retenir(question, classes, 0)
++        boucle = 1
++        # Recherche vide : reformuler ne changerait rien, l'index n'a aucun Passage.
++        while classes and not retenus and boucle <= max_loops:
++            # Chaque reformulation part de la requête précédente : repartir de la Question à
++            # température 0 redonnerait le même texte.
++            reformulee = self.query_rewriter.rewrite(
++                question.model_copy(update={"text": requete}), step=f"crag.rewrite.loop{boucle}"
++            ).strip()
++            if reformulee:
++                requete = reformulee
++            else:
++                _log.warning(
++                    "corrective_rag : reformulation vide pour %s, requête précédente réutilisée",
++                    question.question_id,
++                )
++            classes = self._chercher(requete)
++            retenus = self._retenir(question, classes, boucle)
++            boucle += 1
++        contexte = self.context_builder.build([s.passage for s in retenus])
++        if retenus:
++            resultat = self.generator.generate(question, contexte)
++        else:
++            resultat = GenerationResult(
++                text=_ABSTENTION, abstained=True, citations=(), invalid_citations=0
++            )
++        return build_arch_answer(
++            contexte,
++            resultat,
++            classes,
++            "ranked",
++            tokenizer=self.ctx.tokenizer_for(self.generator.model_id),
++        )
+diff --git a/src/wavelibrarian/components/deciders/__init__.py b/src/wavelibrarian/components/deciders/__init__.py
+new file mode 100644
+index 0000000..3a47763
+--- /dev/null
++++ b/src/wavelibrarian/components/deciders/__init__.py
+@@ -0,0 +1 @@
++"""Composants Decider."""
+diff --git a/src/wavelibrarian/components/deciders/llm.py b/src/wavelibrarian/components/deciders/llm.py
+new file mode 100644
+index 0000000..346ec6b
+--- /dev/null
++++ b/src/wavelibrarian/components/deciders/llm.py
+@@ -0,0 +1,70 @@
++"""Decider LLM : un appel au rôle `grade_relevance` note tous les Passages (FR-21, AD-4)."""
++
++import json
++from collections.abc import Sequence
++from typing import Annotated, Any
++
++from pydantic import BaseModel, ConfigDict, Field, create_model
++
++from wavelibrarian.core.types import ModelRefMeta, Passage, QuestionInput
++from wavelibrarian.llm.roles import GradeRelevanceOutput
++from wavelibrarian.ports.gateway import LLMRequest, Message
++from wavelibrarian.registry import register
++
++_SYSTEM = (
++    "Note la pertinence de chaque passage pour répondre à la question : un nombre entre 0 (sans "
++    "rapport) et 1 (répond à la question). Donne exactement un score par passage, dans l'ordre "
++    'reçu. Réponds en JSON : {"scores": [0.0, ...]}.'
++)
++_TOKENS_PAR_PASSAGE = 12
++_MARGE_TOKENS = 100  # enveloppe JSON et appel d'outil : une sortie coupée est non conforme
++
++
++def _schema(nombre: int) -> type[GradeRelevanceOutput]:
++    """Schéma qui exige un score par Passage : sinon nouvel essai, et rien n'est mis en cache."""
++    return create_model(
++        "GradeRelevanceExact",
++        __base__=GradeRelevanceOutput,
++        scores=(list[float], Field(min_length=nombre, max_length=nombre)),
++    )
++
++
++@register("decider", "llm")
++class LLMDecider:
++    """Decider : un appel `grade_relevance` note de 0 à 1 la pertinence de chaque Passage."""
++
++    class Params(BaseModel):
++        model_config = ConfigDict(extra="forbid", frozen=True)
++
++        model: Annotated[str | None, ModelRefMeta("generator_models[0]")] = None
++
++    def __init__(self, params: "LLMDecider.Params", ctx: Any) -> None:
++        self._ctx = ctx
++        self.model_id: str = params.model or ctx.profile.defaults.generator_models[0]
++
++    def grade(
++        self,
++        question: QuestionInput,
++        passages: Sequence[Passage],
++        *,
++        step: str = "grade_relevance",
++    ) -> list[float]:
++        """Un score par Passage, dans l'ordre reçu ; `NonConformantOutput` après un essai."""
++        if not passages:
++            return []
++        textes = [p.text for p in passages]
++        corps: dict[str, Any] = {"question": question.text, "passages": textes}
++        messages = [Message(role=t.role, content=t.text) for t in question.history]
++        messages.append(Message(role="user", content=json.dumps(corps, ensure_ascii=False)))
++        requete = LLMRequest(
++            model_id=self.model_id,
++            role="grade_relevance",
++            step=step,
++            system=_SYSTEM,
++            messages=tuple(messages),
++            max_tokens=_TOKENS_PAR_PASSAGE * len(textes) + _MARGE_TOKENS,
++            seed=self._ctx.seed,
++            inputs=corps,
++        )
++        sortie, _ = self._ctx.gateway.complete_structured(requete, _schema(len(textes)))
++        return list(sortie.scores)
+diff --git a/src/wavelibrarian/components/query_rewriters/__init__.py b/src/wavelibrarian/components/query_rewriters/__init__.py
+new file mode 100644
+index 0000000..c11a6ac
+--- /dev/null
++++ b/src/wavelibrarian/components/query_rewriters/__init__.py
+@@ -0,0 +1 @@
++"""Composants QueryRewriter."""
+diff --git a/src/wavelibrarian/components/query_rewriters/llm.py b/src/wavelibrarian/components/query_rewriters/llm.py
+new file mode 100644
+index 0000000..edbfdc5
+--- /dev/null
++++ b/src/wavelibrarian/components/query_rewriters/llm.py
+@@ -0,0 +1,47 @@
++"""QueryRewriter LLM : un appel au rôle `rewrite` reformule la requête (FR-21, AD-4)."""
++
++from typing import Annotated, Any
++
++from pydantic import BaseModel, ConfigDict, Field
++
++from wavelibrarian.core.types import ModelRefMeta, QuestionInput
++from wavelibrarian.ports.gateway import LLMRequest, Message
++from wavelibrarian.registry import register
++
++_SYSTEM = (
++    "La recherche documentaire avec cette requête n'a rien trouvé de pertinent. Reformule-la "
++    "pour retrouver de meilleurs passages, dans la même langue et sans changer son sens. "
++    "Réponds par la requête reformulée seule."
++)
++
++
++@register("query_rewriter", "llm")
++class LLMQueryRewriter:
++    """QueryRewriter : un appel `rewrite` reformule la requête de recherche."""
++
++    class Params(BaseModel):
++        model_config = ConfigDict(extra="forbid", frozen=True)
++
++        model: Annotated[str | None, ModelRefMeta("generator_models[0]")] = None
++        max_tokens: int = Field(default=128, gt=0)
++
++    def __init__(self, params: "LLMQueryRewriter.Params", ctx: Any) -> None:
++        self._ctx = ctx
++        self._max_tokens = params.max_tokens
++        self.model_id: str = params.model or ctx.profile.defaults.generator_models[0]
++
++    def rewrite(self, question: QuestionInput, *, step: str = "rewrite") -> str:
++        """Texte reformulé, sans blancs autour ; vide si le modèle n'a rien rendu."""
++        messages = [Message(role=t.role, content=t.text) for t in question.history]
++        messages.append(Message(role="user", content=question.text))
++        requete = LLMRequest(
++            model_id=self.model_id,
++            role="rewrite",
++            step=step,
++            system=_SYSTEM,
++            messages=tuple(messages),
++            max_tokens=self._max_tokens,
++            seed=self._ctx.seed,
++            inputs={"text": question.text},
++        )
++        return str(self._ctx.gateway.complete(requete).text).strip()
+diff --git a/src/wavelibrarian/ports/components.py b/src/wavelibrarian/ports/components.py
+index ff7773c..516893d 100644
+--- a/src/wavelibrarian/ports/components.py
++++ b/src/wavelibrarian/ports/components.py
+@@ -171,12 +171,16 @@ class Decider(Protocol):
+     model_id: str | None
+ 
+     def grade(
+-        self, question: QuestionInput, passages: Sequence[Passage]
++        self,
++        question: QuestionInput,
++        passages: Sequence[Passage],
++        *,
++        step: str = "grade_relevance",
+     ) -> list[float]: ...  # dans [0, 1]
+ 
+ 
+ class QueryRewriter(Protocol):
+-    def rewrite(self, question: QuestionInput) -> str: ...
++    def rewrite(self, question: QuestionInput, *, step: str = "rewrite") -> str: ...
+ 
+ 
+ class JudgeInput(BaseModel):
+diff --git a/tests/unit/architectures/test_story_6_4.py b/tests/unit/architectures/test_story_6_4.py
+new file mode 100644
+index 0000000..dd595de
+--- /dev/null
++++ b/tests/unit/architectures/test_story_6_4.py
+@@ -0,0 +1,440 @@
++"""Story 6.4 : Architecture `corrective_rag`, Decider et QueryRewriter LLM."""
++
++import json
++from pathlib import Path
++from typing import Any
++
++import pytest
++
++from wavelibrarian import registry
++from wavelibrarian.architectures.corrective_rag import CorrectiveRag
++from wavelibrarian.core.errors import BudgetExceeded, ConfigError, NonConformantOutput
++from wavelibrarian.core.types import (
++    ConversationTurn,
++    ParsedCorpus,
++    Passage,
++    QuestionInput,
++    ScoredPassage,
++)
++from wavelibrarian.llm.providers.fake import FakeProvider
++from wavelibrarian.ports.components import ComponentSpec
++from wavelibrarian.ports.gateway import LLMRequest
++from wavelibrarian.runner.context import Context as RunCtx
++from wavelibrarian.runner.index_cache import IndexCache
++
++PETITS = {"name": "fixed_tokens", "params": {"size": 40, "overlap": 5}}
++MARQUEUR = "zorglubien"
++REPONSE = '{"answer": "Réponse.", "citations": ["S1"], "abstain": false}'
++ETAPES_ABSTENTION = [
++    "crag.grade.loop0",
++    "crag.rewrite.loop1",
++    "crag.grade.loop1",
++    "crag.rewrite.loop2",
++    "crag.grade.loop2",
++]
++
++
++@pytest.fixture
++def ctx(tmp_path: Path):  # type: ignore[no-untyped-def]
++    provider = FakeProvider()
++    c = RunCtx.from_profile(
++        "test", wl_home=tmp_path / "wl", run_id="r-1", seed=1, providers={"fake": provider}
++    )
++    c.parser = "markdown"
++    c.provider = provider  # type: ignore[attr-defined]
++    with c:
++        yield c
++
++
++def _arch(ctx: RunCtx, nom: str = "corrective_rag", **params: Any) -> Any:
++    params.setdefault("embedder", {"name": "fake"})
++    params.setdefault("chunker", PETITS)
++    return ctx.build("architecture", ComponentSpec(name=nom, params=params))
++
++
++def _construire(ctx: RunCtx, corpus: ParsedCorpus, tmp_path: Path, **params: Any) -> Any:
++    arch, _ = IndexCache(tmp_path / "home").build(ctx, lambda: _arch(ctx, **params), corpus)
++    return arch
++
++
++def _question(qid: str = "q-001", text: str = "Que sait-on de la guilde Orvane ?") -> QuestionInput:
++    return QuestionInput(question_id=qid, text=text, lang="fr")
++
++
++def _repondre(arch: Any, ctx: RunCtx, question: QuestionInput | None = None) -> Any:
++    q = question or _question()
++    with ctx.scope(post="query", question_id=q.question_id):
++        return arch.answer(q)
++
++
++def _spans(ctx: RunCtx) -> list[dict[str, Any]]:
++    chemin = ctx.run_dir / "traces.jsonl"
++    if not chemin.exists():
++        return []
++    return [json.loads(x) for x in chemin.read_text(encoding="utf-8").splitlines()]
++
++
++def _etapes_llm(ctx: RunCtx) -> list[str]:
++    return [s["wl.step"] for s in _spans(ctx) if s["wl.kind"] == "llm"]
++
++
++def _noter(ctx: RunCtx, glob: str, score: float) -> list[LLMRequest]:
++    """Scénarise `grade_relevance` : le même score pour chaque Passage reçu."""
++    vues: list[LLMRequest] = []
++
++    def sortie(req: LLMRequest) -> str:
++        vues.append(req)
++        return json.dumps({"scores": [score] * len(req.inputs["passages"])})
++
++    ctx.provider.script("grade_relevance", glob, sortie)  # type: ignore[attr-defined]
++    return vues
++
++
++def _capter_generate(ctx: RunCtx) -> list[LLMRequest]:
++    vues: list[LLMRequest] = []
++
++    def sortie(req: LLMRequest) -> str:
++        vues.append(req)
++        return REPONSE
++
++    ctx.provider.script("generate", "generate*", sortie)  # type: ignore[attr-defined]
++    return vues
++
++
++def _espionner(arch: Any) -> list[tuple[str, list[Any]]]:
++    """(requête, résultat) de chaque recherche."""
++    vus: list[tuple[str, list[Any]]] = []
++    origine = arch.retriever.retrieve
++
++    def espion(query: str, k: int, index: Any, query_vector: Any = None) -> Any:
++        trouves = origine(query, k, index, query_vector=query_vector)
++        vus.append((query, trouves))
++        return trouves
++
++    arch.retriever.retrieve = espion
++    return vus
++
++
++def _passages() -> list[Passage]:
++    textes = ["la guilde Orvane", "rien ici", "Orvane"]
++    return [
++        Passage(passage_id=f"p{i}", doc_id="d", text=t, anchor_ids=(f"a{i}",))
++        for i, t in enumerate(textes)
++    ]
++
++
++def test_composants_enregistres_et_defauts(ctx: RunCtx) -> None:
++    registry.discover()
++    for kind in ("decider", "query_rewriter"):
++        infos = {i.name: i for i in registry.list_components(kind)}
++        assert infos["llm"].description
++    assert registry.get("architecture", "corrective_rag") is CorrectiveRag
++    arch = _arch(ctx)
++    defaut = ctx.profile.defaults.generator_models[0]
++    assert arch.decider.model_id == arch.query_rewriter.model_id == defaut
++    assert arch.params.threshold == 0.5 and arch.params.max_loops == 2
++
++
++def test_decider_trois_scores_dans_l_ordre_recu_et_history_avant_le_message(ctx: RunCtx) -> None:
++    vues: list[LLMRequest] = []
++
++    def sortie(req: LLMRequest) -> str:
++        vues.append(req)
++        return '{"scores": [0.9, 0.0, 0.4]}'
++
++    ctx.provider.script("grade_relevance", "*", sortie)  # type: ignore[attr-defined]
++    decider = ctx.build("decider", ComponentSpec(name="llm", params={"model": "fake-llm-b"}))
++    question = _question().model_copy(
++        update={"history": (ConversationTurn(role="user", text="avant"),)}
++    )
++    with ctx.scope(post="query"):
++        assert decider.grade(question, _passages()) == [0.9, 0.0, 0.4]
++    (req,) = vues
++    assert req.step == "grade_relevance" and req.model_id == "fake-llm-b" and req.seed == 1
++    assert req.inputs == {
++        "question": question.text,
++        "passages": ["la guilde Orvane", "rien ici", "Orvane"],
++    }
++    assert req.messages[0].content == "avant" and len(req.messages) == 2
++    with ctx.scope(post="query"), pytest.raises(NonConformantOutput):
++        decider.grade(question, _passages()[:1])  # trois scores pour un seul Passage
++    assert vues[1].max_tokens < req.max_tokens  # le plafond suit le nombre de Passages
++
++
++@pytest.mark.parametrize(
++    "mauvaise",
++    [
++        '{"scores": [0.1, 1.5, 0.2]}',
++        '{"scores": [-0.1, 0.5, 0.2]}',
++        '{"scores": [0.1, 0.2]}',
++        '{"scores": [0.1, 0.2, 0.3, 0.4]}',
++    ],
++)
++def test_sortie_non_conforme_reessayee_puis_jamais_en_cache(ctx: RunCtx, mauvaise: str) -> None:
++    appels: list[LLMRequest] = []
++
++    def sortie(req: LLMRequest) -> str:
++        appels.append(req)
++        return mauvaise
++
++    ctx.provider.script("grade_relevance", "*", sortie)  # type: ignore[attr-defined]
++    decider = ctx.build("decider", ComponentSpec(name="llm"))
++    for attendu in (2, 4):  # le second appel ne sort pas du cache
++        with ctx.scope(post="query"), pytest.raises(NonConformantOutput):
++            decider.grade(_question(), _passages())
++        assert len(appels) == attendu
++
++
++def test_grade_liste_vide_sans_appel(ctx: RunCtx) -> None:
++    decider = ctx.build("decider", ComponentSpec(name="llm"))
++    with ctx.scope(post="query"):
++        assert decider.grade(_question(), []) == []
++    assert _spans(ctx) == []
++
++
++def test_rewriter_sans_step_texte_nettoye(ctx: RunCtx) -> None:
++    vues: list[LLMRequest] = []
++
++    def sortie(req: LLMRequest) -> str:
++        vues.append(req)
++        return "  autre requête \n"
++
++    ctx.provider.script("rewrite", "*", sortie)  # type: ignore[attr-defined]
++    rewriter = ctx.build("query_rewriter", ComponentSpec(name="llm"))
++    with ctx.scope(post="query"):
++        assert rewriter.rewrite(_question()) == "autre requête"
++    (req,) = vues
++    assert req.step == "rewrite" and req.max_tokens == 128
++    assert req.inputs == {"text": _question().text}
++
++
++def test_seuls_les_passages_au_seuil_entrent_dans_le_contexte(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    # 0,5 exact retenu, juste dessous écarté
++    ctx.provider.script(  # type: ignore[attr-defined]
++        "grade_relevance", "*", '{"scores": [0.49, 0.5, 0.1, 0.9, 0.0]}'
++    )
++    generate = _capter_generate(ctx)
++    arch = _construire(ctx, minicorpus, tmp_path)
++    rep = _repondre(arch, ctx)
++    assert len(rep.retrieved) == 5
++    retenus = [rep.retrieved[1].passage, rep.retrieved[3].passage]
++    ancrages = tuple(dict.fromkeys(a for p in retenus for a in p.anchor_ids))
++    assert rep.context_anchor_ids == ancrages
++    blocs = generate[0].inputs["blocks"]
++    assert list(blocs) == ["S1", "S2"]
++    assert [blocs["S1"], blocs["S2"]] == [p.text for p in retenus]
++    assert {c.anchor_id for c in rep.citations} == set(retenus[0].anchor_ids)
++    assert not rep.abstained
++    assert _etapes_llm(ctx) == ["crag.grade.loop0", "generate"]
++
++
++def test_scores_par_defaut_la_reponse_cite_un_passage_retenu(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    arch = _construire(ctx, minicorpus, tmp_path)
++    cible = next(iter(arch._index.passages.values()))
++    # la Question reprend le Passage : le Faux LLM le note 1
++    rep = _repondre(arch, ctx, _question(text=cible.text))
++    assert rep.citations and not rep.abstained
++    assert {c.anchor_id for c in rep.citations} <= set(rep.context_anchor_ids)
++
++
++def test_tout_sous_le_seuil_deux_reformulations_puis_abstention(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    _noter(ctx, "crag.grade.*", 0.1)
++    arch = _construire(ctx, minicorpus, tmp_path)
++    vus = _espionner(arch)
++    rep = _repondre(arch, ctx)
++    assert _etapes_llm(ctx) == ETAPES_ABSTENTION
++    assert len(vus) == 3
++    assert rep.abstained and rep.text == "Information introuvable dans les sources."
++    assert rep.citations == () and rep.context_anchor_ids == () and rep.context_texts == ()
++    assert rep.retrieved == tuple(vus[-1][1])
++
++
++def test_seuil_atteint_a_la_boucle_1_contexte_de_la_deuxieme_recherche(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    arch = _construire(ctx, minicorpus, tmp_path)
++    with ctx.scope(post="query"):
++        tete = arch.retriever.retrieve(_question().text, 5, arch._index)
++    deja = {s.passage.passage_id for s in tete}
++    cible = next(p for p in arch._index.passages.values() if p.passage_id not in deja)
++    _noter(ctx, "crag.grade.loop0", 0.1)
++    notes = _noter(ctx, "crag.grade.loop1", 0.9)
++    generate = _capter_generate(ctx)
++    ctx.provider.script("rewrite", "crag.rewrite.*", cible.text)  # type: ignore[attr-defined]
++    vus = _espionner(arch)
++    rep = _repondre(arch, ctx)
++    assert _etapes_llm(ctx) == [
++        "crag.grade.loop0",
++        "crag.rewrite.loop1",
++        "crag.grade.loop1",
++        "generate",
++    ]
++    assert [q for q, _ in vus] == [_question().text, cible.text.strip()]
++    deuxieme = vus[1][1]
++    assert rep.retrieved == tuple(deuxieme)
++    assert list(generate[0].inputs["blocks"].values()) == [s.passage.text for s in deuxieme]
++    # notation et génération portent sur la Question d'origine
++    assert notes[0].inputs["question"] == _question().text
++    assert generate[0].inputs["question"] == _question().text
++
++
++def test_reformulations_enchainees_et_absentes_du_prompt_generate(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    recus: list[str] = []
++
++    def reformuler(req: LLMRequest) -> str:
++        recus.append(req.inputs["text"])
++        return f"{MARQUEUR} {len(recus)}"
++
++    ctx.provider.script("rewrite", "crag.rewrite.*", reformuler)  # type: ignore[attr-defined]
++    _noter(ctx, "crag.grade.loop0", 0.1)
++    _noter(ctx, "crag.grade.loop1", 0.1)
++    _noter(ctx, "crag.grade.loop2", 0.9)
++    generate = _capter_generate(ctx)
++    arch = _construire(ctx, minicorpus, tmp_path)
++    passages = list(arch._index.passages.values())
++    classements = iter([passages[0:5], passages[5:10], passages[10:15]])
++    requetes: list[str] = []
++
++    def retrouver(query: str, k: int, index: Any, query_vector: Any = None) -> Any:
++        requetes.append(query)
++        return [ScoredPassage(passage=p, score=1.0, rank=i) for i, p in enumerate(
++            next(classements), start=1)]  # fmt: skip
++
++    arch.retriever.retrieve = retrouver
++    rep = _repondre(arch, ctx)
++    assert recus == [_question().text, f"{MARQUEUR} 1"]
++    assert requetes == [_question().text, f"{MARQUEUR} 1", f"{MARQUEUR} 2"]
++    (req,) = generate
++    prompt = req.system + "".join(m.content for m in req.messages)
++    assert MARQUEUR not in prompt and MARQUEUR not in json.dumps(req.inputs)
++    assert {c.anchor_id for c in rep.citations} == set(passages[10].anchor_ids)
++
++
++@pytest.mark.parametrize("max_loops", [0, 1])
++def test_borne_max_loops(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path, max_loops: int
++) -> None:
++    _noter(ctx, "crag.grade.*", 0.1)
++    arch = _construire(ctx, minicorpus, tmp_path, max_loops=max_loops)
++    rep = _repondre(arch, ctx)
++    assert _etapes_llm(ctx) == ETAPES_ABSTENTION[: 1 + 2 * max_loops]
++    assert rep.abstained
++
++
++@pytest.mark.parametrize("params", [{"max_loops": -1}, {"threshold": 1.1}, {"threshold": -0.1}])
++def test_bornes_de_configuration_refusees(ctx: RunCtx, params: dict[str, Any]) -> None:
++    with pytest.raises(ConfigError, match=next(iter(params))):
++        _arch(ctx, **params)
++
++
++def test_reformulation_vide_reutilise_la_requete_et_compte_la_boucle(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path, caplog: pytest.LogCaptureFixture
++) -> None:
++    _noter(ctx, "crag.grade.*", 0.1)
++    ctx.provider.script("rewrite", "crag.rewrite.*", "  ")  # type: ignore[attr-defined]
++    arch = _construire(ctx, minicorpus, tmp_path)
++    vus = _espionner(arch)
++    with caplog.at_level("WARNING", logger="wavelibrarian.architectures.corrective_rag"):
++        _repondre(arch, ctx)
++    assert [q for q, _ in vus] == [_question().text] * 3
++    messages = [r.getMessage() for r in caplog.records if r.name.endswith("corrective_rag")]
++    assert len(messages) == 2 and all("q-001" in m for m in messages)
++    assert _etapes_llm(ctx) == ETAPES_ABSTENTION
++
++
++def test_recherche_vide_abstention_sans_appel_llm(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    arch = _construire(ctx, minicorpus, tmp_path)
++    arch.retriever.retrieve = lambda *a, **k: []
++    rep = _repondre(arch, ctx)
++    assert rep.abstained and rep.retrieved == ()
++    assert _etapes_llm(ctx) == []
++
++
++def test_index_key_identique_a_naive_rag(ctx: RunCtx) -> None:
++    cle = _arch(ctx, "naive_rag").index_key()
++    autre = {"name": "llm", "params": {"model": "fake-llm-b"}}
++    variantes: list[dict[str, Any]] = [
++        {},
++        {"threshold": 0.9},
++        {"max_loops": 0},
++        {"decider": autre},
++        {"query_rewriter": autre},
++    ]
++    for params in variantes:
++        assert _arch(ctx, **params).index_key() == cle
++
++
++def test_index_reutilise_entre_seuils_et_dossier_de_naive_rag_lisible(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    cache = IndexCache(tmp_path / "home")
++    _, cle = cache.build(ctx, lambda: _arch(ctx), minicorpus)
++    _, autre = cache.build(ctx, lambda: _arch(ctx, threshold=0.9, max_loops=0), minicorpus)
++    assert autre == cle
++    assert [s["wl.index_cache_hit"] for s in _spans(ctx) if s["wl.step"] == "index"] == [
++        False,
++        True,
++    ]
++    # Même format d'index : `corrective_rag` répond depuis le dossier écrit par `naive_rag`.
++    _, cle_naive = cache.build(ctx, lambda: _arch(ctx, "naive_rag"), minicorpus)
++    arch = _arch(ctx)
++    arch.load(cache.path(cle_naive))
++    _noter(ctx, "crag.grade.*", 0.9)
++    assert len(_repondre(arch, ctx).retrieved) == 5
++
++
++@pytest.mark.xfail(
++    strict=True,
++    reason="report 6.4 : `runner/index_cache.index_key` hache `architecture.name` (AD-10), "
++    "le dossier d'index de `naive_rag` n'est pas réutilisé",
++)
++def test_index_cache_reutilise_l_index_de_naive_rag(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    cache = IndexCache(tmp_path / "home")
++    _, cle_naive = cache.build(ctx, lambda: _arch(ctx, "naive_rag"), minicorpus)
++    _, cle_crag = cache.build(ctx, lambda: _arch(ctx), minicorpus)
++    assert cle_crag == cle_naive
++
++
++def test_aucun_etat_entre_deux_questions(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    _noter(ctx, "crag.grade.*", 0.1)
++    arch = _construire(ctx, minicorpus, tmp_path)
++    vus = _espionner(arch)
++    _repondre(arch, ctx)
++    autre = _question("q-002", "Où se trouve le port ?")
++    avant = len(_etapes_llm(ctx))
++    _repondre(arch, ctx, autre)
++    assert len(vus) == 6 and vus[3][0] == autre.text
++    assert _etapes_llm(ctx)[avant:] == ETAPES_ABSTENTION
++
++
++def test_budget_depasse_pendant_une_boucle_remonte(
++    ctx: RunCtx, minicorpus: ParsedCorpus, tmp_path: Path
++) -> None:
++    def refuser(req: LLMRequest) -> str:
++        raise BudgetExceeded("plafond")
++
++    _noter(ctx, "crag.grade.*", 0.1)
++    ctx.provider.script("rewrite", "crag.rewrite.*", refuser)  # type: ignore[attr-defined]
++    arch = _construire(ctx, minicorpus, tmp_path)
++    with pytest.raises(BudgetExceeded):
++        _repondre(arch, ctx)
++
++
++@pytest.mark.parametrize("nom", ["lexical", "hybrid"])
++def test_retriever_autre_que_dense_refuse(ctx: RunCtx, nom: str) -> None:
++    with pytest.raises(ConfigError, match="dense"):
++        _arch(ctx, retriever={"name": nom})
