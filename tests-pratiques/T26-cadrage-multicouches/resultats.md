@@ -10,6 +10,12 @@
 - **2026-12-23, 8 h, pause avant un redémarrage du PC** demandé par Anaël. Aucune session coupée : chaque lot s'est arrêté après avoir enregistré son étape. Les stories commencées reprennent à l'étape suivante.
 - **2026-12-23, 13 h 45, reprise après redémarrage** à 4 stories en parallèle (22 Go de RAM libre, pool non paginé 0,6 Go). Claude Code est passé de 2.1.354 à 2.1.357 ; les deux bras de `serv-4-4`, `usin-6-3` et `libr-9-4` chevauchent ce changement.
 
+## Lecture à 12 stories (2026-12-23, 15 h 10)
+
+Défaut Important : BMAD 5, fiche 6 (fiche seule 1, `devs-9-2` ; BMAD seul 0). Écart +8 points, borne haute +23. Gain de coût de la fiche 9 % (borne basse 6 %). Tests d'origine 39 % dans les deux bras ; 1 régression chez la fiche. 3 constats restent à trancher dans l'ensemble ; aucun arbitrage ne peut déclencher l'arrêt. Décision prévue au protocole : continuer jusqu'à 30.
+
+Le lot 19 à 30 démarre avec un plafond provisoire de 400 $ : au rythme mesuré (3 points de quota pour 100 $), 580 $ dépasseraient les 80 % annoncés à Anaël.
+
 ## Reprise après le redémarrage
 
 1. Mesurer la RAM libre et le pool non paginé (4,6 Go avant le redémarrage).

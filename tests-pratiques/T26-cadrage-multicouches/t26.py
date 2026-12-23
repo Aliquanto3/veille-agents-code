@@ -507,11 +507,13 @@ def decision(n: int, b: int, c: int, high_b: int, gain_bas: float) -> str:
     return "Non concluant à 30 : étendre jusqu'à 44 si le budget le permet." if n < 44 else "Non concluant : garder la voie légère avec suivi, sans annoncer d'équivalence."
 
 
-def analyse() -> None:
+def analyse(premieres: int = 0) -> None:
+    """Toutes les paires jugées, ou seulement celles des N premières stories de l'ordre figé (lectures du protocole)."""
+    retenues = {s["id"] for s in utilisables(premieres)} if premieres else None
     paires = []
     for f in sorted((DONNEES / "jugements").glob("*-A.json")):
         sid = f.name[: -len("-A.json")]
-        if (DONNEES / "jugements" / f"{sid}-B.json").exists():
+        if (retenues is None or sid in retenues) and (DONNEES / "jugements" / f"{sid}-B.json").exists():
             paires.append((sid, *(important(lire(DONNEES / "jugements" / f"{sid}-{x}.json")) for x in "AB")))
     n = len(paires)
     if not n:
@@ -560,7 +562,9 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest="cmd", required=True)
     for nom in ("selection", "cout", "analyse", "arbitrage"):
-        sp.add_parser(nom)
+        q = sp.add_parser(nom)
+        if nom == "analyse":
+            q.add_argument("--premieres", type=int, default=0, help="lecture limitée aux N premières stories")
     for nom in ("reference", "plan", "lot"):
         q = sp.add_parser(nom)
         q.add_argument("n", type=int)
@@ -578,8 +582,10 @@ def main() -> int:
         return lot(a.n, a.plafond, a.max, a.depuis)
     elif a.cmd == "cout":
         print(f"{cout_total():.2f} $")
+    elif a.cmd == "analyse":
+        analyse(a.premieres)
     else:
-        {"selection": selection, "analyse": analyse, "arbitrage": arbitrage}[a.cmd]()
+        {"selection": selection, "arbitrage": arbitrage}[a.cmd]()
     return 0
 
 
