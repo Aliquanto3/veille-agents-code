@@ -46,7 +46,7 @@ QUOTAS = {  # nombre maximal de stories par dépôt (réserve comprise)
 }  # fmt: skip
 SOURCE = re.compile(r"\.(py|js|ts|tsx|html|css)$")
 HORS_SOURCE = re.compile(r"(^|/)(tests?|e2e|evals|docs|bancs|static/vendor)(/|$)|_bmad")
-RESERVE_USD = 6.0  # plus gros reste à payer admis pour une étape en cours
+RESERVE_USD = 18.0  # coût d'une story : le plafond n'est vérifié qu'avant d'en commencer une
 VERROU_TESTS = threading.Lock()
 ARRET = threading.Event()
 LECTURE = ["Read", "Glob", "Grep"]
@@ -457,9 +457,9 @@ def tache(s: dict, plafond: float, paralleles: int) -> str:
         return f"{s['id']} : ARRÊT {type(e).__name__} {str(e)[:300]}"
 
 
-def lot(n: int, plafond: float, paralleles: int) -> int:
+def lot(n: int, plafond: float, paralleles: int, depuis: int = 1) -> int:
     with cf.ThreadPoolExecutor(paralleles) as pool:
-        for ligne in pool.map(lambda s: tache(s, plafond, paralleles), utilisables(n)):
+        for ligne in pool.map(lambda s: tache(s, plafond, paralleles), utilisables(n)[depuis - 1 :]):
             print(ligne, flush=True)
     print(f"cumul {cout_total():.2f} $")
     return 1 if ARRET.is_set() else 0
@@ -567,6 +567,7 @@ def main() -> int:
         if nom == "lot":
             q.add_argument("--plafond", type=float, required=True, help="coût cumulé maximal, en dollars d'équivalent API")
             q.add_argument("--max", type=int, default=2, choices=(1, 2), help="stories en parallèle")
+            q.add_argument("--depuis", type=int, default=1, help="rang de la première story, pour deux lots disjoints en parallèle")
     a = p.parse_args()
     if a.cmd == "reference":
         reference(a.n)
@@ -574,7 +575,7 @@ def main() -> int:
         for s in utilisables(a.n):
             print(s["id"], s["depot"], s["label"], len(s["sources"]), "fichiers", s["lignes_source"], "lignes", len(s["nouveaux"]), "tests cachés")
     elif a.cmd == "lot":
-        return lot(a.n, a.plafond, a.max)
+        return lot(a.n, a.plafond, a.max, a.depuis)
     elif a.cmd == "cout":
         print(f"{cout_total():.2f} $")
     else:
